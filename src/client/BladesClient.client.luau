@@ -331,6 +331,13 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 	end
 	drawnPose = shown
 
+	-- debug: freeze the viewmodel on one moment of an action (for captures)
+	local debugAction = Blades:GetAttribute("DebugAction")
+	if typeof(debugAction) == "string" and debugAction ~= "" then
+		local debugTime = Blades:GetAttribute("DebugTime")
+		shown = SwingMath.poseAt(debugAction, typeof(debugTime) == "number" and debugTime or 0)
+	end
+
 	local bob = CFrame.new(0, math.sin(os.clock() * 1.7) * 0.012, 0)
 	local view = eye * bob
 	vmSword:PivotTo(view * shown)
@@ -443,14 +450,10 @@ RunService.PreSimulation:Connect(function(dt)
 		end
 		memory.dt = dt
 		local v = root.AssemblyLinearVelocity
-		local sol = ThirdPerson.solveAction(
-			action :: string,
-			t,
-			typeof(pitch) == "number" and pitch or 0,
-			Vector2.new(v.X, v.Z).Magnitude,
-			memory
-		)
-		if ThirdPerson.apply(model, sol, true) then
+		local speed = Vector2.new(v.X, v.Z).Magnitude
+		local sol = ThirdPerson.solveAction(action :: string, t, typeof(pitch) == "number" and pitch or 0, speed, memory)
+		-- standing still: we pose the legs; moving: the walk animation keeps them
+		if ThirdPerson.apply(model, sol, true, speed < 1.5) then
 			held[model] = sol.sword
 		end
 	end

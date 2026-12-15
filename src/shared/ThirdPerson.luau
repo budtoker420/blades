@@ -305,7 +305,7 @@ end
 local LIMBS = { { "Right Shoulder", "Right Arm" }, { "Left Shoulder", "Left Arm" } }
 local LEGS = { { "Right Hip", "Right Leg" }, { "Left Hip", "Left Leg" } }
 
-function ThirdPerson.apply(model: Model, sol: Solution, write: boolean): { [string]: CFrame }?
+function ThirdPerson.apply(model: Model, sol: Solution, write: boolean, writeLegs: boolean?): { [string]: CFrame }?
 	local root = model:FindFirstChild("HumanoidRootPart")
 	local torsoPart = model:FindFirstChild("Torso")
 	local rootJoint = joint(root, "RootJoint")
@@ -334,21 +334,23 @@ function ThirdPerson.apply(model: Model, sol: Solution, write: boolean): { [stri
 		if not j then
 			return nil
 		end
-		local base = if write then baseOf(j) else CFrame.identity
+		-- Never read Transform back: a read-back that differs by a rounding error
+		-- gets mistaken for the Animator's pose and the stance stacks every frame.
+		local base = CFrame.identity
 		local hip = j.C0.Position
 		-- the animated leg about its own hip, in the unturned torso's space
 		local rel = CFrame.new(-hip) * j.C0 * base * j.C1:Inverse()
 		local swing = if i == 1 then sol.stance.X else sol.stance.Y
 		local leg = CFrame.new(sol.torso * hip) * CFrame.Angles(0, sol.legYaw, 0) * CFrame.Angles(swing, 0, 0) * rel
 		parts[names[2]] = leg
-		writes[j] = j.C0:Inverse() * sol.torso:Inverse() * leg * j.C1
-		bases[j] = base
+		if writeLegs ~= false then
+			writes[j] = j.C0:Inverse() * sol.torso:Inverse() * leg * j.C1
+		end
 	end
 
 	if write then
 		for j, t in writes do
 			j.Transform = t
-			jointState[j] = { written = t, base = bases[j] or CFrame.identity }
 		end
 	end
 	return parts
