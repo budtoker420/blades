@@ -59,21 +59,29 @@ for _, d in vmSword:GetDescendants() do
 	end
 end
 
-local function makeArm(): Part
+-- Robloxian 2.0 R6 arms: the package's CharacterMesh meshes (asset 27112039
+-- right, 27112052 left) on plain parts, stretched into long forearms.
+local ARM_MESHES = { Right = "rbxassetid://27111864", Left = "rbxassetid://27111419" }
+local function makeArm(side: string): Part
+	local A = SwingMath.Arms
 	local arm = Instance.new("Part")
-	arm.Size = Vector3.new(0.72, 0.72, 2.3)
+	arm.Name = side .. " Arm"
+	arm.Size = Vector3.new(A.Width, A.Length, A.Width)
 	arm.Anchored = true
 	arm.CanCollide = false
 	arm.CanQuery = false
 	arm.CanTouch = false
 	arm.CastShadow = false
 	arm.Material = Enum.Material.SmoothPlastic
+	local mesh = Instance.new("SpecialMesh")
+	mesh.MeshType = Enum.MeshType.FileMesh
+	mesh.MeshId = ARM_MESHES[side]
+	mesh.Scale = Vector3.new(A.Width, A.Length / 2, A.Width) -- the mesh fits a 1x2x1 arm
+	mesh.Parent = arm
 	arm.Parent = viewmodel
 	return arm
 end
-local rightArm, leftArm = makeArm(), makeArm()
-local RIGHT_SHOULDER = Vector3.new(0.85, -1.0, 0.3)
-local LEFT_SHOULDER = Vector3.new(-0.85, -1.0, 0.3)
+local rightArm, leftArm = makeArm("Right"), makeArm("Left")
 
 local function colourArms(character: Model)
 	local r = character:WaitForChild("Right Arm", 5)
@@ -166,6 +174,10 @@ local hitStopUntil = 0
 local shake = 0
 local directionAccum = Vector2.zero
 local lastEye: CFrame? = nil
+local drawnPose = SwingMath.Idle -- last pose put on screen
+local blendFrom: CFrame? = nil -- eases a jump in swing time (being parried)
+local blendLeft = 0
+local BLEND_TIME = 0.14
 
 local sweepParams = RaycastParams.new()
 sweepParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -234,15 +246,6 @@ local KICK: { [string]: Vector3 } = { -- pitch, yaw, roll in degrees at mid-rele
 	Under = Vector3.new(1.8, 0, 0.6),
 	Stab = Vector3.new(0, 0, 0),
 }
-
-local function placeArm(arm: Part, eye: CFrame, shoulder: Vector3, hand: Vector3)
-	local from = eye * shoulder
-	local d = hand - from
-	if d.Magnitude < 1e-3 then
-		return
-	end
-	arm.CFrame = CFrame.lookAlong(hand - d.Unit * (arm.Size.Z / 2 - 0.15), d.Unit, eye.UpVector)
-end
 
 local function registerHit(swing: Swing, result: RaycastResult)
 	local target = Sweep.findCombatant(result.Instance)
@@ -320,11 +323,20 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 	end
 	lastEye = eye
 
+	local shown = pose
+	if blendFrom and blendLeft > 0 then
+		blendLeft = math.max(0, blendLeft - dt)
+		local u = 1 - blendLeft / BLEND_TIME
+		shown = blendFrom:Lerp(pose, u * u * (3 - 2 * u))
+	end
+	drawnPose = shown
+
 	local bob = CFrame.new(0, math.sin(os.clock() * 1.7) * 0.012, 0)
-	local swordCF = eye * bob * pose
-	vmSword:PivotTo(swordCF)
-	placeArm(rightArm, eye, RIGHT_SHOULDER, swordCF * Vector3.new(0, 0, -0.1))
-	placeArm(leftArm, eye, LEFT_SHOULDER, swordCF * Vector3.new(0, 0, 0.22))
+	local view = eye * bob
+	vmSword:PivotTo(view * shown)
+	local rightCF, leftCF = SwingMath.viewmodelArms(shown)
+	rightArm.CFrame = view * rightCF
+	leftArm.CFrame = view * leftCF
 	trail.Enabled = phase == "Release" and swing ~= nil and Config.Actions[swing.action].kind ~= "Parry"
 
 	if os.clock() > feedbackUntil then
@@ -351,6 +363,7 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage)
 			if swing then -- knocked straight into recovery
 				local cfg = Config.Actions[swing.action]
 				swing.elapsed = math.max(swing.elapsed, cfg.windup + cfg.release)
+				blendFrom, blendLeft = drawnPose, BLEND_TIME
 			end
 			shake = 1.5
 		elseif target == me then
@@ -369,11 +382,19 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage)
 end)
 
 -- Everyone else's sword and arms ----------------------------------------------
+-- The whole body is posed by ThirdPerson from the same eye-space pose the
+-- attacker's own client sweeps with: torso twist and lean, head, stance and
+-- both arms on the grip. Joints are written in PreSimulation, after the
+-- Animator, so walking legs survive underneath the stance.
+local ThirdPerson = require(Blades:WaitForChild("ThirdPerson"))
+
 local remoteFolder = Instance.new("Folder")
 remoteFolder.Name = "BladesRemote"
 remoteFolder.Parent = workspace
 
 local remoteSwords: { [Model]: Model } = {}
+local held: { [Model]: CFrame } = {} -- this frame's sword, root space
+local memories: { [Model]: ThirdPerson.Memory } = {}
 
 local function track(model: Instance)
 	if model:IsA("Model") and not remoteSwords[model] then
@@ -386,6 +407,8 @@ local function untrack(model: Instance)
 		sword:Destroy()
 		remoteSwords[model :: Model] = nil
 	end
+	held[model :: Model] = nil
+	memories[model :: Model] = nil
 end
 CollectionService:GetInstanceAddedSignal("Combatant"):Connect(track)
 CollectionService:GetInstanceRemovedSignal("Combatant"):Connect(untrack)
@@ -395,50 +418,54 @@ end
 
 local HIDDEN = CFrame.new(0, -500, 0)
 
-local function aimArm(torso: BasePart, jointName: string, side: number, hand: Vector3)
-	local joint = torso:FindFirstChild(jointName)
-	if not joint or not joint:IsA("Motor6D") then
-		return
-	end
-	local shoulder = torso.CFrame * Vector3.new(side, 0.5, 0)
-	local d = hand - shoulder
-	local len = d.Magnitude
-	if len < 1e-3 then
-		return
-	end
-	local dir = d / len
-	local up = -dir
-	local hint = torso.CFrame.LookVector
-	local right = up:Cross(hint)
-	if right.Magnitude < 1e-3 then
-		right = up:Cross(torso.CFrame.RightVector)
-	end
-	right = right.Unit
-	local centre = shoulder + dir * (math.clamp(len, 1.1, 2.1) - 1.0)
-	local armCF = CFrame.fromMatrix(centre, right, up)
-	joint.Transform = (torso.CFrame * joint.C0):Inverse() * armCF * joint.C1
-end
-
-RunService.PreSimulation:Connect(function()
+RunService.PreSimulation:Connect(function(dt)
 	local serverNow = workspace:GetServerTimeNow()
-	for model, sword in remoteSwords do
+	for model in remoteSwords do
+		held[model] = nil
 		local root = model:FindFirstChild("HumanoidRootPart")
-		local torso = model:FindFirstChild("Torso")
-		if model == player.Character or not root or not torso or not root:IsA("BasePart") or not torso:IsA("BasePart") then
-			sword:PivotTo(HIDDEN)
+		local hum = model:FindFirstChildOfClass("Humanoid")
+		if model == player.Character or not root or not root:IsA("BasePart") or (hum and hum.Health <= 0) then
 			continue
 		end
 		local action = model:GetAttribute("BladeAction")
 		local startedAt = model:GetAttribute("BladeStart")
-		local pose = SwingMath.Idle
-		if typeof(action) == "string" and action ~= "" and typeof(startedAt) == "number" then
-			pose = SwingMath.poseAt(action, serverNow - startedAt)
-		end
 		local pitch = model:GetAttribute("LookPitch")
-		local eye = SwingMath.eyeFromRoot(root.CFrame, typeof(pitch) == "number" and pitch or 0)
-		local swordCF = eye * pose
-		sword:PivotTo(swordCF)
-		aimArm(torso, "Right Shoulder", 1.5, swordCF * Vector3.new(0, 0, -0.1))
-		aimArm(torso, "Left Shoulder", -1.5, swordCF * Vector3.new(0, 0, 0.22))
+		local t = 0
+		if typeof(action) ~= "string" or typeof(startedAt) ~= "number" then
+			action = ""
+		else
+			t = serverNow - startedAt
+		end
+		local memory = memories[model]
+		if not memory then
+			memory = { dt = 0 }
+			memories[model] = memory
+		end
+		memory.dt = dt
+		local v = root.AssemblyLinearVelocity
+		local sol = ThirdPerson.solveAction(
+			action :: string,
+			t,
+			typeof(pitch) == "number" and pitch or 0,
+			Vector2.new(v.X, v.Z).Magnitude,
+			memory
+		)
+		if ThirdPerson.apply(model, sol, true) then
+			held[model] = sol.sword
+		end
+	end
+end)
+
+-- Placed after physics from the root's final CFrame, so the sword stays in
+-- the hands of a moving character instead of trailing a frame behind.
+RunService.PostSimulation:Connect(function()
+	for model, sword in remoteSwords do
+		local grip = held[model]
+		local root = model:FindFirstChild("HumanoidRootPart")
+		if grip and root and root:IsA("BasePart") then
+			sword:PivotTo(root.CFrame * grip)
+		else
+			sword:PivotTo(HIDDEN)
+		end
 	end
 end)
