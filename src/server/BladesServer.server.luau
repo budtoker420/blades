@@ -21,6 +21,7 @@ local Config = require(Blades.Config)
 local SwingMath = require(Blades.SwingMath)
 local Sweep = require(Blades.Sweep)
 local Rules = require(Blades.CombatRules)
+local DebugBus = require(Blades:WaitForChild("DebugBus")) -- no-op hooks unless BladesDebugServer is on
 local Remotes = Blades:WaitForChild("Remotes")
 local ActionRemote = Remotes.Action :: RemoteEvent
 local HitRemote = Remotes.Hit :: RemoteEvent
@@ -120,6 +121,7 @@ local function publish(model: Model, info: Info)
 end
 
 local function reject(player: Player?, reason: string)
+	DebugBus.serverReject(player, reason)
 	if player then
 		print(`[Blades] rejected hit from {player.Name}: {reason}`)
 		FeedbackRemote:FireClient(player, "Rejected", reason)
@@ -233,6 +235,7 @@ LookRemote.OnServerEvent:Connect(function(player, pitch)
 end)
 
 HitRemote.OnServerEvent:Connect(function(player, seq, target, partName)
+	DebugBus.serverHit(player, seq, target, partName)
 	local character = player.Character
 	if not alive(character) or typeof(seq) ~= "number" or typeof(partName) ~= "string" then
 		return
@@ -430,7 +433,7 @@ local function think(dummy: Model, info: Info, root: BasePart, t: number, dt: nu
 		if foe and dummy:GetAttribute("FaceTarget") and ((foeRoot :: BasePart).Position - root.Position).Magnitude > MAX_REACH + 4 then
 			return -- nobody close enough to swing at
 		end
-		local action = randomAttack()
+		local action = DebugBus.dummyAction(dummy) or randomAttack()
 		act(dummy, info, action, t)
 		if s.action ~= action then
 			return

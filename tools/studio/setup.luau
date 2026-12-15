@@ -63,6 +63,9 @@ action("Feint", Enum.InputActionType.Bool, {
 	Keyboard = { KeyCode = Enum.KeyCode.Q },
 	Gamepad = { KeyCode = Enum.KeyCode.ButtonB },
 })
+action("DebugMenu", Enum.InputActionType.Bool, { -- BladesDebug panel (Studio / place creator only)
+	Keyboard = { KeyCode = Enum.KeyCode.F2 },
+})
 
 local blades = ensure(ReplicatedStorage, "Folder", "Blades")
 local remotes = fresh(blades, "Folder", "Remotes")

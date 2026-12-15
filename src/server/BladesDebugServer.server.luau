@@ -1,0 +1,227 @@
+--!strict
+-- Debug menu, server half. Only Studio sessions and the place's creator (the
+-- owner, for a group game) may use it. Creates ReplicatedStorage.Blades.
+-- DebugRemotes:
+--   Subscribe  client -> server  (on: boolean) receive hit validation reports
+--   Report     server -> client  one table per hit claim the server validated
+--   Dummy      client -> server  (command, dummy?, value?) dummy controls
+-- The server-side DebugBus hooks are filled only while someone is subscribed
+-- (reports) or a dummy has a forced attack (dummyAction).
+
+local CollectionService = game:GetService("CollectionService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local Blades = ReplicatedStorage:WaitForChild("Blades")
+local Config = require(Blades:WaitForChild("Config")) :: any
+local SwingMath = require(Blades:WaitForChild("SwingMath")) :: any
+local DebugBus = require(Blades:WaitForChild("DebugBus"))
+
+local swordAsset = ReplicatedStorage:WaitForChild("Assets"):WaitForChild("Longsword")
+local BLADE_BASE = swordAsset:GetAttribute("BladeBase") :: number
+local BLADE_TIP = swordAsset:GetAttribute("BladeTip") :: number
+
+local function ensureFolder(): Instance
+	local f = Blades:FindFirstChild("DebugRemotes")
+	if not f then
+		f = Instance.new("Folder")
+		f.Name = "DebugRemotes"
+		f.Parent = Blades
+	end
+	return f :: Instance
+end
+local folder = ensureFolder()
+
+local function remote(name: string): RemoteEvent
+	local r = folder:FindFirstChild(name)
+	if not r then
+		r = Instance.new("RemoteEvent")
+		r.Name = name
+		r.Parent = folder
+	end
+	return r :: RemoteEvent
+end
+local SubscribeRemote = remote("Subscribe")
+local ReportRemote = remote("Report")
+local DummyRemote = remote("Dummy")
+
+local allowed: { [Player]: boolean } = {}
+local function isAllowed(player: Player): boolean
+	local known = allowed[player]
+	if known ~= nil then
+		return known
+	end
+	local ok = false
+	if RunService:IsStudio() then
+		ok = true
+	elseif game.CreatorType == Enum.CreatorType.User then
+		ok = player.UserId == game.CreatorId
+	else
+		local success, rank = pcall(player.GetRankInGroup, player, game.CreatorId)
+		ok = success and rank >= 255
+	end
+	allowed[player] = ok
+	return ok
+end
+
+-- Hit reports -------------------------------------------------------------------
+local subscribers: { [Player]: boolean } = {}
+local pending: { [Player]: { { [string]: any } } } = {}
+
+local function send(record: { [string]: any })
+	for player in subscribers do
+		ReportRemote:FireClient(player, record)
+	end
+end
+
+-- Snapshot of what the server sees as the claim arrives. The combat script's
+-- own checks run straight after, in the same resumption; a rejection marks
+-- the record through serverReject, and the record is sent once they finish.
+local function onServerHit(player: Player, seq: any, target: any, partName: any)
+	local now = workspace:GetServerTimeNow()
+	local character = player.Character
+	local record: { [string]: any } = {
+		seq = seq,
+		attacker = character,
+		target = target,
+		partName = partName,
+		serverTime = now,
+		result = "Passed",
+	}
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if character and root and root:IsA("BasePart") then
+		record.attackerRoot = root.CFrame
+		local action = character:GetAttribute("BladeAction")
+		local start = character:GetAttribute("BladeStart")
+		if typeof(action) == "string" and typeof(start) == "number" then
+			local elapsed = now - start
+			local pitch = character:GetAttribute("LookPitch")
+			local eye = SwingMath.eyeFromRoot(root.CFrame, if typeof(pitch) == "number" then pitch else 0)
+			local pose, phase, progress = SwingMath.poseAt(action, elapsed)
+			local sword = eye * pose
+			record.action = action
+			record.elapsed = elapsed
+			record.phase = phase
+			record.progress = progress
+			record.bladeBase = sword * Vector3.new(0, 0, -BLADE_BASE)
+			record.bladeTip = sword * Vector3.new(0, 0, -BLADE_TIP)
+		end
+	end
+	if typeof(target) == "Instance" and target:IsA("Model") then
+		local part = typeof(partName) == "string" and target:FindFirstChild(partName)
+		if part and part:IsA("BasePart") then
+			record.partPosition = part.Position
+		end
+		local tRoot = target:FindFirstChild("HumanoidRootPart")
+		if tRoot and tRoot:IsA("BasePart") then
+			record.targetRoot = tRoot.CFrame
+		end
+	end
+	local list = pending[player]
+	if not list then
+		list = {}
+		pending[player] = list
+	end
+	table.insert(list, record)
+	task.defer(function()
+		local i = table.find(list, record)
+		if i then
+			table.remove(list, i)
+		end
+		if #list == 0 and pending[player] == list then
+			pending[player] = nil
+		end
+		send(record)
+	end)
+end
+
+local function onServerReject(player: Player?, reason: any)
+	local list = player and pending[player]
+	local record = list and list[#list]
+	if record and record.result ~= "Rejected" then
+		record.result = "Rejected"
+		record.reason = tostring(reason)
+	end
+end
+
+local function refreshReportHooks()
+	if next(subscribers) then
+		DebugBus.serverHit = onServerHit
+		DebugBus.serverReject = onServerReject
+	else
+		DebugBus.serverHit = DebugBus.noop
+		DebugBus.serverReject = DebugBus.noop
+		table.clear(pending)
+	end
+end
+
+SubscribeRemote.OnServerEvent:Connect(function(player, on)
+	if not isAllowed(player) then
+		return
+	end
+	subscribers[player] = if on == true then true else nil
+	refreshReportHooks()
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+	subscribers[player] = nil
+	allowed[player] = nil
+	pending[player] = nil
+	refreshReportHooks()
+end)
+
+-- Dummy controls ------------------------------------------------------------------
+-- A dummy with the DebugRepeat attribute (an action name) attacks with that
+-- action every time it attacks; setting it also switches AutoAttack on.
+local function forcedAction(dummy: Model): string?
+	local action = dummy:GetAttribute("DebugRepeat")
+	if typeof(action) == "string" and Config.Actions[action] then
+		return action
+	end
+	return nil
+end
+
+local function isDummy(model: any): boolean
+	return typeof(model) == "Instance"
+		and model:IsA("Model")
+		and CollectionService:HasTag(model, "Combatant")
+		and model:GetAttribute("IsDummy") == true
+end
+
+local function heal(dummy: Model)
+	local hum = dummy:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.Health = hum.MaxHealth
+	end
+end
+
+DummyRemote.OnServerEvent:Connect(function(player, command, dummy, value)
+	if not isAllowed(player) or typeof(command) ~= "string" then
+		return
+	end
+	if command == "HealAll" then
+		for _, model in CollectionService:GetTagged("Combatant") do
+			if isDummy(model) then
+				heal(model)
+			end
+		end
+		return
+	end
+	if not isDummy(dummy) then
+		return
+	end
+	if command == "AutoAttack" then
+		dummy:SetAttribute("AutoAttack", value == true)
+	elseif command == "Repeat" then
+		if typeof(value) == "string" and Config.Actions[value] then
+			dummy:SetAttribute("DebugRepeat", value)
+			dummy:SetAttribute("AutoAttack", true)
+			DebugBus.dummyAction = forcedAction
+		else
+			dummy:SetAttribute("DebugRepeat", nil)
+		end
+	elseif command == "Heal" then
+		heal(dummy)
+	end
+end)
