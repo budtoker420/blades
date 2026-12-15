@@ -65,6 +65,9 @@ type Bot = {
 	circleSign: number,
 	circleFlipAt: number,
 	walkSmooth: number, -- eased walk speed scale (CombatRules.moveStep)
+	vel: Vector3, -- eased walk velocity, before the lunge (BotBrain.accelerate)
+	sentVel: Vector3, -- MoveVelocity last written...
+	sentAt: number, -- ...and when
 	stats: { [string]: number },
 }
 type Info = {
@@ -570,8 +573,18 @@ end
 --     Invoke("Start", nameA, nameB) / Invoke("Stop") / Invoke("Status"), each
 --     returning the status { running, a, b, score } (+ scoreA, scoreB,
 --     rounds, elapsed, stats while running; error when a command failed)
+--   dummy attribute MoveVelocity      Vector3 studs/s, world space, Y = 0: the
+--     horizontal motion the bot code actually applied (after the separation /
+--     arena clamps and refused steps). Written when it changes by more than
+--     BotBrain.SendSpeed or SendAngle, at most every SendInterval; an exact
+--     zero is written at once on stopping, on a teleport and when the duel
+--     ends. nil on a dummy that never duelled (treat as zero).
+--   dummy attribute MoveTeleport      server time (GetServerTimeNow) of the
+--     last teleport (round reset, duel start / end); MoveVelocity is zero then
 -- Movement is kinematic: roots stay anchored and are slid along the terrain
--- every Heartbeat (their velocity reads zero, so clients draw a planted stance).
+-- every Heartbeat (their velocity reads zero, hence MoveVelocity). The walk
+-- velocity eases toward the steer (BotBrain.accelerate) and a Heartbeat hitch
+-- moves and turns a bot at most BotBrain.MaxStepDt.
 -- Only one duel runs at a time; a new pair replaces the old one.
 
 type Duel = {
@@ -645,6 +658,20 @@ local function placeRoot(model: Model, root: BasePart, cf: CFrame)
 	model:PivotTo(cf * root.CFrame:ToObjectSpace(model:GetPivot()))
 end
 
+-- A teleport: no velocity, and a timestamp so clients do not smooth across it.
+local function markTeleport(model: Model, t: number)
+	model:SetAttribute("MoveVelocity", Vector3.zero)
+	model:SetAttribute("MoveTeleport", t)
+end
+
+-- MoveVelocity for the motion just applied, when worth an update.
+local function sendMove(model: Model, bot: Bot, v: Vector3, t: number)
+	if BotBrain.shouldSend(bot.sentVel, v, t - bot.sentAt) then
+		bot.sentVel, bot.sentAt = v, t
+		model:SetAttribute("MoveVelocity", v)
+	end
+end
+
 local function heal(model: Model)
 	local hum = model:FindFirstChildOfClass("Humanoid")
 	if hum then
@@ -670,6 +697,8 @@ local function resetBot(model: Model, info: Info, t: number)
 	if root then
 		placeRoot(model, root, bot.spot)
 	end
+	markTeleport(model, t)
+	bot.vel, bot.sentVel, bot.sentAt = Vector3.zero, Vector3.zero, t
 	clearCombat(model, info, t)
 	bot.traits = BotBrain.vary(bot.base, bot.rng :: any, 0.2)
 	bot.plans = {}
@@ -751,6 +780,9 @@ local function beginDuel(a: Model, b: Model)
 			circleSign = traits.circleDir,
 			circleFlipAt = t + 2 + rng:NextNumber() * 3,
 			walkSmooth = 1,
+			vel = Vector3.zero,
+			sentVel = Vector3.zero,
+			sentAt = t,
 			stats = newStats(),
 		}
 		resetBot(model, info, t)
@@ -774,6 +806,7 @@ local function endDuel()
 			info.bot = nil
 			if model.Parent then
 				model:PivotTo(bot.original)
+				markTeleport(model, t)
 				clearCombat(model, info, t)
 			end
 		end
@@ -897,6 +930,9 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 					resetBot(m, i, t)
 				end
 			end
+		else
+			bot.vel = Vector3.zero
+			sendMove(model, bot, Vector3.zero, t)
 		end
 		return
 	end
@@ -904,6 +940,8 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	local oinfo = infos[opp]
 	local oRoot = opp:FindFirstChild("HumanoidRootPart")
 	if not oinfo or not oRoot or not oRoot:IsA("BasePart") then
+		bot.vel = Vector3.zero
+		sendMove(model, bot, Vector3.zero, t)
 		return
 	end
 	local s, os_ = info.rules, oinfo.rules
@@ -1030,11 +1068,14 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		end
 	end
 
+	-- a Heartbeat hitch moves and turns the bot at most MaxStepDt (no jump)
+	local stepDt = BotBrain.stepDt(dt)
+
 	-- face the opponent (with a wobble), no faster than an attack allows
 	local rate = BotBrain.turnRate(traits.turnRate, Rules.turnCap(s, t, Config))
 	local want = BotBrain.yawToward(root.Position, oRoot.Position)
 		+ math.rad(traits.aimError) * math.sin(t * 1.3 + bot.aimPhase)
-	local yaw = BotBrain.turnStep(yawOf(root.CFrame), want, rate, dt)
+	local yaw = BotBrain.turnStep(yawOf(root.CFrame), want, rate, stepDt)
 
 	-- hold range, drift sideways, keep off the arena edge and other fighters
 	if t >= bot.circleFlipAt then
@@ -1059,13 +1100,18 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		circle = circle,
 		phase = if moveStep then nil else (Rules.phaseOf(s, t, Config)),
 	})
+	local lunge = 1
 	if moveStep then
 		local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
 		local forward = if vel.Magnitude > 0.1 and look.Magnitude > 1e-3 then look.Unit:Dot(vel.Unit) else nil
-		local mult, eased = moveStep(bot.walkSmooth, s, t, dt, Config, forward)
+		local mult, eased = moveStep(bot.walkSmooth, s, t, stepDt, Config, forward)
 		bot.walkSmooth = eased
-		vel *= mult
+		vel *= eased
+		lunge = if eased > 1e-6 then mult / eased else 1
 	end
+	-- speed ramps toward the steer instead of stepping; the short lunge pulse
+	-- rides on top so the easing does not flatten it
+	bot.vel = BotBrain.accelerate(bot.vel, vel, stepDt, BotBrain.MoveAccelTime)
 	local obstacles = {}
 	for _, other in CollectionService:GetTagged("Combatant") do
 		local r = if other ~= model then other:FindFirstChild("HumanoidRootPart") else nil
@@ -1073,15 +1119,22 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 			table.insert(obstacles, r.Position)
 		end
 	end
-	local p = BotBrain.stepPosition(root.Position, vel, dt, d.center, BotBrain.ArenaRadius, obstacles, BotBrain.MinSeparation)
-	local y = groundY(p.X, p.Z, root.Position.Y)
-	if not y or math.abs(y + BotBrain.RootHeight - root.Position.Y) > 2 then
+	local from = root.Position
+	local p = BotBrain.stepPosition(from, bot.vel * lunge, stepDt, d.center, BotBrain.ArenaRadius, obstacles, BotBrain.MinSeparation)
+	local y = groundY(p.X, p.Z, from.Y)
+	if not y or math.abs(y + BotBrain.RootHeight - from.Y) > 2 then
 		-- no ground there, or a step too steep: stay put
-		p = root.Position
-		y = groundY(p.X, p.Z, root.Position.Y)
+		p = from
+		y = groundY(p.X, p.Z, from.Y)
 	end
-	local height = if y then y + BotBrain.RootHeight else root.Position.Y
+	local height = if y then y + BotBrain.RootHeight else from.Y
 	placeRoot(model, root, CFrame.new(p.X, height, p.Z) * CFrame.Angles(0, yaw, 0))
+	-- tell clients the motion actually made; blocked, it starts again from rest
+	local moved = BotBrain.flatVelocity(from, p, stepDt)
+	if moved == Vector3.zero then
+		bot.vel = Vector3.zero
+	end
+	sendMove(model, bot, moved, t)
 end
 
 local function duelStatus(): { [string]: any }

@@ -20,6 +20,13 @@ BotBrain.ArenaRadius = 12 -- bots stay this close to the midpoint of their start
 BotBrain.StartGap = 9 -- distance between the two start spots
 BotBrain.MinSeparation = 2.6 -- roots never get closer than this (bodies do not overlap)
 BotBrain.SafeRange = 7.5 -- where a tired bot backs off to (out of reach of a lunge)
+BotBrain.MoveAccelTime = 0.12 -- seconds: walk velocity eases toward the steer (time constant)
+BotBrain.MaxStepDt = 0.1 -- a longer frame (a hitch) moves and turns a bot this long at most
+BotBrain.StopSpeed = 0.05 -- studs/s: slower than this counts as standing still
+-- MoveVelocity attribute updates (clients animate the walk from it)
+BotBrain.SendInterval = 1 / 15 -- seconds between updates at most...
+BotBrain.SendSpeed = 0.5 -- ...and only for a speed change above this (studs/s)...
+BotBrain.SendAngle = 10 -- ...or a turn of the direction above this (degrees)
 
 export type Rng = { NextNumber: (any) -> number, NextInteger: (any, number, number) -> number }
 
@@ -232,6 +239,55 @@ function BotBrain.stepPosition(
 		end
 	end
 	return Vector3.new(p.X, pos.Y, p.Z)
+end
+
+-- The dt one movement step uses: a hitch is not made up in one jump.
+function BotBrain.stepDt(dt: number): number
+	return math.clamp(dt, 0, BotBrain.MaxStepDt)
+end
+
+-- Horizontal velocity eased from `current` toward `target` for dt (time
+-- constant tau), so speed ramps up and down instead of stepping. Frame-rate
+-- independent: two half steps land where one whole step does. Settles on an
+-- exact zero once a stopping bot is slower than StopSpeed.
+function BotBrain.accelerate(current: Vector3, target: Vector3, dt: number, tau: number): Vector3
+	local c, goal = current * FLAT, target * FLAT
+	local v = if tau <= 0 then goal elseif dt <= 0 then c else goal + (c - goal) * math.exp(-dt / tau)
+	if goal.Magnitude < 1e-6 and v.Magnitude < BotBrain.StopSpeed then
+		return Vector3.zero
+	end
+	return v
+end
+
+-- Horizontal velocity of the move actually made from `from` to `to` in dt:
+-- an exact zero for no move (a refused step) or one slower than StopSpeed.
+function BotBrain.flatVelocity(from: Vector3, to: Vector3, dt: number): Vector3
+	if dt <= 0 then
+		return Vector3.zero
+	end
+	local v = (to - from) * FLAT / dt
+	return if v.Magnitude < BotBrain.StopSpeed then Vector3.zero else v
+end
+
+-- Whether to write velocity v when `sent` was the last one written, `since`
+-- seconds ago. A stop (exact zero) goes out at once; anything else at most
+-- once per SendInterval, and only a start from zero or a change of speed
+-- above SendSpeed or of direction above SendAngle.
+function BotBrain.shouldSend(sent: Vector3, v: Vector3, since: number): boolean
+	if v == sent then
+		return false
+	end
+	if v == Vector3.zero then
+		return true
+	end
+	if since < BotBrain.SendInterval then
+		return false
+	end
+	if sent == Vector3.zero or math.abs(v.Magnitude - sent.Magnitude) > BotBrain.SendSpeed then
+		return true
+	end
+	-- a turn of a crawl is not worth an update; the speed check covers it
+	return v.Magnitude >= BotBrain.SendSpeed and v.Unit:Dot(sent.Unit) < math.cos(math.rad(BotBrain.SendAngle))
 end
 
 -- Two start spots `gap` apart on the line between two points, centred on

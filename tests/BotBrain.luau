@@ -308,6 +308,146 @@ function Tests.run()
 		expect.near(((a + b) / 2 - mid).Magnitude, 0, "centred")
 	end)
 
+	-- Smooth motion ----------------------------------------------------------------------
+
+	-- Easing is frame-rate independent: ten small steps land where one big one does.
+	test("accelerate is frame-rate independent", function()
+		local target = Vector3.new(7, 0, 0)
+		local one = B.accelerate(Vector3.zero, target, 0.1, 0.12)
+		local ten = Vector3.zero
+		for _ = 1, 10 do
+			ten = B.accelerate(ten, target, 0.01, 0.12)
+		end
+		expect.near((one - ten).Magnitude, 0, "difference", 1e-6)
+	end)
+
+	-- Speed ramps up instead of stepping, and arrives within a fraction of a second.
+	test("accelerate ramps toward the target speed", function()
+		local target = Vector3.new(0, 0, -7)
+		local v = B.accelerate(Vector3.zero, target, 1 / 60, B.MoveAccelTime)
+		expect.truthy(v.Magnitude > 0 and v.Magnitude < 7 * 0.25, "first frame " .. v.Magnitude)
+		for _ = 1, 60 do
+			v = B.accelerate(v, target, 1 / 60, B.MoveAccelTime)
+		end
+		expect.near((v - target).Magnitude, 0, "after a second", 0.05)
+	end)
+
+	-- Speed ramps down too, and a stopping bot ends on an exact zero.
+	test("accelerate decelerates to an exact zero", function()
+		local v = Vector3.new(7, 0, 0)
+		local first = B.accelerate(v, Vector3.zero, 1 / 60, B.MoveAccelTime)
+		expect.truthy(first.Magnitude > 7 * 0.75, "no sudden stop " .. first.Magnitude)
+		v = first
+		for _ = 1, 120 do
+			v = B.accelerate(v, Vector3.zero, 1 / 60, B.MoveAccelTime)
+		end
+		expect.truthy(v == Vector3.zero, "exact zero, got " .. tostring(v))
+	end)
+
+	-- The eased velocity is horizontal; no time constant means no easing.
+	test("accelerate stays flat and tau 0 jumps to the target", function()
+		local v = B.accelerate(Vector3.new(1, 5, 0), Vector3.new(3, -2, 1), 0.05, 0.12)
+		expect.eq(v.Y, 0, "Y")
+		local snap = B.accelerate(Vector3.zero, Vector3.new(3, 0, 1), 0.016, 0)
+		expect.near((snap - Vector3.new(3, 0, 1)).Magnitude, 0, "tau 0")
+		local hold = B.accelerate(Vector3.new(2, 0, 0), Vector3.new(5, 0, 0), 0, 0.12)
+		expect.near(hold.X, 2, "dt 0 keeps the velocity")
+	end)
+
+	-- A Heartbeat hitch is not made up in one jump.
+	test("stepDt caps a hitch at MaxStepDt", function()
+		expect.near(B.stepDt(1 / 60), 1 / 60, "normal frame")
+		expect.eq(B.stepDt(0.5), B.MaxStepDt, "hitch")
+		expect.eq(B.stepDt(-1), 0, "negative")
+		local p = B.stepPosition(Vector3.zero, Vector3.new(8, 0, 0), B.stepDt(0.5), center, 12, {}, 2.6)
+		expect.truthy(p.Magnitude <= 8 * B.MaxStepDt + 1e-6, "moved " .. p.Magnitude)
+	end)
+
+	-- Turning is dt based: many small turns equal one big one.
+	test("turnStep is frame-rate independent", function()
+		local yaw = 0
+		for _ = 1, 10 do
+			yaw = B.turnStep(yaw, math.rad(120), 200, 0.01)
+		end
+		expect.near(yaw, B.turnStep(0, math.rad(120), 200, 0.1), "yaw", 1e-9)
+	end)
+
+	-- The reported velocity is the move made, flat, and exactly zero for none.
+	test("flatVelocity reports the applied move", function()
+		local v = B.flatVelocity(Vector3.new(0, 3, 0), Vector3.new(0.1, 3.4, -0.05), 0.02)
+		expect.near((v - Vector3.new(5, 0, -2.5)).Magnitude, 0, "velocity", 1e-6)
+		expect.eq(v.Y, 0, "Y")
+		expect.truthy(B.flatVelocity(Vector3.one, Vector3.one, 1 / 60) == Vector3.zero, "no move")
+		expect.truthy(B.flatVelocity(Vector3.zero, Vector3.new(1e-4, 0, 0), 1 / 60) == Vector3.zero, "crawl")
+		expect.truthy(B.flatVelocity(Vector3.zero, Vector3.new(1, 0, 0), 0) == Vector3.zero, "dt 0")
+	end)
+
+	-- A step refused by the separation rule reports zero, not the steer.
+	test("flatVelocity of a refused step is zero", function()
+		local pos = Vector3.new(11.5, 0, 0)
+		-- pinned between the arena edge and an obstacle: stepPosition refuses
+		local obstacle = Vector3.new(12.5, 0, 0)
+		local p = B.stepPosition(pos, Vector3.new(30, 0, 0), 0.1, center, 12, { obstacle }, 2.6)
+		local v = B.flatVelocity(pos, p, 0.1)
+		expect.truthy(p == pos, "refused")
+		expect.truthy(v == Vector3.zero, "zero velocity")
+	end)
+
+	-- Update policy -----------------------------------------------------------------------
+
+	local after = B.SendInterval + 1e-3
+	-- A stop is written at once, even right after another update.
+	test("shouldSend: a stop goes out at once", function()
+		expect.truthy(B.shouldSend(Vector3.new(5, 0, 0), Vector3.zero, 0), "stop")
+		expect.falsy(B.shouldSend(Vector3.zero, Vector3.zero, 10), "already stopped")
+	end)
+
+	-- Starting to move is written, but not faster than the rate limit.
+	test("shouldSend: a start obeys the rate limit", function()
+		expect.falsy(B.shouldSend(Vector3.zero, Vector3.new(1, 0, 0), 0.01), "too soon")
+		expect.truthy(B.shouldSend(Vector3.zero, Vector3.new(0.2, 0, 0), after), "start")
+	end)
+
+	-- Small changes are not worth an update; real ones are, after the interval.
+	test("shouldSend: only meaningful changes", function()
+		local sent = Vector3.new(6, 0, 0)
+		expect.falsy(B.shouldSend(sent, Vector3.new(6.3, 0, 0), 1), "small speed change")
+		expect.truthy(B.shouldSend(sent, Vector3.new(7, 0, 0), after), "1 stud/s faster")
+		expect.falsy(B.shouldSend(sent, Vector3.new(7, 0, 0), 0.02), "1 stud/s faster, too soon")
+		local turned5 = CFrame.Angles(0, math.rad(5), 0):VectorToWorldSpace(sent)
+		local turned15 = CFrame.Angles(0, math.rad(15), 0):VectorToWorldSpace(sent)
+		expect.falsy(B.shouldSend(sent, turned5, 1), "5 degree turn")
+		expect.truthy(B.shouldSend(sent, turned15, after), "15 degree turn")
+	end)
+
+	-- A simulated duel step loop writes at most ~15 updates a second and ends
+	-- on an exact zero that matches the last motion.
+	test("velocity updates stay under the rate limit in a simulated walk", function()
+		local dt = 1 / 60
+		local pos, vel, sent, sentAt, t = Vector3.zero, Vector3.zero, Vector3.zero, 0, 0
+		local writes = 0
+		local opp = Vector3.new(0, 0, -11)
+		for frame = 1, 240 do
+			t += dt
+			local target = if frame <= 180
+				then B.steer(ctx({ pos = pos, opp = opp, circle = 1.5 * math.sin(frame / 20) }))
+				else Vector3.zero
+			vel = B.accelerate(vel, target, dt, B.MoveAccelTime)
+			local p = B.stepPosition(pos, vel, dt, center, 12, { opp }, 2.6)
+			local moved = B.flatVelocity(pos, p, dt)
+			expect.truthy(moved.Magnitude <= 7 + 1e-3, "speed " .. moved.Magnitude)
+			pos = p
+			if B.shouldSend(sent, moved, t - sentAt) then
+				expect.truthy(moved == Vector3.zero or t - sentAt >= B.SendInterval, "rate")
+				sent, sentAt = moved, t
+				writes += 1
+			end
+		end
+		expect.truthy(writes > 3, "some updates (" .. writes .. ")")
+		expect.truthy(writes <= 4 * 15 + 2, "at most ~15 a second (" .. writes .. ")")
+		expect.truthy(sent == Vector3.zero, "ends on zero, got " .. tostring(sent))
+	end)
+
 	-- Defence --------------------------------------------------------------------------
 
 	local function threat(over)
