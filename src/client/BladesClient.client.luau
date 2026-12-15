@@ -645,7 +645,10 @@ end)
 -- The whole body is posed by ThirdPerson from the same eye-space pose the
 -- attacker's own client sweeps with: torso twist and lean, head, stance and
 -- both arms on the grip. Joints are written in PreSimulation, after the
--- Animator, so walking legs survive underneath the stance.
+-- Animator, so walking legs survive underneath the stance. Dummies have no
+-- walk animation and an anchored root the server slides (its velocity reads
+-- zero), so ThirdPerson.stepMotion walks their legs from how they really move
+-- and draws them from a root that moves smoothly between replicated steps.
 local ThirdPerson = require(Blades:WaitForChild("ThirdPerson"))
 
 local remoteFolder = Instance.new("Folder")
@@ -656,6 +659,7 @@ local remoteSwords: { [Model]: Model } = {}
 local held: { [Model]: CFrame } = {} -- this frame's sword, root space
 local memories: { [Model]: ThirdPerson.Memory } = {}
 local pitches: { [Model]: number } = {} -- drawn look pitch
+local motions: { [Model]: ThirdPerson.Motion } = {} -- dummies' walk and drawn root
 
 local function track(model: Instance)
 	if model:IsA("Model") and not remoteSwords[model] then
@@ -671,6 +675,7 @@ local function untrack(model: Instance)
 	held[model :: Model] = nil
 	memories[model :: Model] = nil
 	pitches[model :: Model] = nil
+	motions[model :: Model] = nil
 end
 CollectionService:GetInstanceAddedSignal("Combatant"):Connect(track)
 CollectionService:GetInstanceRemovedSignal("Combatant"):Connect(untrack)
@@ -694,6 +699,7 @@ RunService.PreSimulation:Connect(function(dt)
 			-- respawn or stream-in never blends from a stale pose
 			memories[model] = nil
 			pitches[model] = nil
+			motions[model] = nil
 			continue
 		end
 		local action = model:GetAttribute("BladeAction")
@@ -717,12 +723,30 @@ RunService.PreSimulation:Connect(function(dt)
 			memories[model] = memory
 		end
 		memory.dt = dt
-		local v = root.AssemblyLinearVelocity
-		local speed = Vector2.new(v.X, v.Z).Magnitude
-		local sol = ThirdPerson.solveAction(action :: string, t, pitch, speed, memory)
-		-- standing still: we pose the legs; moving: the walk animation keeps them
-		if ThirdPerson.apply(model, sol, true, speed < 1.5) then
-			held[model] = sol.sword
+		local speed: number, gait: ThirdPerson.Gait?, at: CFrame?
+		if model:GetAttribute("IsDummy") then
+			local motion = motions[model]
+			if not motion then
+				motion = ThirdPerson.newMotion()
+				motions[model] = motion
+			end
+			at, gait, speed = ThirdPerson.stepMotion(
+				motion,
+				root.CFrame,
+				model:GetAttribute("MoveVelocity"),
+				model:GetAttribute("MoveTeleport"),
+				dt
+			)
+		else
+			motions[model] = nil
+			local v = root.AssemblyLinearVelocity
+			speed = Vector2.new(v.X, v.Z).Magnitude
+		end
+		local sol = ThirdPerson.solveAction(action :: string, t, pitch, speed, memory, gait)
+		-- standing still: we pose the legs; moving: the walk animation keeps
+		-- them (dummies have none: their walk is ours)
+		if ThirdPerson.apply(model, sol, true, gait ~= nil or speed < 1.5, at) then
+			held[model] = if at then at * sol.sword else sol.sword
 		end
 	end
 end)

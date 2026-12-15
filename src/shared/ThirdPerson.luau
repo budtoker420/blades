@@ -66,6 +66,47 @@ local JUMP_SPEED = 45 -- studs/s allowed on the frame after a jump (no velocity 
 -- carry blends out through the windup so the release is the true pose.
 local CARRY = Vector3.new(-0.25, -0.7, 0.05)
 
+-- Walking, for characters with no walk animation of their own (dummies: an
+-- anchored root slid by the server, so no velocity and no Animate). The cycle
+-- advances with distance travelled, not time. Each foot is planted for DUTY
+-- of a cycle and stays where it was put on the ground (the drawn body moves
+-- and turns over it), then swings, lifted, to where the next step lands.
+-- Stopping, the cycle runs on until both feet are back where the stance has
+-- them; standing, the feet go with the stance as they always did.
+local LEG = 2 -- R6 leg, hip to sole
+local HOME = { Vector3.new(0.5, -3, 0), Vector3.new(-0.5, -3, 0) } -- soles under the hips, root space
+local LEG_HIP = { Vector3.new(1, -1, 0), Vector3.new(-1, -1, 0) } -- hip pivots, torso space
+local LEG_TOP = { Vector3.new(-0.5, 0, 0), Vector3.new(0.5, 0, 0) } -- top of each leg from its pivot
+local STEP_SCALE = 0.7 -- half-cycle stride (studs) = STEP_SCALE * sqrt(speed)...
+local STEP_MAX = 2.3 -- ...up to this
+local STEP_SIDE = 0.6 -- side steps are this much shorter
+local STEP_BACK = 0.8 -- and back steps this much
+local DUTY = 0.55 -- share of a cycle each foot is planted
+local FOOT_REACH = 1.6 -- studs a planted foot may trail before it is dragged
+local SETTLE_RATE = 1.8 -- cycles/s at least, while the feet are not home
+local SETTLE_EPS = 0.03 -- studs: home
+local CATCH_UP = 3 -- cycles/s the cycle may hurry to lift a trailing foot
+local LIFT = 0.1 -- swing foot lift: studs, plus...
+local LIFT_STRIDE = 0.1 -- ...this much per stud the foot travels
+local SWAY = 0.02 -- torso roll over the planted foot, radians per stud of sweep
+local WALK_FULL = 1.2 -- studs/s at which the sway is fully in
+local WALK_EASE = 0.12 -- seconds; the sway eases in and out
+-- Motion of an anchored root, as drawn
+local FLAT = Vector3.new(1, 0, 1)
+local VEL_SMOOTH = 0.08 -- seconds; eases the stepped MoveVelocity
+local EST_SMOOTH = 0.12 -- seconds; the estimate from root steps when there is none
+local TELEPORT_STEP = 4 -- studs in one frame: a teleport, not a step
+local DRAW_SMOOTH = 0.06 -- seconds; the drawn root closes on the replicated one
+local DRAW_SNAP = 1.5 -- studs; further than this and it just snaps
+
+-- One walk pose: each foot's step (X/Z: how far the walk moves the sole from
+-- where the stance puts it, root space studs; Y: lift) and the torso roll.
+export type Gait = {
+	legs: { Vector3 }, -- right, left
+	sway: number,
+	rest: { Vector3 }?, -- set by the solve: where the stance puts each sole, off HOME (flat)
+}
+
 export type Solution = {
 	torso: CFrame, -- root space
 	head: CFrame,
@@ -74,6 +115,7 @@ export type Solution = {
 	shift: Vector3, -- sword slide away from the true pose
 	legYaw: number,
 	stance: Vector2, -- right leg swing, left leg swing (radians, + forward)
+	gait: Gait?, -- walk steps on top of the stance
 }
 
 -- What the body is posed from: the sword before any slide (root space), the
@@ -125,6 +167,32 @@ local function torsoFrame(yaw: number, lean: number, roll: number, drop: number)
 		* CFrame.Angles(0, 0, roll)
 		* CFrame.Angles(0, -yaw, 0)
 		* CFrame.new(-HIP_LINE)
+end
+
+-- The walk's turn of a leg about its top (root-space axes): the shortest turn
+-- that moves the sole of a leg hanging along `down` (top to sole, studs) by
+-- `foot` (X/Z) across the ground. Also returns how far that sole is then off
+-- flat ground, the lift not counted.
+local function stepTurn(down: Vector3, foot: Vector3): (CFrame, number)
+	local x, z = down.X + foot.X, down.Z + foot.Z
+	local m = math.sqrt(x * x + z * z)
+	local reach = LEG * 0.95
+	if m > reach then
+		x, z, m = x * reach / m, z * reach / m, reach
+	end
+	local want = Vector3.new(x, -math.sqrt(LEG * LEG - m * m), z)
+	local axis = down:Cross(want)
+	local s = axis.Magnitude
+	local turn = if s > 1e-6 then CFrame.fromAxisAngle(axis / s, math.atan2(s, down:Dot(want))) else CFrame.identity
+	return turn, LEG + want.Y
+end
+
+-- How far a leg's sole is off flat ground before the body drops: the stance
+-- swing, turned with the legs, then the walk step and its lift.
+local function legRise(swing: number, legYaw: number, foot: Vector3): number
+	local down = (CFrame.Angles(0, legYaw, 0) * CFrame.Angles(swing, 0, 0)):VectorToWorldSpace(Vector3.new(0, -LEG, 0))
+	local _, rise = stepTurn(down, foot)
+	return rise + foot.Y
 end
 
 -- Push a hand out of the body. Hands stay in front of the chest: a hand
@@ -229,10 +297,28 @@ end
 -- The whole body from its targets: the torso, the sword slid to where both
 -- rigid arms can hold it, the arms on the grip and the head. `memory`
 -- smooths the sword slide over time; without it the solve is stateless.
-local function bodyOf(tg: Targets, pitch: number, memory: Memory?): Solution
+local function bodyOf(tg: Targets, pitch: number, memory: Memory?, gait: Gait?): Solution
 	local stance = tg.stance
-	local drop = 2 * (1 - math.cos(math.min(-stance.X, stance.Y)))
+	local legYaw = -tg.yaw * LEG_FOLLOW
+	-- the body drops until the lower sole is on the ground (with a walk, the
+	-- planted foot: the swinging one is lifted)
+	local drop = if gait
+		then math.max(
+			0,
+			math.min(legRise(stance.X, legYaw, gait.legs[1]), legRise(stance.Y, legYaw, gait.legs[2]))
+		)
+		else 2 * (1 - math.cos(math.min(-stance.X, stance.Y)))
 	local torso = torsoFrame(tg.yaw, tg.lean, tg.roll, drop)
+	if gait then
+		-- where the stance alone puts the soles, for the next step of the walk
+		local rest = table.create(2)
+		for i = 1, 2 do
+			local turn = CFrame.Angles(0, legYaw, 0) * CFrame.Angles(if i == 1 then stance.X else stance.Y, 0, 0)
+			local sole = torso * LEG_HIP[i] + turn * (LEG_TOP[i] + Vector3.new(0, -LEG, 0))
+			rest[i] = (sole - HOME[i]) * FLAT
+		end
+		gait.rest = rest
+	end
 	local sword = tg.sword
 	local shift = solveShift(torso, sword)
 	-- The reach and body limits are not all convex, so the slide can switch
@@ -261,8 +347,9 @@ local function bodyOf(tg: Targets, pitch: number, memory: Memory?): Solution
 		arms = arms,
 		sword = sword,
 		shift = shift,
-		legYaw = -tg.yaw * LEG_FOLLOW,
+		legYaw = legYaw,
 		stance = stance,
+		gait = gait,
 	}
 end
 
@@ -377,8 +464,16 @@ end
 -- caused it) is faded out over BLEND_TIME from what was drawn last frame,
 -- while the new motion plays on underneath: nothing pops and nothing is late.
 -- The targets are blended and the body re-solved, so the hands stay on the
--- grip throughout.
-function ThirdPerson.solveAction(action: string, t: number, pitch: number, speed: number?, memory: Memory?): Solution
+-- grip throughout. `gait` (from stepMotion) walks the legs under whatever the
+-- action does; its torso sway fades out through a strike.
+function ThirdPerson.solveAction(
+	action: string,
+	t: number,
+	pitch: number,
+	speed: number?,
+	memory: Memory?,
+	gait: Gait?
+): Solution
 	local pose, phase, progress = SwingMath.poseAt(action, t)
 	-- the lead fades in over the first LEAD seconds so starting an action
 	-- does not snap the body
@@ -391,6 +486,9 @@ function ThirdPerson.solveAction(action: string, t: number, pitch: number, speed
 		elseif phase == "Recovery" then smooth(progress)
 		else 1
 	local tg = targetsOf(pose, pitch, lead, drive, still, carry)
+	if gait then
+		tg.roll += gait.sway * carry
+	end
 	if memory then
 		local dt = math.max(memory.dt, 0)
 		local sig = signalsOf(pose, lead, carry, drive)
@@ -420,7 +518,176 @@ function ThirdPerson.solveAction(action: string, t: number, pitch: number, speed
 		end
 		memory.drawn = tg
 	end
-	return bodyOf(tg, pitch, memory)
+	return bodyOf(tg, pitch, memory, gait)
+end
+
+-- Walking -------------------------------------------------------------------------
+
+-- One foot: its step off home (root space, flat), where it lifted off, where
+-- it is planted (world; nil while swinging) and its lift.
+type Foot = { o: Vector3, from: Vector3, at: Vector3?, lift: number }
+
+-- Per character, kept by the caller (fresh after a respawn or stream-in).
+export type Motion = {
+	pos: Vector3?, -- the root's position last frame
+	est: Vector3, -- velocity estimated from the root's steps (world, flat)
+	vel: Vector3, -- smoothed velocity the walk and the drawing use
+	draw: Vector3?, -- where the root is drawn (world)
+	teleport: number?, -- the last MoveTeleport seen
+	dir: Vector3, -- direction of travel, root space (flat, unit)
+	phase: number, -- walk cycle, in cycles (the right foot plants at 0)
+	weight: number, -- 0 standing .. 1 walking (eased)
+	feet: { Foot }, -- right, left
+	gait: Gait?, -- last frame's walk pose (with the stance soles the solve put on it)
+	rest: { Vector3 }?, -- the stance soles the frame before
+}
+
+local NO_REST = { Vector3.zero, Vector3.zero }
+
+function ThirdPerson.newMotion(): Motion
+	local function foot(): Foot
+		return { o = Vector3.zero, from = Vector3.zero, lift = 0 }
+	end
+	return {
+		est = Vector3.zero,
+		vel = Vector3.zero,
+		dir = Vector3.new(0, 0, -1),
+		phase = 0,
+		weight = 0,
+		feet = { foot(), foot() },
+	}
+end
+
+-- Follows an anchored root that the server slides along (its velocity reads
+-- zero): returns where to draw the body (a root-space offset from the
+-- replicated root), the walk pose and the speed the solve should use.
+-- `moveVel` / `teleport` are the model's MoveVelocity / MoveTeleport
+-- attributes (anything else: the velocity is estimated from the root's
+-- steps). The replicated root moves in steps, not every frame, so the body
+-- is drawn from a root that runs on at the smoothed velocity and closes on
+-- the replicated one; the walk cycle runs off that same velocity.
+function ThirdPerson.stepMotion(m: Motion, root: CFrame, moveVel: any, teleport: any, dt: number): (CFrame, Gait, number)
+	dt = math.max(dt, 0)
+	local pos = root.Position
+	local last = m.pos
+	local reset = last == nil
+		or ((pos - last) * FLAT).Magnitude > TELEPORT_STEP
+		or (typeof(teleport) == "number" and m.teleport ~= nil and teleport ~= m.teleport)
+	if typeof(teleport) == "number" then
+		m.teleport = teleport
+	end
+	m.pos = pos
+	if reset then
+		m.est, m.vel, m.draw, m.weight = Vector3.zero, Vector3.zero, pos, 0
+	elseif dt > 0 then
+		local raw = (pos - last :: Vector3) * FLAT / dt
+		m.est += (raw - m.est) * (1 - math.exp(-dt / EST_SMOOTH))
+		local target = if typeof(moveVel) == "Vector3" then moveVel * FLAT else m.est
+		m.vel += (target - m.vel) * (1 - math.exp(-dt / VEL_SMOOTH))
+		local draw = (m.draw or pos) + m.vel * dt
+		local err = pos - draw
+		if err.Magnitude > DRAW_SNAP then
+			draw = pos
+		else
+			draw += err * (1 - math.exp(-dt / DRAW_SMOOTH))
+		end
+		m.draw = draw
+	end
+
+	local drawn = CFrame.new(m.draw or pos) * root.Rotation
+	-- where the stance (last frame's solve) puts each sole, off HOME: the feet
+	-- settle there, and a planted foot follows it as far as the body is
+	-- standing rather than walking
+	local known = if m.gait then m.gait.rest else nil
+	local before = m.rest
+	m.rest = known
+	local rest = known or NO_REST
+	local lastRest = before or rest
+	if reset or (known and not before) then
+		for i, f in m.feet do
+			f.o, f.from, f.lift, f.at = rest[i], rest[i], 0, drawn * (HOME[i] + rest[i])
+		end
+	end
+
+	local v = root:VectorToObjectSpace(m.vel) * FLAT
+	local speed = v.Magnitude
+	if speed > 0.05 then
+		m.dir = v / speed
+	end
+	local walking = smooth(speed / WALK_FULL)
+	m.weight += (walking - m.weight) * (1 - math.exp(-dt / WALK_EASE))
+	local dir = m.dir
+	-- side and back steps are shorter (and quicker)
+	local scale = 1 - (1 - STEP_SIDE) * dir.X * dir.X - (1 - STEP_BACK) * math.max(dir.Z, 0) ^ 2
+	local half = math.min(STEP_SCALE * math.sqrt(speed), STEP_MAX) * scale
+	local sweep = DUTY * 2 * half
+	local rate = if half > 1e-4 then speed / (2 * half) else 0 -- cycles/s
+	-- slowing to a stop, the cycle runs on to bring the feet home
+	for i, f in m.feet do
+		if (f.o - lastRest[i]).Magnitude > SETTLE_EPS or f.lift > 1e-3 then
+			rate = math.max(rate, SETTLE_RATE * (1 - walking))
+			break
+		end
+	end
+	m.phase = (m.phase + rate * dt) % 1
+	-- the next step lands half a sweep ahead; stepping sideways the feet only
+	-- ever move outward, so they never cross
+	local lands = table.create(2)
+	for i, f in m.feet do
+		local side = if i == 1 then 1 else -1
+		local land = rest[i] + dir * (sweep / 2) + Vector3.new(side * sweep / 2 * math.abs(dir.X), 0, 0)
+		lands[i] = land
+		-- however the speed or heading changed, a planted foot lifts off once
+		-- it has trailed a whole sweep from where its step landed (the cycle
+		-- hurries, so the swinging foot does not jump)
+		local u = (m.phase + (i - 1) * 0.5) % 1
+		if f.at and u < DUTY and speed > 0.05 then
+			local along = (drawn:PointToObjectSpace(f.at :: Vector3) - HOME[i]):Dot(dir)
+			local due = DUTY * math.min((land:Dot(dir) - along) / math.max(sweep, 1e-3), 1)
+			if due > u then
+				m.phase = (m.phase + math.min(due - u, CATCH_UP * dt)) % 1
+			end
+		end
+	end
+	local legs = table.create(2)
+	for i, f in m.feet do
+		local land = lands[i]
+		local u = (m.phase + (i - 1) * 0.5) % 1
+		if u < DUTY then
+			if not f.at then
+				-- just landed: where the swing ended, carried back since
+				f.at = drawn * (HOME[i] + land - v * (if rate > 0 then u / rate else 0))
+			end
+			-- planted: it stays put on the ground while the body moves over it
+			local o = (drawn:PointToObjectSpace(f.at :: Vector3) - HOME[i]) * FLAT
+				+ (rest[i] - lastRest[i]) * (1 - m.weight)
+			local off = o - rest[i]
+			if off.Magnitude > FOOT_REACH then
+				o = rest[i] + off.Unit * FOOT_REACH
+			end
+			f.at = drawn * (HOME[i] + o)
+			f.o, f.from, f.lift = o, o, 0
+		else
+			-- swinging: a cubic from lift-off to the landing spot that leaves and
+			-- lands at the planted foot's speed, so it never jerks
+			f.at = nil
+			local w = (u - DUTY) / (1 - DUTY)
+			local slope = if rate > 0 then v * (-(1 - DUTY) / rate) else Vector3.zero
+			local w2, w3 = w * w, w * w * w
+			f.o = (2 * w3 - 3 * w2 + 1) * f.from
+				+ (w3 - 2 * w2 + w) * slope
+				+ (3 * w2 - 2 * w3) * land
+				+ (w3 - w2) * slope
+			local travel = (land - f.from).Magnitude
+			f.lift = (LIFT + LIFT_STRIDE * travel) * math.min(1, travel / 0.3) * math.sin(math.pi * w)
+		end
+		legs[i] = Vector3.new(f.o.X - rest[i].X, f.lift, f.o.Z - rest[i].Z)
+	end
+	-- the torso rolls a little over the planted foot (the right one at DUTY / 2)
+	local sway = -SWAY * sweep * m.weight * math.cos(2 * math.pi * (m.phase - DUTY / 2))
+	local gait: Gait = { legs = legs, sway = sway }
+	m.gait = gait -- the solve records the stance soles on it
+	return root:ToObjectSpace(drawn), gait, speed
 end
 
 -- Joint bookkeeping: what we wrote last frame and what it was built on, so a
@@ -448,14 +715,21 @@ local function joint(parent: Instance?, name: string): Motor6D?
 	return if j and j:IsA("Motor6D") then j else nil
 end
 
--- Root-space CFrames for every R6 body part, given a solution. Leg poses keep
--- the Animator's current leg pose (walking) and add the stance on top. With
--- `write`, also writes the Motor6D Transforms. Returns nil if the rig is not
--- a complete R6 rig.
+-- Root-space CFrames for every R6 body part, given a solution: the stance
+-- legs (plus the solution's walk steps, if any), the rest as solved. With
+-- `write`, also writes the Motor6D Transforms. `at` (root space, from
+-- stepMotion) moves the whole drawn body off the root. Returns nil if the rig
+-- is not a complete R6 rig.
 local LIMBS = { { "Right Shoulder", "Right Arm" }, { "Left Shoulder", "Left Arm" } }
 local LEGS = { { "Right Hip", "Right Leg" }, { "Left Hip", "Left Leg" } }
 
-function ThirdPerson.apply(model: Model, sol: Solution, write: boolean, writeLegs: boolean?): { [string]: CFrame }?
+function ThirdPerson.apply(
+	model: Model,
+	sol: Solution,
+	write: boolean,
+	writeLegs: boolean?,
+	at: CFrame?
+): { [string]: CFrame }?
 	local root = model:FindFirstChild("HumanoidRootPart")
 	local torsoPart = model:FindFirstChild("Torso")
 	local rootJoint = joint(root, "RootJoint")
@@ -463,11 +737,11 @@ function ThirdPerson.apply(model: Model, sol: Solution, write: boolean, writeLeg
 	if not rootJoint or not neck then
 		return nil
 	end
-	local parts: { [string]: CFrame } = { Torso = sol.torso, Head = sol.head }
+	local torso = if at then at * sol.torso else sol.torso
+	local parts: { [string]: CFrame } = { Torso = torso, Head = if at then at * sol.head else sol.head }
 	local writes: { [Motor6D]: CFrame } = {}
-	local bases: { [Motor6D]: CFrame } = {}
 
-	writes[rootJoint] = rootJoint.C0:Inverse() * sol.torso * rootJoint.C1
+	writes[rootJoint] = rootJoint.C0:Inverse() * torso * rootJoint.C1
 	writes[neck] = neck.C0:Inverse() * sol.torso:Inverse() * sol.head * neck.C1
 
 	for i, names in LIMBS do
@@ -475,7 +749,7 @@ function ThirdPerson.apply(model: Model, sol: Solution, write: boolean, writeLeg
 		if not j then
 			return nil
 		end
-		parts[names[2]] = sol.arms[i]
+		parts[names[2]] = if at then at * sol.arms[i] else sol.arms[i]
 		writes[j] = j.C0:Inverse() * sol.torso:Inverse() * sol.arms[i] * j.C1
 	end
 
@@ -492,7 +766,14 @@ function ThirdPerson.apply(model: Model, sol: Solution, write: boolean, writeLeg
 		local rel = CFrame.new(-hip) * j.C0 * base * j.C1:Inverse()
 		local swing = if i == 1 then sol.stance.X else sol.stance.Y
 		local leg = CFrame.new(sol.torso * hip) * CFrame.Angles(0, sol.legYaw, 0) * CFrame.Angles(swing, 0, 0) * rel
-		parts[names[2]] = leg
+		local foot = if sol.gait then sol.gait.legs[i] else nil
+		if foot then
+			-- the walk step turns the leg about its top, then lifts it into the hip
+			local top = leg * Vector3.new(0, LEG / 2, 0)
+			local turn = stepTurn(leg:VectorToWorldSpace(Vector3.new(0, -LEG, 0)), foot)
+			leg = CFrame.new(top + Vector3.new(0, foot.Y, 0)) * turn * CFrame.new(-top) * leg
+		end
+		parts[names[2]] = if at then at * leg else leg
 		if writeLegs ~= false then
 			writes[j] = j.C0:Inverse() * sol.torso:Inverse() * leg * j.C1
 		end
