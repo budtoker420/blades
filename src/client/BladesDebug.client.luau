@@ -25,6 +25,14 @@
 --                 server-minus-client swing start offset.
 --   Time          scrub the viewmodel freeze (Blades DebugAction / DebugTime).
 --   Dummies       auto-attack, repeat one attack, heal (BladesDebugServer).
+--   Bot duel      pick two dummies and start / stop a duel the server bot AI
+--                 runs (BladesDebugServer relays to BladesBotControl); live
+--                 score, health and stamina. Spectate swaps first person for
+--                 an orbit camera on the duel (right-drag orbits, wheel
+--                 zooms, Follow A / Follow B / Wide), hides the viewmodel and
+--                 blocks the local attack and movement inputs.
+-- While the panel is open the camera mode is Classic and the cursor free,
+-- so the panel can always be clicked; closing it puts first person back.
 -- Overlays are adornments, plus invisible anchor parts for the hit labels
 -- (CanCollide / CanQuery / CanTouch off, so the sweep never sees them), all
 -- under one local workspace folder, BladesDebug.
@@ -33,6 +41,7 @@
 -- hurt, markers, state, arcs, perf) switches overlays on at start.
 
 local CollectionService = game:GetService("CollectionService")
+local GuiService = game:GetService("GuiService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -60,6 +69,8 @@ local Config = require(Blades:WaitForChild("Config"))
 local SwingMath = require(Blades:WaitForChild("SwingMath"))
 local Sweep = require(Blades:WaitForChild("Sweep"))
 local DebugBus = require(Blades:WaitForChild("DebugBus"))
+local Rules = require(Blades:WaitForChild("CombatRules"))
+local SpectateMath = require(script.Parent:WaitForChild("SpectateMath"))
 local FeedbackRemote = Blades:WaitForChild("Remotes"):WaitForChild("Feedback")
 
 local swordAsset = ReplicatedStorage:WaitForChild("Assets"):WaitForChild("Longsword")
@@ -314,6 +325,8 @@ local perf = {
 local localSwing, localRules, localPhase, localProgress = nil, nil, "Idle", 0
 local lastSwingKey = ""
 local clientStart = nil -- server-clock time the newest local swing started on this client
+local spectating = false -- the bot-duel spectator camera has the view (Spectator camera, below)
+local getDuelFighters -- () -> (Model?, Model?), defined with the Bot duel tools
 
 -- DebugBus handlers ---------------------------------------------------------------
 local wrappedSweeps = setmetatable({}, { __mode = "k" })
@@ -537,7 +550,11 @@ local function drawBlades(serverNow: number)
 			drawRemoteBlade(model, serverNow)
 		end
 	end
-	-- the local blade where the sweep would test it right now
+	-- the local blade where the sweep would test it right now, and the frozen
+	-- action; both hang off the camera, so not while spectating
+	if spectating then
+		return
+	end
 	local swing = localSwing
 	local action = if type(swing) == "table" and type(swing.action) == "string" then swing.action else ""
 	local elapsed = if type(swing) == "table" and type(swing.elapsed) == "number" then swing.elapsed else 0
@@ -945,8 +962,7 @@ local function stateText(serverNow: number): string
 		end
 		table.insert(lines, "attrs   " .. fields(me:GetAttributes(), serverNow))
 	end
-	local target = crosshairTarget()
-	if target then
+	local function combatant(label: string, target: Model, from: Model?)
 		table.insert(lines, "")
 		local tAction = target:GetAttribute("BladeAction")
 		local tStart = target:GetAttribute("BladeStart")
@@ -957,11 +973,26 @@ local function stateText(serverNow: number): string
 		end
 		local hum = target:FindFirstChildOfClass("Humanoid")
 		local root = target:FindFirstChild("HumanoidRootPart")
-		local myRoot = me and me:FindFirstChild("HumanoidRootPart")
-		local dist = if root and myRoot then (root.Position - myRoot.Position).Magnitude else nil
-		table.insert(lines, string.format("TARGET  %s   %s   %s", target.Name, tostring(if tAction == "" then "-" else tAction), phaseText(tAction, phase, progress)))
+		local fromRoot = from and from:FindFirstChild("HumanoidRootPart")
+		local dist = if root and fromRoot then (root.Position - fromRoot.Position).Magnitude else nil
+		table.insert(lines, string.format("%-7s %s   %s   %s", label, target.Name, tostring(if tAction == "" then "-" else tAction), phaseText(tAction, phase, progress)))
 		table.insert(lines, string.format("health  %s   dist %s", if hum then string.format("%d/%d", math.floor(hum.Health + 0.5), math.floor(hum.MaxHealth + 0.5)) else "-", if dist then string.format("%.1f", dist) else "-"))
 		table.insert(lines, "attrs   " .. fields(target:GetAttributes(), serverNow))
+	end
+	if spectating then
+		-- both duellists instead of the crosshair target (dist is to each other)
+		local a, b = getDuelFighters()
+		if a then
+			combatant("DUEL A", a, b)
+		end
+		if b then
+			combatant("DUEL B", b, a)
+		end
+	else
+		local target = crosshairTarget()
+		if target then
+			combatant("TARGET", target, me)
+		end
 	end
 	return table.concat(lines, "\n")
 end
@@ -1085,20 +1116,42 @@ rounded(openButton)
 -- a visible Modal button frees the mouse from first-person lock
 local mouseUnlock = make("TextButton", { Name = "MouseUnlock", Modal = true, Visible = false, BackgroundTransparency = 1, Size = UDim2.fromOffset(1, 1), Text = "" }, gui)
 
-local panel = make("Frame", {
+-- The box (panelFrame) grows with its contents up to the screen's height,
+-- then the list inside it (panel, where every section is built) scrolls.
+local PANEL_TOP = 34
+local PANEL_WIDTH = 320 -- 300 of content, 4 of scroll bar, 8 + 8 of padding
+local panelFrame = make("Frame", {
 	Name = "Panel",
 	AnchorPoint = Vector2.new(1, 0),
-	Position = UDim2.new(1, -10, 0, 34),
-	Size = UDim2.fromOffset(316, 0),
-	AutomaticSize = Enum.AutomaticSize.Y,
+	Position = UDim2.new(1, -10, 0, PANEL_TOP),
+	Size = UDim2.fromOffset(PANEL_WIDTH, 200),
 	BackgroundColor3 = THEME.bg,
 	BackgroundTransparency = 0.08,
 	BorderSizePixel = 0,
 	Visible = false,
 }, gui)
-rounded(panel, 6)
-pad(panel, 8)
-make("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, panel)
+rounded(panelFrame, 6)
+pad(panelFrame, 8)
+local panel = make("ScrollingFrame", {
+	Name = "List",
+	Size = UDim2.fromScale(1, 1),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollingDirection = Enum.ScrollingDirection.Y,
+	ScrollBarThickness = 4,
+	ScrollBarImageColor3 = THEME.dim,
+	VerticalScrollBarInset = Enum.ScrollBarInset.Always,
+	CanvasSize = UDim2.new(),
+}, panelFrame)
+local panelLayout = make("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, panel)
+local function fitPanel()
+	local content = panelLayout.AbsoluteContentSize.Y
+	panel.CanvasSize = UDim2.fromOffset(0, content)
+	local room = gui.AbsoluteSize.Y - PANEL_TOP - 10
+	panelFrame.Size = UDim2.fromOffset(PANEL_WIDTH, math.max(math.min(content + 16, room), 80))
+end
+panelLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(fitPanel)
+gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(fitPanel)
 
 local order = 0
 local function nextOrder(): number
@@ -1555,6 +1608,618 @@ local function refreshDummies()
 		else "waiting for BladesDebugServer..."
 end
 
+-- Bot duel and spectator camera are built inside one block so their many
+-- helpers stay off the script's top level (Luau allows 200 locals there);
+-- the rest of the script uses only these four.
+local refreshBots, pollBots, setSpectate, updateCursor
+do
+	-- Bot duel ------------------------------------------------------------------------------
+	-- Start / Stop / Status go through DebugRemotes.Bots to the server bot AI.
+	-- The score comes from TrainingGround's BotDuelScore attribute, who is
+	-- fighting whom from the dummies' BotOpponent attributes (and Status), health
+	-- and stamina from each dummy's Humanoid and Blade* attributes.
+	heading("BOT DUEL  (server AI)")
+
+	local pickA, pickB = "Dummy2", "Dummy3"
+	local duel = { running = false, a = nil, b = nil, score = nil } -- the last Status the server sent
+	local botNote = "" -- what the last Start / Stop did
+	local botError: string? = nil -- why the last relay call failed
+	local botBusy = false
+
+	local function dummyModels(): { Model }
+		local list = {}
+		for _, model in CollectionService:GetTagged("Combatant") do
+			if model:IsA("Model") and model:GetAttribute("IsDummy") then
+				table.insert(list, model)
+			end
+		end
+		table.sort(list, function(a, b)
+			return a.Name < b.Name
+		end)
+		return list
+	end
+
+	local function dummyNamed(name: any): Model?
+		if type(name) ~= "string" then
+			return nil
+		end
+		for _, model in CollectionService:GetTagged("Combatant") do
+			if model:IsA("Model") and model.Name == name and model:GetAttribute("IsDummy") then
+				return model
+			end
+		end
+		return nil
+	end
+
+	local function opponentOf(model: Model): Model?
+		local name = model:GetAttribute("BotOpponent")
+		if type(name) == "string" and name ~= "" then
+			return dummyNamed(name)
+		end
+		return nil
+	end
+
+	-- the running duel (the server's Status, then the BotOpponent attributes),
+	-- else the two picked dummies
+	function getDuelFighters(): (Model?, Model?)
+		if duel.running then
+			local a, b = dummyNamed(duel.a), dummyNamed(duel.b)
+			if a and b then
+				return a, b
+			end
+		end
+		local a = dummyNamed(pickA)
+		local b = a and opponentOf(a)
+		if a and b then
+			return a, b
+		end
+		for _, model in dummyModels() do
+			local other = opponentOf(model)
+			if other then
+				return model, other
+			end
+		end
+		return a, dummyNamed(pickB)
+	end
+
+	-- the next dummy after `current` that is not `other`
+	local function cyclePick(current: string, other: string): string
+		local names = {}
+		for _, model in dummyModels() do
+			table.insert(names, model.Name)
+		end
+		local n = #names
+		local i = table.find(names, current) or 0
+		for step = 1, n do
+			local name = names[(i + step - 1) % n + 1]
+			if name ~= other then
+				return name
+			end
+		end
+		return current
+	end
+
+	local pickRow = make("Frame", { LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1 }, panel)
+	make("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, pickRow)
+	local pickAButton = button(pickRow, "", 1)
+	pickAButton.Size = UDim2.new(0, 136, 1, 0)
+	make("TextLabel", {
+		LayoutOrder = 2,
+		Size = UDim2.new(0, 20, 1, 0),
+		BackgroundTransparency = 1,
+		Font = FONT,
+		TextSize = 12,
+		TextColor3 = THEME.dim,
+		Text = "vs",
+	}, pickRow)
+	local pickBButton = button(pickRow, "", 3)
+	pickBButton.Size = UDim2.new(0, 136, 1, 0)
+
+	local duelGrid = grid(0.25, 20)
+	local startButton = button(duelGrid, "Start", 1)
+	local stopButton = button(duelGrid, "Stop", 2)
+	local spectateButton = button(duelGrid, "Spectate", 3)
+	local viewButton = button(duelGrid, "", 4)
+
+	local function monoLine(): TextLabel
+		return make("TextLabel", {
+			LayoutOrder = nextOrder(),
+			Size = UDim2.new(1, 0, 0, 14),
+			BackgroundTransparency = 1,
+			Font = MONO,
+			TextSize = 12,
+			TextColor3 = THEME.text,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			Text = "",
+		}, panel)
+	end
+	local scoreLabel = monoLine()
+
+	local HEALTH_GREEN = Color3.fromRGB(90, 220, 120)
+	local STAMINA_MAX = (Config.Stamina and Config.Stamina.Max) or 100
+	local function fighterRow()
+		local f = make("Frame", { LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 21), BackgroundTransparency = 1 }, panel)
+		local label = make("TextLabel", {
+			Size = UDim2.new(1, 0, 0, 14),
+			BackgroundTransparency = 1,
+			Font = MONO,
+			TextSize = 12,
+			TextColor3 = THEME.text,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			Text = "",
+		}, f)
+		local function bar(x: number, colour: Color3): Frame
+			local back = make("Frame", {
+				Position = UDim2.new(x, if x > 0 then 2 else 0, 0, 16),
+				Size = UDim2.new(0.5, -2, 0, 4),
+				BackgroundColor3 = THEME.item,
+				BorderSizePixel = 0,
+			}, f)
+			return make("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = colour, BorderSizePixel = 0 }, back)
+		end
+		return { label = label, health = bar(0, HEALTH_GREEN), stamina = bar(0.5, YELLOW) }
+	end
+	local rowA, rowB = fighterRow(), fighterRow()
+
+	local botStatus = make("TextLabel", {
+		LayoutOrder = nextOrder(),
+		Size = UDim2.fromScale(1, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Font = FONT,
+		TextSize = 11,
+		TextWrapped = true,
+		TextColor3 = THEME.dim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Text = "",
+	}, panel)
+
+	-- the server's stamina, run forward to now the way CombatRules does
+	local function staminaOf(model: Model, serverNow: number): number?
+		local s = model:GetAttribute("BladeStamina")
+		if type(s) ~= "number" then
+			local plainStamina = model:GetAttribute("Stamina")
+			return if type(plainStamina) == "number" then plainStamina else nil
+		end
+		local at, regenAt = model:GetAttribute("BladeStaminaAt"), model:GetAttribute("BladeRegenAt")
+		local ok, now = pcall(Rules.staminaAt, {
+			stamina = s,
+			staminaAt = if type(at) == "number" then at else 0,
+			regenAt = if type(regenAt) == "number" then regenAt else 0,
+		}, serverNow, Config)
+		return if ok and type(now) == "number" then now else s
+	end
+
+	local function showFighter(row, tag: string, model: Model?, serverNow: number)
+		if not model then
+			row.label.Text = tag .. "  -"
+			row.health.Size = UDim2.fromScale(0, 1)
+			row.stamina.Size = UDim2.fromScale(0, 1)
+			return
+		end
+		local hum = model:FindFirstChildOfClass("Humanoid")
+		local hp, maxHp = 0, 100
+		if hum then
+			hp, maxHp = math.max(hum.Health, 0), math.max(hum.MaxHealth, 1)
+		end
+		local st = staminaOf(model, serverNow)
+		local action = model:GetAttribute("BladeAction")
+		local start = model:GetAttribute("BladeStart")
+		local phase = "Idle"
+		if type(action) == "string" and action ~= "" and type(start) == "number" then
+			local _, p = SwingMath.poseAt(action, serverNow - start)
+			phase = if p == "Idle" then "Idle" else action .. " " .. p
+		end
+		row.label.Text = string.format(
+			"%s %-7s hp %3d/%d  st %s  %s",
+			tag,
+			model.Name,
+			math.floor(hp + 0.5),
+			math.floor(maxHp + 0.5),
+			if st then string.format("%3d", math.floor(st + 0.5)) else "  -",
+			phase
+		)
+		row.health.Size = UDim2.fromScale(math.clamp(hp / maxHp, 0, 1), 1)
+		row.health.BackgroundColor3 = if hp / maxHp > 0.3 then HEALTH_GREEN else RED
+		row.stamina.Size = UDim2.fromScale(if st then math.clamp(st / STAMINA_MAX, 0, 1) else 0, 1)
+	end
+
+	local function botsRemote(): RemoteFunction?
+		local r = debugRemotes and debugRemotes:FindFirstChild("Bots")
+		return if r and r:IsA("RemoteFunction") then r else nil
+	end
+
+	-- calls the relay (yields); returns its reply table
+	local function botsCall(command: string, a: string?, b: string?)
+		local r = botsRemote()
+		if not r then
+			return { ok = false, error = if debugRemotes then "the server has no DebugRemotes.Bots relay" else "waiting for BladesDebugServer..." }
+		end
+		local ok, reply = pcall(r.InvokeServer, r, command, a, b)
+		if not ok then
+			return { ok = false, error = tostring(reply) }
+		end
+		return if type(reply) == "table" then reply else { ok = false, error = "no reply" }
+	end
+
+	local function takeReply(reply)
+		if type(reply.status) == "table" then
+			local s = reply.status
+			duel.running = s.running == true
+			duel.a = if type(s.a) == "string" then s.a else nil
+			duel.b = if type(s.b) == "string" then s.b else nil
+			duel.score = s.score
+		end
+		botError = if reply.ok then nil else tostring(reply.error or "failed")
+	end
+
+	local function scoreText(): string
+		local ground = workspace:FindFirstChild("TrainingGround")
+		local score = ground and ground:GetAttribute("BotDuelScore")
+		if type(score) ~= "string" or score == "" then
+			score = duel.score
+		end
+		if type(score) == "table" then
+			local parts = {}
+			for k, v in score do
+				table.insert(parts, tostring(k) .. " " .. tostring(v))
+			end
+			table.sort(parts)
+			score = table.concat(parts, "  ")
+		end
+		local live = duel.running
+		if not live then
+			for _, model in dummyModels() do
+				if opponentOf(model) then
+					live = true
+					break
+				end
+			end
+		end
+		if score == nil or score == "" then
+			return if live then "score  -   (running)" else "score  -   (no duel)"
+		end
+		return "score  " .. tostring(score) .. (if live then "" else "   (stopped)")
+	end
+
+	local function botCommand(command: string)
+		if botBusy then
+			return
+		end
+		botBusy = true
+		botNote = if command == "Start" then string.format("starting %s vs %s...", pickA, pickB) else "stopping..."
+		refreshBots()
+		task.spawn(function()
+			local reply = botsCall(command, pickA, pickB)
+			botBusy = false
+			takeReply(reply)
+			botNote = if reply.ok then (if command == "Start" then string.format("started %s vs %s", pickA, pickB) else "stopped") else ""
+			refreshBots()
+		end)
+	end
+
+	pickAButton.Activated:Connect(function()
+		pickA = cyclePick(pickA, pickB)
+		refreshBots()
+	end)
+	pickBButton.Activated:Connect(function()
+		pickB = cyclePick(pickB, pickA)
+		refreshBots()
+	end)
+	startButton.Activated:Connect(function()
+		botCommand("Start")
+	end)
+	stopButton.Activated:Connect(function()
+		botCommand("Stop")
+	end)
+
+	-- Spectator camera ----------------------------------------------------------------------
+	-- A Scriptable camera orbiting the duel, bound after BladesClient's
+	-- viewmodel step (Camera+1) so it has the last word on the view: that step's
+	-- turn cap only acts in first person on a Custom camera, and any kick or
+	-- shake it adds is overwritten here. The first-person viewmodel (the Model
+	-- "Viewmodel" under the camera) is unparented while spectating and put back
+	-- after. A sink context blocks the local attacks and movement; the
+	-- character stays where it is and does not turn with the view.
+	local VIEW_MODES = { "Wide", "A", "B" }
+	local VIEW_LABELS = { Wide = "Wide", A = "Follow A", B = "Follow B" }
+	local spec = {
+		mode = "Wide",
+		yaw = 0, -- the user's orbit, on top of the framing's own heading
+		pitch = SpectateMath.Tuning.PitchDefault,
+		zoom = 1,
+		focus = nil :: Vector3?,
+		dist = nil :: number?,
+		heading = nil :: number?,
+		dragging = false,
+		dragStarted = false,
+		saved = nil :: any, -- the camera as it was before spectating
+		hidden = {} :: { [Instance]: Instance }, -- viewmodel -> the camera it came from
+		rotHum = nil :: Humanoid?, -- the humanoid whose AutoRotate is off...
+		rotWas = true, -- ...and what it was
+	}
+
+	local specSink = make("InputContext", { Name = "BladesSpectateSink", Priority = 3000, Sink = true, Enabled = false })
+	do
+		local function block(name: string, actionType: Enum.InputActionType, keys: { Enum.KeyCode })
+			local a = make("InputAction", { Name = name, Type = actionType }, specSink)
+			for i, key in keys do
+				make("InputBinding", { Name = name .. i, KeyCode = key }, a)
+			end
+		end
+		local K = Enum.KeyCode
+		block("Attacks", Enum.InputActionType.Bool, {
+			K.MouseLeftButton,
+			K.MouseRightButton,
+			K.MouseMiddleButton,
+			K.F,
+			K.Q,
+			K.ButtonR2,
+			K.ButtonL2,
+			K.ButtonR1,
+			K.ButtonB,
+		})
+		block("Move", Enum.InputActionType.Bool, { K.W, K.A, K.S, K.D, K.Space, K.Up, K.Down, K.Left, K.Right, K.ButtonA })
+		block("Stick", Enum.InputActionType.Direction2D, { K.Thumbstick1 })
+	end
+	specSink.Parent = script
+
+	local function hideViewmodels(cam: Camera)
+		for _, child in cam:GetChildren() do
+			if child.Name == "Viewmodel" and child:IsA("Model") then
+				spec.hidden[child] = cam
+				child.Parent = nil
+			end
+		end
+	end
+
+	local function showViewmodels()
+		local cam = workspace.CurrentCamera
+		for model, from in spec.hidden do
+			model.Parent = if from.Parent then from else cam
+		end
+		table.clear(spec.hidden)
+	end
+
+	local function rootOf(model: Model?): BasePart?
+		local root = model and model:FindFirstChild("HumanoidRootPart")
+		return if root and root:IsA("BasePart") then root else nil
+	end
+
+	-- the panel and the DBG button, in GetMouseLocation's coordinates
+	local function overPanel(at: Vector2): boolean
+		local p = at - GuiService:GetGuiInset()
+		for _, g in { panelFrame, openButton } do
+			if g.Visible then
+				local lo, size = g.AbsolutePosition, g.AbsoluteSize
+				if p.X >= lo.X and p.Y >= lo.Y and p.X <= lo.X + size.X and p.Y <= lo.Y + size.Y then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	local function spectateStep(cam: Camera, dt: number)
+		local T = SpectateMath.Tuning
+		-- right-drag orbits, with the cursor held still; drags start off the panel
+		local held = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+		if held and not spec.dragging then
+			spec.dragging = not overPanel(UserInputService:GetMouseLocation())
+			spec.dragStarted = spec.dragging
+		elseif not held then
+			spec.dragging = false
+		end
+		if spec.dragging then
+			local d = UserInputService:GetMouseDelta()
+			if spec.dragStarted then
+				spec.dragStarted = false -- the first delta belongs to the free cursor
+			else
+				spec.yaw -= d.X * T.OrbitSpeed
+				spec.pitch = math.clamp(spec.pitch - d.Y * T.OrbitSpeed, T.PitchMin, T.PitchMax)
+			end
+		end
+		UserInputService.MouseBehavior = if spec.dragging then Enum.MouseBehavior.LockCurrentPosition else Enum.MouseBehavior.Default
+
+		if cam.CameraType ~= Enum.CameraType.Scriptable then
+			cam.CameraType = Enum.CameraType.Scriptable -- a respawn can hand the camera back
+		end
+		cam.FieldOfView = T.Fov
+		hideViewmodels(cam)
+
+		-- the character keeps still: no turning towards the spectator's view
+		local character = player.Character
+		local hum = character and character:FindFirstChildOfClass("Humanoid")
+		if hum and hum ~= spec.rotHum then
+			spec.rotHum, spec.rotWas = hum, hum.AutoRotate
+			hum.AutoRotate = false
+		end
+
+		local a, b = getDuelFighters()
+		local ra, rb = rootOf(a), rootOf(b)
+		local size = cam.ViewportSize
+		local aspect = if size.Y > 0 then size.X / size.Y else 16 / 9
+		local focus, dist, heading = SpectateMath.frame(
+			spec.mode,
+			ra and ra.Position,
+			rb and rb.Position,
+			T.Fov,
+			aspect,
+			spec.heading,
+			ra and ra.CFrame.LookVector,
+			rb and rb.CFrame.LookVector
+		)
+		if not focus then
+			-- nobody to watch: the dummies' ground, else where we stand
+			local ground = workspace:FindFirstChild("TrainingGround")
+			local mine = rootOf(character)
+			local at = (ground and ground:IsA("Model") and ground:GetPivot().Position) or (mine and mine.Position) or Vector3.zero
+			focus, dist, heading = SpectateMath.frame("Wide", at, nil, T.Fov, aspect, spec.heading, nil, nil)
+		end
+		if not spec.focus or not spec.dist or not spec.heading then
+			spec.focus, spec.dist, spec.heading = focus, dist, heading
+		else
+			local k = SpectateMath.blend(6, dt)
+			spec.focus = spec.focus:Lerp(focus :: Vector3, k)
+			spec.dist += (dist - spec.dist) * k
+			spec.heading += SpectateMath.angleDiff(heading, spec.heading) * SpectateMath.blend(3, dt)
+		end
+		local at = spec.focus :: Vector3
+		cam.CFrame = SpectateMath.pose(at, (spec.dist :: number) * spec.zoom, (spec.heading :: number) + spec.yaw, spec.pitch)
+		cam.Focus = CFrame.new(at)
+	end
+
+	-- Free cursor ----------------------------------------------------------------------------
+	-- While the panel is open or spectating: camera mode Classic (zoom held at
+	-- first person, so the view does not move) and MouseBehavior Default, set
+	-- every frame after the default camera, on top of the Modal button. Closing
+	-- puts the saved mode back (LockFirstPerson) and locks the mouse again.
+	local cursorSaved: { mode: Enum.CameraMode, maxZoom: number }? = nil
+
+	local function cameraStep(dt: number)
+		local cam = workspace.CurrentCamera
+		if not cam then
+			return
+		end
+		if spectating then
+			spectateStep(cam, dt)
+		else
+			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+		end
+	end
+
+	function updateCursor()
+		local want = panelFrame.Visible or spectating
+		if want and not cursorSaved then
+			cursorSaved = { mode = player.CameraMode, maxZoom = player.CameraMaxZoomDistance }
+			player.CameraMaxZoomDistance = player.CameraMinZoomDistance
+			player.CameraMode = Enum.CameraMode.Classic
+			RunService:BindToRenderStep("BladesDebugCamera", Enum.RenderPriority.Camera.Value + 2, cameraStep)
+		elseif not want and cursorSaved then
+			RunService:UnbindFromRenderStep("BladesDebugCamera")
+			local saved = cursorSaved
+			cursorSaved = nil
+			player.CameraMaxZoomDistance = saved.maxZoom
+			player.CameraMode = saved.mode
+			UserInputService.MouseBehavior = if saved.mode == Enum.CameraMode.LockFirstPerson
+				then Enum.MouseBehavior.LockCenter
+				else Enum.MouseBehavior.Default
+		end
+	end
+
+	function setSpectate(want: boolean)
+		if want == spectating then
+			return
+		end
+		local cam = workspace.CurrentCamera
+		if want then
+			spectating = true
+			spec.saved = { cameraType = cam.CameraType, fov = cam.FieldOfView, cframe = cam.CFrame }
+			spec.focus, spec.dist, spec.heading = nil, nil, nil
+			spec.yaw, spec.pitch, spec.zoom = 0, SpectateMath.Tuning.PitchDefault, 1
+			spec.dragging = false
+			specSink.Enabled = true
+			cam.CameraType = Enum.CameraType.Scriptable
+			hideViewmodels(cam)
+		else
+			spectating = false
+			specSink.Enabled = false
+			spec.dragging = false
+			local saved = spec.saved or {}
+			spec.saved = nil
+			if spec.rotHum then
+				spec.rotHum.AutoRotate = spec.rotWas
+				spec.rotHum = nil
+			end
+			local character = player.Character
+			local hum = character and character:FindFirstChildOfClass("Humanoid")
+			local head = character and character:FindFirstChild("Head")
+			cam.CameraType = if saved.cameraType and saved.cameraType ~= Enum.CameraType.Scriptable
+				then saved.cameraType
+				else Enum.CameraType.Custom
+			if hum then
+				cam.CameraSubject = hum
+			end
+			cam.FieldOfView = saved.fov or 85
+			-- look the way we looked before, from where the head is now
+			local rot = (saved.cframe or cam.CFrame).Rotation
+			local eye = if head and head:IsA("BasePart") then head.Position else (saved.cframe or cam.CFrame).Position
+			cam.Focus = CFrame.new(eye)
+			cam.CFrame = CFrame.new(eye - rot.LookVector * 0.5) * rot
+			showViewmodels()
+		end
+		updateCursor()
+		refreshBots()
+	end
+
+	spectateButton.Activated:Connect(function()
+		setSpectate(not spectating)
+	end)
+	viewButton.Activated:Connect(function()
+		local i = table.find(VIEW_MODES, spec.mode) or 1
+		spec.mode = VIEW_MODES[i % #VIEW_MODES + 1]
+		spec.yaw, spec.pitch, spec.zoom = 0, SpectateMath.Tuning.PitchDefault, 1
+		refreshBots()
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if spectating and input.UserInputType == Enum.UserInputType.MouseWheel and not overPanel(UserInputService:GetMouseLocation()) then
+			local T = SpectateMath.Tuning
+			spec.zoom = math.clamp(spec.zoom * T.WheelStep ^ input.Position.Z, T.ZoomMin, T.ZoomMax)
+		end
+	end)
+
+	function refreshBots()
+		local serverNow = workspace:GetServerTimeNow()
+		local models = dummyModels()
+		local function present(name: string): boolean
+			for _, m in models do
+				if m.Name == name then
+					return true
+				end
+			end
+			return false
+		end
+		if #models > 0 and not present(pickA) then
+			pickA = cyclePick(pickA, pickB)
+		end
+		if #models > 1 and (not present(pickB) or pickB == pickA) then
+			pickB = cyclePick(pickB, pickA)
+		end
+		pickAButton.Text = "A: " .. pickA
+		pickBButton.Text = "B: " .. pickB
+		startButton.BackgroundColor3 = if duel.running then THEME.itemOn else THEME.item
+		startButton.Text = if botBusy then "..." else "Start"
+		spectateButton.BackgroundColor3 = if spectating then THEME.itemOn else THEME.item
+		viewButton.Text = VIEW_LABELS[spec.mode] or spec.mode
+		scoreLabel.Text = scoreText()
+		local a, b = getDuelFighters()
+		showFighter(rowA, "A", a, serverNow)
+		showFighter(rowB, "B", b, serverNow)
+		if botError then
+			botStatus.Text = botError
+			botStatus.TextColor3 = OUTCOME_COLOURS.Rejected
+		elseif not botsRemote() then
+			botStatus.TextColor3 = THEME.dim
+			botStatus.Text = if debugRemotes then "the server has no DebugRemotes.Bots relay" else "waiting for BladesDebugServer..."
+		else
+			botStatus.TextColor3 = THEME.dim
+			botStatus.Text = if botNote ~= "" then botNote
+				elseif spectating then "right-drag orbits, wheel zooms; " .. VIEW_LABELS[spec.mode] .. " view"
+				else "pick two dummies, Start, then Spectate"
+		end
+	end
+
+	-- one Status call; the open panel polls this every couple of seconds
+	function pollBots()
+		if botsRemote() and not botBusy then
+			takeReply(botsCall("Status"))
+		end
+	end
+end
+
 -- Readout labels ----------------------------------------------------------------------
 local stateLabel = make("TextLabel", {
 	Name = "State",
@@ -1606,24 +2271,44 @@ end
 sink.Parent = script
 
 local dummyLoop = false
+local botPoll = false
 local function setPanel(open: boolean)
-	panel.Visible = open
+	panelFrame.Visible = open
 	mouseUnlock.Visible = open
 	sink.Enabled = open
 	openButton.TextColor3 = if open then THEME.text else THEME.accent
+	if not open then
+		setSpectate(false) -- closing the panel always hands the view back
+	end
+	updateCursor()
+	if open then
+		fitPanel()
+	end
 	if open and not dummyLoop then
 		dummyLoop = true
 		task.spawn(function()
-			while panel.Visible do
+			while panelFrame.Visible do
 				refreshDummies()
-				task.wait(0.5)
+				refreshBots()
+				task.wait(0.25)
 			end
 			dummyLoop = false
 		end)
 	end
+	if open and not botPoll then
+		-- the duel's Status, every couple of seconds while the panel is open
+		botPoll = true
+		task.spawn(function()
+			while panelFrame.Visible do
+				pollBots()
+				task.wait(2)
+			end
+			botPoll = false
+		end)
+	end
 end
 openButton.Activated:Connect(function()
-	setPanel(not panel.Visible)
+	setPanel(not panelFrame.Visible)
 end)
 
 -- Wiring ------------------------------------------------------------------------------------
@@ -1764,7 +2449,7 @@ function refresh()
 
 	local wantLoop = next(on) ~= nil or (playSpeed ~= nil and timeAction ~= nil)
 	if wantLoop and not bound then
-		RunService:BindToRenderStep("BladesDebug", Enum.RenderPriority.Camera.Value + 2, step)
+		RunService:BindToRenderStep("BladesDebug", Enum.RenderPriority.Camera.Value + 3, step) -- after BladesDebugCamera
 		bound = true
 	elseif not wantLoop and bound then
 		RunService:UnbindFromRenderStep("BladesDebug")
@@ -1802,7 +2487,7 @@ task.spawn(function()
 	local action = context and context:WaitForChild("DebugMenu", 30)
 	if action and action:IsA("InputAction") then
 		action.Pressed:Connect(function()
-			setPanel(not panel.Visible)
+			setPanel(not panelFrame.Visible)
 		end)
 	end
 end)
@@ -1831,3 +2516,4 @@ if type(startWith) == "string" then
 end
 
 gui.Parent = player:WaitForChild("PlayerGui")
+fitPanel()

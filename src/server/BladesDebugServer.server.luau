@@ -5,6 +5,9 @@
 --   Subscribe  client -> server  (on: boolean) receive hit validation reports
 --   Report     server -> client  one table per hit claim the server validated
 --   Dummy      client -> server  (command, dummy?, value?) dummy controls
+--   Bots       RemoteFunction (command, nameA?, nameB?) -> { ok, error?, status? }
+--              Start / Stop / Status of a bot duel, relayed to the bot AI's
+--              ServerScriptService.BladesBotControl
 -- The server-side DebugBus hooks are filled only while someone is subscribed
 -- (reports) or a dummy has a forced attack (dummyAction).
 
@@ -12,6 +15,7 @@ local CollectionService = game:GetService("CollectionService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local ServerScriptService = game:GetService("ServerScriptService")
 
 local Blades = ReplicatedStorage:WaitForChild("Blades")
 local Config = require(Blades:WaitForChild("Config")) :: any
@@ -45,6 +49,21 @@ end
 local SubscribeRemote = remote("Subscribe")
 local ReportRemote = remote("Report")
 local DummyRemote = remote("Dummy")
+
+local function remoteFunction(name: string): RemoteFunction
+	local r = folder:FindFirstChild(name)
+	if r and not r:IsA("RemoteFunction") then
+		r:Destroy()
+		r = nil
+	end
+	if not r then
+		r = Instance.new("RemoteFunction")
+		r.Name = name
+		r.Parent = folder
+	end
+	return r :: RemoteFunction
+end
+local BotsRemote = remoteFunction("Bots")
 
 local allowed: { [Player]: boolean } = {}
 local function isAllowed(player: Player): boolean
@@ -225,3 +244,139 @@ DummyRemote.OnServerEvent:Connect(function(player, command, dummy, value)
 		heal(dummy)
 	end
 end)
+
+-- Bot duels -----------------------------------------------------------------------
+-- The bot AI creates ServerScriptService.BladesBotControl, a BindableFunction:
+-- Invoke("Start", nameA, nameB) / Invoke("Stop") / Invoke("Status") ->
+-- { running, a, b, score }. This only relays to it, never waits on it for
+-- long, and copes with it not being there (yet).
+local BOT_CONTROL = "BladesBotControl"
+local CONTROL_WAIT = 2 -- seconds to wait for the bot AI to create it
+local INVOKE_TIMEOUT = 5 -- seconds to wait for it to answer
+
+local function botControl(): BindableFunction?
+	local c = ServerScriptService:FindFirstChild(BOT_CONTROL) or ServerScriptService:WaitForChild(BOT_CONTROL, CONTROL_WAIT)
+	if c and c:IsA("BindableFunction") then
+		return c
+	end
+	return nil
+end
+
+-- (true, results...) or (false, error text)
+local function callControl(...: any): (boolean, any, any)
+	local control = botControl()
+	if not control then
+		return false, "bot AI not loaded (no ServerScriptService." .. BOT_CONTROL .. ")"
+	end
+	local args = table.pack(...)
+	local reply: any = nil
+	task.spawn(function()
+		reply = table.pack(pcall(control.Invoke, control, table.unpack(args, 1, args.n)))
+	end)
+	local deadline = os.clock() + INVOKE_TIMEOUT
+	while not reply and os.clock() < deadline do
+		task.wait()
+	end
+	if not reply then
+		return false, string.format("bot AI did not answer %s within %d s", tostring(args[1]), INVOKE_TIMEOUT)
+	end
+	if not reply[1] then
+		return false, "bot AI error: " .. tostring(reply[2])
+	end
+	return true, reply[2], reply[3]
+end
+
+-- only plain values cross the remote: instances become their names
+local function plain(v: any, depth: number): any
+	local t = typeof(v)
+	if t == "string" or t == "number" or t == "boolean" then
+		return v
+	elseif t == "Instance" then
+		return v.Name
+	elseif t == "table" and depth > 0 then
+		local out = {}
+		for k, x in v do
+			if type(k) == "string" or type(k) == "number" then
+				out[k] = plain(x, depth - 1)
+			end
+		end
+		return out
+	end
+	return nil
+end
+
+local function statusOf(raw: any): { [string]: any }
+	if type(raw) ~= "table" then
+		return { running = false }
+	end
+	return { running = raw.running == true, a = plain(raw.a, 0), b = plain(raw.b, 0), score = plain(raw.score, 2) }
+end
+
+local function dummyNamed(name: any): Model?
+	if typeof(name) ~= "string" then
+		return nil
+	end
+	for _, model in CollectionService:GetTagged("Combatant") do
+		if model.Name == name and isDummy(model) then
+			return model
+		end
+	end
+	return nil
+end
+
+-- a refusal from the bot AI: Start returning false (plus a reason) or { ok = false, ... }
+local function refusal(result: any, detail: any): string?
+	if result == false then
+		return "bot AI refused: " .. tostring(detail or "no reason given")
+	end
+	if type(result) == "table" and result.ok == false then
+		return "bot AI refused: " .. tostring(result.error or result.reason or detail or "no reason given")
+	end
+	return nil
+end
+
+local function withStatus(): { [string]: any }
+	local ok, raw = callControl("Status")
+	if not ok then
+		return { ok = false, error = raw }
+	end
+	return { ok = true, status = statusOf(raw) }
+end
+
+BotsRemote.OnServerInvoke = function(player: Player, command: any, nameA: any, nameB: any): { [string]: any }
+	if not isAllowed(player) then
+		return { ok = false, error = "not allowed" }
+	end
+	if command == "Status" then
+		return withStatus()
+	elseif command == "Start" then
+		if not dummyNamed(nameA) or not dummyNamed(nameB) then
+			return { ok = false, error = string.format("no such dummies: %s, %s", tostring(nameA), tostring(nameB)) }
+		end
+		if nameA == nameB then
+			return { ok = false, error = "pick two different dummies" }
+		end
+		local ok, result, detail = callControl("Start", nameA, nameB)
+		if not ok then
+			return { ok = false, error = result }
+		end
+		local refused = refusal(result, detail)
+		if refused then
+			return { ok = false, error = refused }
+		end
+		local now = withStatus()
+		return { ok = true, status = now.status }
+	elseif command == "Stop" then
+		local ok, result, detail = callControl("Stop")
+		if not ok then
+			return { ok = false, error = result }
+		end
+		local refused = refusal(result, detail)
+		if refused then
+			return { ok = false, error = refused }
+		end
+		local now = withStatus()
+		return { ok = true, status = now.status }
+	end
+	return { ok = false, error = "unknown command " .. tostring(command) }
+end

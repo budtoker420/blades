@@ -9,18 +9,21 @@
 -- server validates each claim: right swing, inside the release window, in
 -- range, in front, plausible turn speed; then CombatRules settles parry,
 -- chamber or hit. Dummies have no client, so the server sweeps their blades
--- itself with the same maths and drives them with a small AI.
+-- itself with the same maths and drives them with a small AI. Two dummies can
+-- also duel each other (see "Bot duels" below).
 
 local CollectionService = game:GetService("CollectionService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local ServerScriptService = game:GetService("ServerScriptService")
 
 local Blades = ReplicatedStorage:WaitForChild("Blades")
 local Config = require(Blades.Config)
 local SwingMath = require(Blades.SwingMath)
 local Sweep = require(Blades.Sweep)
 local Rules = require(Blades.CombatRules)
+local BotBrain = require(Blades.BotBrain)
 local DebugBus = require(Blades:WaitForChild("DebugBus")) -- no-op hooks unless BladesDebugServer is on
 local Remotes = Blades:WaitForChild("Remotes")
 local ActionRemote = Remotes.Action :: RemoteEvent
@@ -37,6 +40,33 @@ local THREAT_ALONG = BLADE_BASE + (BLADE_TIP - BLADE_BASE) * 0.6 -- blade point 
 local CLAIMS = { Start = true, Queued = true, Combo = true, Morph = true, Feint = true, FeintParry = true }
 
 type Plan = { at: number, input: string }
+-- a duelling bot's plan: a defence against attack `key`, a riposte, or a
+-- follow-up (feint / morph / combo) on its own attack `seq`
+type DuelPlan = { at: number, input: string, kind: string, key: string?, seq: number? }
+type Bot = {
+	base: BotBrain.Traits, -- personality from the dummy's name
+	traits: BotBrain.Traits, -- this round's mood of it
+	rng: Random,
+	opp: Model,
+	original: CFrame, -- pivot before the duel, restored after it
+	spot: CFrame, -- root CFrame at the start of every round
+	plans: { DuelPlan },
+	watchKey: string?, -- the opponent's attack being watched...
+	watchAt: number, -- ...since when...
+	watchReact: number, -- ...and how long this bot takes to notice it
+	judgedKey: string?,
+	nextAttack: number,
+	idleFrom: number?,
+	regen: boolean, -- backing off to regenerate stamina
+	parryAt: number, -- last successful parry already answered
+	stoppedSeq: number, -- last own swing seen parried / chambered
+	backoffUntil: number, -- stepping out after being parried
+	aimPhase: number,
+	circleSign: number,
+	circleFlipAt: number,
+	walkSmooth: number, -- eased walk speed scale (CombatRules.moveStep)
+	stats: { [string]: number },
+}
 type Info = {
 	rules: Rules.State,
 	hit: { [Model]: boolean }, -- targets struck by the current swing
@@ -53,6 +83,7 @@ type Info = {
 	nextAttack: number,
 	plans: { Plan },
 	judged: { [Model]: string },
+	bot: Bot?, -- set while duelling another dummy
 }
 
 local infos: { [Model]: Info } = {}
@@ -79,6 +110,7 @@ local function infoOf(model: Model): Info
 			nextAttack = 0,
 			plans = {},
 			judged = {},
+			bot = nil,
 		}
 		infos[model] = info
 	end
@@ -138,6 +170,10 @@ local function yawOf(cf: CFrame): number
 	return math.atan2(-look.X, -look.Z)
 end
 
+-- Told about every settled hit ("Parried", "Chambered", "Hit", "Kill");
+-- set by the bot duel code further down.
+local duelNote: (attacker: Model, target: Model, kind: string, flag: boolean) -> () = function() end
+
 -- Applies one hit after all checks that do not depend on who detected it.
 local function applyHit(attacker: Model, target: Model, part: BasePart, player: Player?)
 	local info = infoOf(attacker)
@@ -179,6 +215,7 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 		if outcome.disarmed then
 			FeedbackRemote:FireAllClients("Disarmed", attacker, target, 0, part.Position)
 		end
+		duelNote(attacker, target, outcome.kind, outcome.disarmed)
 		return
 	end
 
@@ -189,9 +226,11 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 	if target:GetAttribute("IsDummy") and damage >= hum.Health then
 		hum.Health = hum.MaxHealth -- dummies reset instead of dying
 		FeedbackRemote:FireAllClients("Kill", attacker, target, damage, part.Position)
+		duelNote(attacker, target, "Kill", outcome.flinched)
 	else
 		hum:TakeDamage(damage)
 		FeedbackRemote:FireAllClients("Hit", attacker, target, damage, part.Position)
+		duelNote(attacker, target, "Hit", outcome.flinched)
 	end
 	if outcome.flinched then
 		FeedbackRemote:FireAllClients("Flinched", attacker, target, 0, part.Position)
@@ -286,6 +325,26 @@ HitRemote.OnServerEvent:Connect(function(player, seq, target, partName)
 	applyHit(character :: Model, target, part, player)
 end)
 
+-- Combat movement: a player's WalkSpeed follows CombatRules.moveStep. Their
+-- own client predicts the same every frame (it owns the character's physics,
+-- so its value is the one felt); this is the authority and the fallback.
+local walkSmooth: { [Model]: number } = {}
+local function stepWalk(model: Model, info: Info, root: BasePart, t: number, dt: number)
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if not hum then
+		return
+	end
+	local v = root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)
+	local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+	local forward = if v.Magnitude > 0.5 and look.Magnitude > 1e-3 then look.Unit:Dot(v.Unit) else nil
+	local mult, eased = Rules.moveStep(walkSmooth[model] or 1, info.rules, t, dt, Config, forward)
+	walkSmooth[model] = eased
+	local speed = math.floor(Config.Movement.WalkSpeed * mult * 10 + 0.5) / 10
+	if math.abs(hum.WalkSpeed - speed) >= 0.1 then
+		hum.WalkSpeed = speed
+	end
+end
+
 local function onCharacter(character: Model)
 	CollectionService:AddTag(character, "Combatant")
 	infos[character] = nil
@@ -294,15 +353,16 @@ local function onCharacter(character: Model)
 	publish(character, info)
 	local hum = character:WaitForChild("Humanoid", 10)
 	if hum and hum:IsA("Humanoid") then
-		hum.StateChanged:Connect(function(_, new)
-			if new == Enum.HumanoidStateType.Jumping and infos[character] then
-				Rules.spend(info.rules, now(), Config.Stamina.JumpCost, Config)
+		-- only a real jump costs stamina (never spawning or landing)
+		hum.StateChanged:Connect(function(old, new)
+			if infos[character] == info and Rules.onMoveState(info.rules, old.Name, new.Name, now(), Config) then
 				publish(character, info)
 			end
 		end)
 	end
 	character.Destroying:Connect(function()
 		infos[character] = nil
+		walkSmooth[character] = nil
 	end)
 end
 
@@ -330,11 +390,12 @@ local function randomAttack(): string
 	return if rng:NextNumber() < D.StabChance then "Stab" else pick(STRIKES)
 end
 
-local function act(dummy: Model, info: Info, input: string, t: number)
+local function act(dummy: Model, info: Info, input: string, t: number): Rules.Result
 	local s = info.rules
 	local seq = if input == "Feint" or Rules.classify(s, input, t, Config) == "Morph" then s.seq else s.seq + 1
-	Rules.input(s, input, t, seq, Config)
+	local result = Rules.input(s, input, t, seq, Config)
 	publish(dummy, info)
+	return result
 end
 
 local function nearestFoe(dummy: Model, root: BasePart): (Model?, BasePart?)
@@ -496,6 +557,598 @@ local function sweepDummy(dummy: Model, info: Info, root: BasePart, t: number)
 	end
 end
 
+-- Bot duels ------------------------------------------------------------------------
+-- Two dummies whose BotOpponent attributes name each other fight with the full
+-- rule set: BotBrain decides, the inputs go through CombatRules exactly as a
+-- player's do, sweepDummy finds the hits and applyHit settles them. While
+-- duelling, a bot ignores players and its AutoAttack / AutoDefend / FaceTarget
+-- attributes; players can still hit it and be hit by it.
+-- Contract (the debug menu builds on it):
+--   dummy attribute BotOpponent       the other dummy's Name; "" or nil = none
+--   TrainingGround attr BotDuelScore  "Dummy2 3 : 1 Dummy3", reset on start
+--   ServerScriptService.BladesBotControl (BindableFunction):
+--     Invoke("Start", nameA, nameB) / Invoke("Stop") / Invoke("Status"), each
+--     returning the status { running, a, b, score } (+ scoreA, scoreB,
+--     rounds, elapsed, stats while running; error when a command failed)
+-- Movement is kinematic: roots stay anchored and are slid along the terrain
+-- every Heartbeat (their velocity reads zero, so clients draw a planted stance).
+-- Only one duel runs at a time; a new pair replaces the old one.
+
+type Duel = {
+	a: Model,
+	b: Model,
+	scoreA: number,
+	scoreB: number,
+	phase: string, -- "Fight" or "Pause" (after a kill)
+	resumeAt: number,
+	roundStart: number,
+	startedAt: number,
+	center: Vector3,
+	rounds: { number }, -- length of each finished round, seconds
+}
+
+local DUEL_PAUSE = 1.6 -- seconds from a kill to the next round
+local duel: Duel? = nil
+
+local groundParams = RaycastParams.new()
+groundParams.FilterType = Enum.RaycastFilterType.Include
+groundParams.FilterDescendantsInstances = { workspace.Terrain }
+
+-- Terrain height under (x, z), searched from a little above `near`.
+local function groundY(x: number, z: number, near: number): number?
+	local hit = workspace:Raycast(Vector3.new(x, near + 6, z), Vector3.new(0, -16, 0), groundParams)
+	return hit and hit.Position.Y or nil
+end
+
+local function setScore(text: string)
+	local ground = workspace:FindFirstChild("TrainingGround")
+	if ground then
+		ground:SetAttribute("BotDuelScore", text)
+	end
+end
+
+local function newStats(): { [string]: number }
+	return {
+		attacks = 0,
+		hits = 0,
+		kills = 0,
+		parries = 0,
+		chambers = 0,
+		feints = 0,
+		morphs = 0,
+		combos = 0,
+		ripostes = 0,
+		parryTries = 0,
+		chamberTries = 0,
+		flinched = 0,
+		disarmed = 0,
+		staminaLows = 0,
+		minStamina = Config.Stamina.Max,
+	}
+end
+
+-- The opponent's attack as the bot can see it: a key per swing (a morph or a
+-- combo is a new key), nil when nothing is coming.
+local function attackKey(s: Rules.State, t: number): string?
+	local kind = Rules.kindOf(s.action, Config)
+	if not kind or kind == "Parry" or s.stopped then
+		return nil
+	end
+	local phase = Rules.phaseOf(s, t, Config)
+	if phase ~= "Windup" and phase ~= "Release" then
+		return nil
+	end
+	return `{s.seq}:{s.action}:{s.start}`
+end
+
+local function placeRoot(model: Model, root: BasePart, cf: CFrame)
+	model:PivotTo(cf * root.CFrame:ToObjectSpace(model:GetPivot()))
+end
+
+local function heal(model: Model)
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.Health = hum.MaxHealth
+	end
+end
+
+-- Fresh combat state (full stamina, idle) and no pending plans.
+local function clearCombat(model: Model, info: Info, t: number)
+	info.rules = Rules.new(t, Config)
+	info.plans = {}
+	info.judged = {}
+	info.hit = {}
+	info.sweepKey = ""
+	heal(model)
+	publish(model, info)
+end
+
+-- Back to the round's start spot with full health and stamina.
+local function resetBot(model: Model, info: Info, t: number)
+	local bot = info.bot :: Bot
+	local root = model:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if root then
+		placeRoot(model, root, bot.spot)
+	end
+	clearCombat(model, info, t)
+	bot.traits = BotBrain.vary(bot.base, bot.rng :: any, 0.2)
+	bot.plans = {}
+	bot.watchKey, bot.judgedKey = nil, nil
+	bot.nextAttack = t + 0.5 + bot.rng:NextNumber() * 0.8
+	bot.idleFrom = t
+	bot.regen = false
+	bot.parryAt = info.rules.parrySuccessAt
+	bot.stoppedSeq = -1
+	bot.backoffUntil = 0
+	bot.walkSmooth = 1
+end
+
+local function findDummy(name: any): Model?
+	if typeof(name) ~= "string" or name == "" then
+		return nil
+	end
+	for _, model in CollectionService:GetTagged("Combatant") do
+		if model:IsA("Model") and model.Name == name and model:GetAttribute("IsDummy") then
+			return model
+		end
+	end
+	return nil
+end
+
+local function opponentOf(model: Model): Model?
+	local other = findDummy(model:GetAttribute("BotOpponent"))
+	return if other ~= model then other else nil
+end
+
+local function beginDuel(a: Model, b: Model)
+	local ra = a:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local rb = b:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not ra or not rb then
+		return
+	end
+	local t = now()
+	local center, spotA, spotB = BotBrain.startSpots(ra.Position, rb.Position, BotBrain.StartGap)
+	local function spot(p: Vector3, facing: Vector3, near: number): CFrame
+		local y = groundY(p.X, p.Z, near) or (near - BotBrain.RootHeight)
+		return CFrame.new(p.X, y + BotBrain.RootHeight, p.Z) * CFrame.Angles(0, BotBrain.yawToward(p, facing), 0)
+	end
+	duel = {
+		a = a,
+		b = b,
+		scoreA = 0,
+		scoreB = 0,
+		phase = "Fight",
+		resumeAt = 0,
+		roundStart = t,
+		startedAt = t,
+		center = center,
+		rounds = {},
+	}
+	for _, side in { { a, b, spotA, spotB, ra }, { b, a, spotB, spotA, rb } } do
+		local model, opp, mine, theirs, root = side[1], side[2], side[3], side[4], side[5]
+		local info = infoOf(model)
+		local traits = BotBrain.personality(BotBrain.seedOf(model.Name))
+		local rng = Random.new()
+		info.bot = {
+			base = traits,
+			traits = traits,
+			rng = rng,
+			opp = opp,
+			original = model:GetPivot(),
+			spot = spot(mine, theirs, root.Position.Y),
+			plans = {},
+			watchKey = nil,
+			watchAt = 0,
+			watchReact = traits.reaction,
+			judgedKey = nil,
+			nextAttack = 0,
+			idleFrom = nil,
+			regen = false,
+			parryAt = 0,
+			stoppedSeq = -1,
+			backoffUntil = 0,
+			aimPhase = rng:NextNumber() * 2 * math.pi,
+			circleSign = traits.circleDir,
+			circleFlipAt = t + 2 + rng:NextNumber() * 3,
+			walkSmooth = 1,
+			stats = newStats(),
+		}
+		resetBot(model, info, t)
+	end
+	setScore(BotBrain.scoreText(a.Name, 0, 0, b.Name))
+end
+
+-- Ends the duel: both go back to where they stood before it, with their own
+-- attribute-driven behaviour, and stop pointing at each other.
+local function endDuel()
+	local d = duel
+	if not d then
+		return
+	end
+	duel = nil
+	local t = now()
+	for _, model in { d.a, d.b } do
+		local info = infos[model]
+		local bot = info and info.bot
+		if info and bot then
+			info.bot = nil
+			if model.Parent then
+				model:PivotTo(bot.original)
+				clearCombat(model, info, t)
+			end
+		end
+	end
+	for _, pair in { { d.a, d.b }, { d.b, d.a } } do
+		if pair[1].Parent and pair[1]:GetAttribute("BotOpponent") == pair[2].Name then
+			pair[1]:SetAttribute("BotOpponent", nil)
+		end
+	end
+end
+
+-- Starts, keeps or ends the duel to match the BotOpponent attributes.
+local function reconcile()
+	local d = duel
+	if d and not (d.a.Parent and d.b.Parent and opponentOf(d.a) == d.b and opponentOf(d.b) == d.a) then
+		endDuel()
+		d = nil
+	end
+	for _, model in CollectionService:GetTagged("Combatant") do
+		if model:IsA("Model") and model:GetAttribute("IsDummy") then
+			local other = opponentOf(model)
+			if other and opponentOf(other) == model and alive(model) and alive(other) then
+				if d and (d.a == model or d.b == model) then
+					continue -- the running pair
+				end
+				endDuel()
+				beginDuel(model, other)
+				return
+			end
+		end
+	end
+end
+
+local reconcileQueued = false
+local function queueReconcile()
+	if not reconcileQueued then
+		reconcileQueued = true
+		task.defer(function()
+			reconcileQueued = false
+			reconcile()
+		end)
+	end
+end
+
+local watched: { [Instance]: boolean } = {}
+local function watchCombatant(model: Instance)
+	if watched[model] or not model:IsA("Model") then
+		return
+	end
+	watched[model] = true
+	model:GetAttributeChangedSignal("BotOpponent"):Connect(queueReconcile)
+	model.Destroying:Connect(function()
+		watched[model] = nil
+		queueReconcile()
+	end)
+end
+for _, model in CollectionService:GetTagged("Combatant") do
+	watchCombatant(model)
+end
+CollectionService:GetInstanceAddedSignal("Combatant"):Connect(watchCombatant)
+queueReconcile()
+
+duelNote = function(attacker: Model, target: Model, kind: string, flag: boolean)
+	local d = duel
+	local ainfo, tinfo = infos[attacker], infos[target]
+	local ab, tb = ainfo and ainfo.bot, tinfo and tinfo.bot
+	-- only the duel pair counts: hits from or on players do not
+	if not d or not ab or not tb or ab.opp ~= target then
+		return
+	end
+	if kind == "Parried" or kind == "Chambered" then
+		tb.stats[if kind == "Parried" then "parries" else "chambers"] += 1
+		if flag then
+			tb.stats.disarmed += 1
+		end
+		return
+	end
+	ab.stats.hits += 1
+	if flag then
+		tb.stats.flinched += 1
+	end
+	if kind == "Kill" and d.phase == "Fight" then
+		local t = now()
+		ab.stats.kills += 1
+		if attacker == d.a then
+			d.scoreA += 1
+		else
+			d.scoreB += 1
+		end
+		setScore(BotBrain.scoreText(d.a.Name, d.scoreA, d.scoreB, d.b.Name))
+		table.insert(d.rounds, t - d.roundStart)
+		d.phase = "Pause"
+		d.resumeAt = t + DUEL_PAUSE
+		ab.plans, tb.plans = {}, {}
+	end
+end
+
+local function hasDefence(bot: Bot): boolean
+	for _, plan in bot.plans do
+		if plan.kind == "Parry" or plan.kind == "Chamber" then
+			return true
+		end
+	end
+	return false
+end
+
+-- One Heartbeat of a duelling bot: see, decide, act, turn and move.
+local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt: number)
+	local d = duel
+	local bot = info.bot
+	if not d or not bot then
+		return
+	end
+	if d.phase == "Pause" then
+		if t >= d.resumeAt then
+			d.phase = "Fight"
+			d.roundStart = t
+			for _, m in { d.a, d.b } do
+				local i = infos[m]
+				if i and i.bot then
+					resetBot(m, i, t)
+				end
+			end
+		end
+		return
+	end
+	local opp = bot.opp
+	local oinfo = infos[opp]
+	local oRoot = opp:FindFirstChild("HumanoidRootPart")
+	if not oinfo or not oRoot or not oRoot:IsA("BasePart") then
+		return
+	end
+	local s, os_ = info.rules, oinfo.rules
+	local traits, rng = bot.traits, bot.rng
+	local stamina = Rules.staminaAt(s, t, Config)
+	local dist = ((oRoot.Position - root.Position) * Vector3.new(1, 0, 1)).Magnitude
+
+	local wasRegen = bot.regen
+	bot.regen = BotBrain.regenMode(bot.regen, stamina, traits)
+	if bot.regen and not wasRegen then
+		bot.stats.staminaLows += 1
+	end
+	bot.stats.minStamina = math.min(bot.stats.minStamina, stamina)
+	-- own swing parried or chambered: sometimes step out of the riposte
+	if s.action and s.stopped and s.seq ~= bot.stoppedSeq then
+		bot.stoppedSeq = s.seq
+		if rng:NextNumber() < 0.5 then
+			bot.backoffUntil = t + 0.5 + rng:NextNumber() * 0.6
+		end
+	end
+
+	-- see the opponent's attack, after this bot's reaction time
+	local key = attackKey(os_, t)
+	if key ~= bot.watchKey then
+		bot.watchKey, bot.watchAt = key, t
+		bot.watchReact = traits.reaction + (rng:NextNumber() * 2 - 1) * traits.reactionJitter
+	end
+	if key and key ~= bot.judgedKey and t - bot.watchAt >= bot.watchReact then
+		bot.judgedKey = key
+		if dist <= MAX_REACH + 2 then
+			local action = os_.action :: string
+			local releaseAt = os_.start + Config.Actions[action].windup
+			local plan = BotBrain.defend({
+				t = t,
+				action = action,
+				hitAt = BotBrain.hitEta(action, releaseAt, Config),
+				free = s.action == nil and t >= s.lockUntil,
+				stamina = stamina,
+			}, traits, rng :: any, Config)
+			if plan then
+				table.insert(bot.plans, { at = plan.at, input = plan.input, kind = plan.kind, key = key })
+			end
+		end
+	end
+
+	-- a successful parry: riposte (maybe)
+	if s.parrySuccessAt > bot.parryAt then
+		bot.parryAt = s.parrySuccessAt
+		if rng:NextNumber() < traits.riposte then
+			table.insert(bot.plans, { at = t + 0.05 + rng:NextNumber() * 0.2, input = "", kind = "Riposte" })
+		end
+	end
+
+	-- carry out plans that are due (oldest first)
+	table.sort(bot.plans, function(x, y)
+		return x.at < y.at
+	end)
+	while bot.plans[1] and bot.plans[1].at <= t do
+		local plan = table.remove(bot.plans, 1) :: DuelPlan
+		if t - plan.at > 0.25 then
+			continue
+		end
+		if plan.kind == "Parry" or plan.kind == "Chamber" then
+			if BotBrain.keepPlan(plan.key, key, bot.watchAt, bot.watchReact, t) then
+				local r = act(model, info, plan.input, t)
+				if r.kind ~= "Ignored" then
+					local stat = if plan.kind == "Parry" then "parryTries" else "chamberTries"
+					bot.stats[stat] += 1
+				end
+			end
+		elseif plan.kind == "Riposte" then
+			if dist <= traits.range + 1.5 then
+				local action = BotBrain.chooseAttack(traits, rng :: any, true, stamina, Config)
+				local r = act(model, info, action, t)
+				if r.kind == "Start" then
+					bot.stats.attacks += 1
+					if s.riposte then
+						bot.stats.ripostes += 1
+					end
+				end
+			end
+		elseif s.action and s.seq == plan.seq and not s.stopped then
+			local r = act(model, info, plan.input, t)
+			if r.kind == "Feint" then
+				bot.stats.feints += 1
+				bot.idleFrom = t
+				bot.nextAttack = t + Config.Feint.Lockout + 0.02 + rng:NextNumber() * 0.25
+			elseif r.kind == "Morph" then
+				bot.stats.morphs += 1
+			elseif r.kind == "Combo" then
+				bot.stats.combos += 1
+			end
+		end
+	end
+
+	-- attack when idle, rested, in range and not about to defend
+	if s.action then
+		bot.idleFrom = nil
+	elseif not bot.idleFrom then
+		bot.idleFrom = t
+		bot.nextAttack = math.max(bot.nextAttack, t + BotBrain.attackGap(traits, rng :: any))
+	end
+	if
+		not s.action
+		and t >= bot.nextAttack
+		and t >= s.lockUntil
+		and not bot.regen
+		and dist <= traits.range + 0.8
+		and not hasDefence(bot)
+	then
+		local action, follow = BotBrain.chooseAttack(traits, rng :: any, false, stamina, Config)
+		local r = act(model, info, action, t)
+		if r.kind == "Start" then
+			bot.stats.attacks += 1
+			if follow then
+				local cfg = Config.Actions[action]
+				local at = if follow.combo
+					then s.start + cfg.windup + cfg.release * 0.5
+					else s.start + cfg.windup * (follow.frac or 0.5)
+				table.insert(bot.plans, { at = at, input = follow.input, kind = "Follow", seq = s.seq })
+			end
+		else
+			bot.nextAttack = t + 0.2
+		end
+	end
+
+	-- face the opponent (with a wobble), no faster than an attack allows
+	local rate = BotBrain.turnRate(traits.turnRate, Rules.turnCap(s, t, Config))
+	local want = BotBrain.yawToward(root.Position, oRoot.Position)
+		+ math.rad(traits.aimError) * math.sin(t * 1.3 + bot.aimPhase)
+	local yaw = BotBrain.turnStep(yawOf(root.CFrame), want, rate, dt)
+
+	-- hold range, drift sideways, keep off the arena edge and other fighters
+	if t >= bot.circleFlipAt then
+		bot.circleSign = -bot.circleSign
+		bot.circleFlipAt = t + 2 + rng:NextNumber() * 4
+	end
+	local circle = if bot.regen or dist <= traits.range + 1 then traits.circleSpeed * bot.circleSign else 0
+	-- walk speed follows a player's movement rules where CombatRules has them
+	-- (moveStep: attack phases, parried / hit slows, backpedal, lunge);
+	-- otherwise steer slows the bot down by its own phase
+	local moveStep = (Rules :: any).moveStep
+	local vel = BotBrain.steer({
+		pos = root.Position,
+		opp = oRoot.Position,
+		center = d.center,
+		radius = BotBrain.ArenaRadius,
+		range = if bot.regen
+			then BotBrain.SafeRange
+			elseif t < bot.backoffUntil then traits.range + 2
+			else traits.range,
+		speed = traits.moveSpeed,
+		circle = circle,
+		phase = if moveStep then nil else (Rules.phaseOf(s, t, Config)),
+	})
+	if moveStep then
+		local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+		local forward = if vel.Magnitude > 0.1 and look.Magnitude > 1e-3 then look.Unit:Dot(vel.Unit) else nil
+		local mult, eased = moveStep(bot.walkSmooth, s, t, dt, Config, forward)
+		bot.walkSmooth = eased
+		vel *= mult
+	end
+	local obstacles = {}
+	for _, other in CollectionService:GetTagged("Combatant") do
+		local r = if other ~= model then other:FindFirstChild("HumanoidRootPart") else nil
+		if r and r:IsA("BasePart") and (r.Position - root.Position).Magnitude < 10 then
+			table.insert(obstacles, r.Position)
+		end
+	end
+	local p = BotBrain.stepPosition(root.Position, vel, dt, d.center, BotBrain.ArenaRadius, obstacles, BotBrain.MinSeparation)
+	local y = groundY(p.X, p.Z, root.Position.Y)
+	if not y or math.abs(y + BotBrain.RootHeight - root.Position.Y) > 2 then
+		-- no ground there, or a step too steep: stay put
+		p = root.Position
+		y = groundY(p.X, p.Z, root.Position.Y)
+	end
+	local height = if y then y + BotBrain.RootHeight else root.Position.Y
+	placeRoot(model, root, CFrame.new(p.X, height, p.Z) * CFrame.Angles(0, yaw, 0))
+end
+
+local function duelStatus(): { [string]: any }
+	local d = duel
+	local ground = workspace:FindFirstChild("TrainingGround")
+	local score = ground and ground:GetAttribute("BotDuelScore")
+	local out: { [string]: any } = {
+		running = d ~= nil,
+		a = if d then d.a.Name else nil,
+		b = if d then d.b.Name else nil,
+		score = if typeof(score) == "string" then score else "",
+	}
+	if d then
+		out.scoreA, out.scoreB = d.scoreA, d.scoreB
+		out.rounds = table.clone(d.rounds)
+		out.elapsed = now() - d.startedAt
+		local stats = {}
+		for _, model in { d.a, d.b } do
+			local info = infos[model]
+			if info and info.bot then
+				stats[model.Name] = table.clone(info.bot.stats)
+			end
+		end
+		out.stats = stats
+	end
+	return out
+end
+
+local function controlFunction(): BindableFunction
+	local existing = ServerScriptService:FindFirstChild("BladesBotControl")
+	if existing and existing:IsA("BindableFunction") then
+		return existing
+	end
+	local f = Instance.new("BindableFunction")
+	f.Name = "BladesBotControl"
+	f.Parent = ServerScriptService
+	return f
+end
+controlFunction().OnInvoke = function(command: any, nameA: any, nameB: any)
+	if command == "Start" then
+		local a, b = findDummy(nameA), findDummy(nameB)
+		if not a or not b or a == b then
+			local out = duelStatus()
+			out.error = "Start needs the names of two different dummies"
+			return out
+		end
+		endDuel()
+		a:SetAttribute("BotOpponent", b.Name)
+		b:SetAttribute("BotOpponent", a.Name)
+		beginDuel(a, b) -- the queued reconcile then finds this pair running
+		return duelStatus()
+	elseif command == "Stop" then
+		endDuel()
+		for _, model in CollectionService:GetTagged("Combatant") do
+			if model:GetAttribute("BotOpponent") ~= nil then
+				model:SetAttribute("BotOpponent", nil)
+			end
+		end
+		return duelStatus()
+	elseif command == "Status" then
+		return duelStatus()
+	end
+	local out = duelStatus()
+	out.error = `unknown command {tostring(command)}`
+	return out
+end
+
 RunService.Heartbeat:Connect(function(dt)
 	local t = now()
 	for _, model in CollectionService:GetTagged("Combatant") do
@@ -508,7 +1161,11 @@ RunService.Heartbeat:Connect(function(dt)
 		local root = model:FindFirstChild("HumanoidRootPart") :: BasePart?
 		if model:GetAttribute("IsDummy") then
 			if root then
-				think(model, info, root, t, dt)
+				if info.bot then
+					duelThink(model, info, root, t, dt)
+				else
+					think(model, info, root, t, dt)
+				end
 				sweepDummy(model, info, root, t)
 			end
 		elseif root then
@@ -525,6 +1182,7 @@ RunService.Heartbeat:Connect(function(dt)
 			else
 				info.yaw = nil
 			end
+			stepWalk(model, info, root, t, dt)
 		end
 		publish(model, info)
 	end

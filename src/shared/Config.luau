@@ -94,7 +94,37 @@ Config.Stamina = {
 	ParryNegation = 13, -- ...minus this (longsword)
 	EasyParryWindow = 0.5, -- a parry this soon after a successful one is free
 	JumpCost = 13,
+	JumpGrace = 0.5, -- no jump is charged this soon after spawning
 	DisarmTime = 1.5, -- parrying or chambering with too little stamina
+}
+
+-- Movement while fighting: multipliers of WalkSpeed, applied by
+-- CombatRules.moveScale on the server and predicted on the owning client.
+-- Mordhau's patch notes confirm that being parried / blocked, hit (flinched)
+-- and disarmed slow you, that backpedal has its own speed, and that an attack
+-- lunges forward as it enters release while you move forward; they give no
+-- numbers for any of it, so every value here is a proposal, tuned by feel.
+Config.Movement = {
+	WalkSpeed = 16, -- Humanoid.WalkSpeed at full speed (Roblox default)
+	Smooth = 0.12, -- seconds: speed eases toward its target, so it reads as weight
+	-- per action kind and phase; a phase with no entry is full speed
+	Action = {
+		Strike = { Windup = 0.8, Release = 0.7, Recovery = 0.85 },
+		Stab = { Windup = 0.8, Release = 0.7, Recovery = 0.85 },
+		Parry = { Windup = 0.8, Release = 0.8, Recovery = 0.9 },
+	},
+	-- timed slows; the strongest active one holds
+	Parried = { Scale = 0.55, Time = 0.7 }, -- own swing parried or chambered
+	Hit = { Scale = 0.6, Time = 0.4 }, -- taking a hit, flinched or not
+	Disarmed = { Scale = 0.5 }, -- for Stamina.DisarmTime
+	-- by the angle between moving and facing: sideways x Strafe, backwards x Back
+	Strafe = 0.9,
+	Back = 0.75,
+	-- release lunge: a half-sine speed pulse over the start of release when
+	-- moving forward (Mordhau: same for every weapon since patch 19, at most 120 cm)
+	Lunge = { Time = 0.18, Scale = 1.8, MinForward = 0.5 },
+	-- Sprint: not implemented. Mordhau has a partial sprint that accelerates
+	-- to a full one; add Sprint = { Scale, ... } here when it is.
 }
 
 -- Server-side checks on client-reported hits.

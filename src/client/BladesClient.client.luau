@@ -230,6 +230,7 @@ local drawnPose = SwingMath.Idle -- last pose put on screen
 local blendFrom: CFrame? = nil -- eases a jump in swing time (being parried)
 local blendLeft = 0
 local BLEND_TIME = 0.14
+local walkSmooth = 1 -- eased movement scale (Rules.moveStep)
 
 local sweepParams = RaycastParams.new()
 sweepParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -252,6 +253,7 @@ local function onCharacter(character: Model)
 	current = nil
 	fighter = Rules.new(clock(), Config)
 	swingKey = ""
+	walkSmooth = 1
 	task.spawn(colourArms, character)
 	for _, name in { "BladeStamina", "BladeStaminaAt", "BladeRegenAt", "BladeDisarmedUntil" } do
 		character:GetAttributeChangedSignal(name):Connect(function()
@@ -262,10 +264,9 @@ local function onCharacter(character: Model)
 	task.spawn(function()
 		local hum = character:WaitForChild("Humanoid", 10)
 		if hum and hum:IsA("Humanoid") then
-			hum.StateChanged:Connect(function(_, new)
-				if new == Enum.HumanoidStateType.Jumping then
-					Rules.spend(fighter, clock(), Config.Stamina.JumpCost, Config)
-				end
+			-- the same rule as the server: only a real jump costs stamina
+			hum.StateChanged:Connect(function(old, new)
+				Rules.onMoveState(fighter, old.Name, new.Name, clock(), Config)
 			end)
 		end
 	end)
@@ -348,6 +349,28 @@ local function stepFighter(dt: number): (Swing?, number)
 	lastElapsed = el
 	current = { action = action, elapsed = el, seq = fighter.seq, total = SwingMath.duration(action), hit = swingHit }
 	return current, prevT
+end
+
+-- Combat movement, predicted: WalkSpeed follows the same CombatRules.moveStep
+-- the server runs, from the move input against the facing. This client owns
+-- the character's physics, so setting it here makes it instant; the server's
+-- own writes arrive later and are overwritten the next frame.
+local function stepWalk(dt: number)
+	local character = player.Character
+	local hum = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not hum or hum.Health <= 0 or not root or not root:IsA("BasePart") then
+		return
+	end
+	local move = hum.MoveDirection * Vector3.new(1, 0, 1)
+	local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+	local forward = if move.Magnitude > 0.1 and look.Magnitude > 1e-3 then look.Unit:Dot(move.Unit) else nil
+	local mult, eased = Rules.moveStep(walkSmooth, fighter, clock(), dt, Config, forward)
+	walkSmooth = eased
+	local speed = Config.Movement.WalkSpeed * mult
+	if math.abs(hum.WalkSpeed - speed) > 1e-3 then
+		hum.WalkSpeed = speed
+	end
 end
 
 -- Camera turn cap (Mordhau's "turncap"): while attacking, the view may turn
@@ -441,6 +464,7 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 	end
 
 	local swing, prevT = stepFighter(dt)
+	stepWalk(dt)
 	local pose, phase, progress = SwingMath.Idle, "Idle", 0
 	if swing then
 		pose, phase, progress = SwingMath.poseAt(swing.action, swing.elapsed)
@@ -610,6 +634,7 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage, _p
 			local name = typeof(target) == "Instance" and target.Name or "?"
 			showFeedback(`{kind == "Kill" and "KILL" or "HIT"} {name}  -{damage}`, Color3.fromRGB(255, 255, 255))
 		elseif target == me then
+			Rules.onHurt(fighter, clock(), Config) -- slowed for a moment
 			hurtFlash.BackgroundTransparency = 0.55
 			shake = 1.5
 		end
@@ -630,6 +655,7 @@ remoteFolder.Parent = workspace
 local remoteSwords: { [Model]: Model } = {}
 local held: { [Model]: CFrame } = {} -- this frame's sword, root space
 local memories: { [Model]: ThirdPerson.Memory } = {}
+local pitches: { [Model]: number } = {} -- drawn look pitch
 
 local function track(model: Instance)
 	if model:IsA("Model") and not remoteSwords[model] then
@@ -644,6 +670,7 @@ local function untrack(model: Instance)
 	end
 	held[model :: Model] = nil
 	memories[model :: Model] = nil
+	pitches[model :: Model] = nil
 end
 CollectionService:GetInstanceAddedSignal("Combatant"):Connect(track)
 CollectionService:GetInstanceRemovedSignal("Combatant"):Connect(untrack)
@@ -652,6 +679,9 @@ for _, model in CollectionService:GetTagged("Combatant") do
 end
 
 local HIDDEN = CFrame.new(0, -500, 0)
+-- LookPitch arrives 15 times a second; the drawn pitch eases after it so the
+-- body and sword do not step
+local PITCH_SMOOTH = 0.04
 
 RunService.PreSimulation:Connect(function(dt)
 	local serverNow = workspace:GetServerTimeNow()
@@ -660,11 +690,21 @@ RunService.PreSimulation:Connect(function(dt)
 		local root = model:FindFirstChild("HumanoidRootPart")
 		local hum = model:FindFirstChildOfClass("Humanoid")
 		if model == player.Character or not root or not root:IsA("BasePart") or (hum and hum.Health <= 0) then
+			-- dead, streamed out or ours: start afresh when it is back, so a
+			-- respawn or stream-in never blends from a stale pose
+			memories[model] = nil
+			pitches[model] = nil
 			continue
 		end
 		local action = model:GetAttribute("BladeAction")
 		local startedAt = model:GetAttribute("BladeStart")
-		local pitch = model:GetAttribute("LookPitch")
+		local look = model:GetAttribute("LookPitch")
+		local pitch = typeof(look) == "number" and look or 0
+		local lastPitch = pitches[model]
+		if lastPitch then
+			pitch = lastPitch + (pitch - lastPitch) * (1 - math.exp(-dt / PITCH_SMOOTH))
+		end
+		pitches[model] = pitch
 		local t = 0
 		if typeof(action) ~= "string" or typeof(startedAt) ~= "number" then
 			action = ""
@@ -679,7 +719,7 @@ RunService.PreSimulation:Connect(function(dt)
 		memory.dt = dt
 		local v = root.AssemblyLinearVelocity
 		local speed = Vector2.new(v.X, v.Z).Magnitude
-		local sol = ThirdPerson.solveAction(action :: string, t, typeof(pitch) == "number" and pitch or 0, speed, memory)
+		local sol = ThirdPerson.solveAction(action :: string, t, pitch, speed, memory)
 		-- standing still: we pose the legs; moving: the walk animation keeps them
 		if ThirdPerson.apply(model, sol, true, speed < 1.5) then
 			held[model] = sol.sword

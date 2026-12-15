@@ -41,7 +41,26 @@ local STANCE_BACK = 0.17 -- right leg back
 local STANCE_DRIVE = 0.12 -- extra stance depth at the peak of a release
 local LEAN_DRIVE = 0.06 -- extra forward lean at the peak of a release
 local SHIFT_SMOOTH = 0.03 -- seconds; eases the sword slide when given a Memory
-local ACTION_BLEND = 0.12 -- seconds to blend into a new action from the drawn pose
+-- Pose jumps (given a Memory). Whenever the action pose lands somewhere its
+-- motion was not heading (a morph, combo, riposte, feint, flinch, parry, hit
+-- stop, a late start...), the body keeps an offset to what was drawn last
+-- frame and fades it out while the new motion plays on underneath.
+-- The offset is a critically damped spring stepped exactly, so the fade is
+-- the same at any frame rate and a second jump mid-fade just restarts from
+-- what is on screen, without resetting a clock.
+local BLEND_TIME = 0.18 -- seconds for a jump to be 98% faded out (90% by 0.12 s)
+local BLEND_RATE = 6 / BLEND_TIME -- spring rate (1/s)
+-- The check guesses each signal (grip, tip, the lead pose's grip and tip,
+-- carry and drive as studs) on a straight line from the last two frames.
+-- Normal motion strays from that guess by its change in speed (sharp starts
+-- and stops) times dt, its acceleration times dt^2, and on a curve by the
+-- step squared over the curve's radius.
+local JUMP_BLADE = 3 -- the tip the check watches, studs from the grip
+local JUMP_TOL = 0.03 -- studs
+local JUMP_KINK = 8 -- studs/s of sudden speed change the check allows for
+local JUMP_ACCEL = 150 -- studs/s^2
+local JUMP_BEND = 1 -- studs, the tightest curve the check allows for
+local JUMP_SPEED = 45 -- studs/s allowed on the frame after a jump (no velocity yet)
 -- Out of a strike the hands rest lower and more central than the first-person
 -- guard puts them (rigid arms held level at the chest read as a hug); the
 -- carry blends out through the windup so the release is the true pose.
@@ -57,14 +76,24 @@ export type Solution = {
 	stance: Vector2, -- right leg swing, left leg swing (radians, + forward)
 }
 
+-- What the body is posed from: the sword before any slide (root space), the
+-- torso angles and the leg stance. Everything else is solved from these.
+type Targets = { sword: CFrame, yaw: number, lean: number, roll: number, stance: Vector2 }
+-- drawn minus solved, for each target: the sword's grip, its turn (a
+-- rotation vector, the short way round), yaw / lean / roll and the stance
+type Offset = { Vector3 }
+
+-- One per character, kept by the caller. Start a fresh one (or none) after a
+-- respawn or when the character streams in, so nothing blends from garbage.
 export type Memory = {
 	dt: number, -- seconds since the last solve, set by the caller
 	shift: Vector3?,
-	pose: CFrame?,
-	action: string?,
-	t: number?,
-	from: CFrame?,
-	blend: number?,
+	sig: { Vector3 }?, -- jump check: last frame's signals...
+	sigBefore: { Vector3 }?, -- ...the frame before's (nil right after a jump)...
+	sigDt: number?, -- ...and the time between them
+	drawn: Targets?, -- what was drawn last frame
+	offset: Offset?, -- the jump being faded out...
+	offsetVel: Offset?, -- ...and how fast it is fading
 }
 
 local function bodyAngles(sword: CFrame, pitch: number): (number, number, number)
@@ -176,33 +205,35 @@ local function armFrame(torso: CFrame, side: number, hand: Vector3): CFrame
 	return CFrame.new(hand - rot:VectorToWorldSpace(HAND)) * rot
 end
 
--- Solve the body for an eye-space sword pose. `lead` is the pose a moment
+-- The targets for an eye-space sword pose. `lead` is the pose a moment
 -- later (the body leads the sword), `drive` 0..1 how hard the swing is
 -- pushing right now, `still` 0..1 how much the feet are planted (1 when not
 -- walking), `carry` 0..1 how much of the resting carry offset to apply.
--- `memory` (one per character, kept by the caller, `dt` set each frame)
--- smooths the sword slide over time; without it the solve is stateless.
-function ThirdPerson.solve(
-	pose: CFrame,
-	pitch: number,
-	lead: CFrame?,
-	drive: number?,
-	still: number?,
-	carry: number?,
-	memory: Memory?
-): Solution
+local function targetsOf(pose: CFrame, pitch: number, lead: CFrame?, drive: number?, still: number?, carry: number?): Targets
 	local eye = CFrame.new(CARRY * (carry or 0)) * CFrame.new(EYE) * CFrame.Angles(pitch, 0, 0)
-	local sword = eye * pose
 	local planted = still or 1
 	local push = drive or 0
-
-	local stanceR = -(STANCE_BACK + STANCE_DRIVE * 0.6 * push) * planted
-	local stanceL = (STANCE_FRONT + STANCE_DRIVE * push) * planted
-	local drop = 2 * (1 - math.cos(math.min(-stanceR, stanceL)))
-
 	local yaw, lean, roll = bodyAngles(eye * (lead or pose), pitch)
-	lean += LEAN_DRIVE * push -- weight goes into the cut
-	local torso = torsoFrame(yaw, lean, roll, drop)
+	return {
+		sword = eye * pose,
+		yaw = yaw,
+		lean = lean + LEAN_DRIVE * push, -- weight goes into the cut
+		roll = roll,
+		stance = Vector2.new(
+			-(STANCE_BACK + STANCE_DRIVE * 0.6 * push) * planted,
+			(STANCE_FRONT + STANCE_DRIVE * push) * planted
+		),
+	}
+end
+
+-- The whole body from its targets: the torso, the sword slid to where both
+-- rigid arms can hold it, the arms on the grip and the head. `memory`
+-- smooths the sword slide over time; without it the solve is stateless.
+local function bodyOf(tg: Targets, pitch: number, memory: Memory?): Solution
+	local stance = tg.stance
+	local drop = 2 * (1 - math.cos(math.min(-stance.X, stance.Y)))
+	local torso = torsoFrame(tg.yaw, tg.lean, tg.roll, drop)
+	local sword = tg.sword
 	local shift = solveShift(torso, sword)
 	-- The reach and body limits are not all convex, so the slide can switch
 	-- branch abruptly on rare frames; with a Memory it is eased instead.
@@ -220,7 +251,7 @@ function ThirdPerson.solve(
 	}
 
 	-- head looks along the eye, turning only a little with the chest
-	local look = CFrame.Angles(0, -yaw * 0.2, 0) * CFrame.Angles(pitch * 0.7, 0, 0)
+	local look = CFrame.Angles(0, -tg.yaw * 0.2, 0) * CFrame.Angles(pitch * 0.7, 0, 0)
 	local neck = torso * CFrame.new(0, 1, 0)
 	local head = CFrame.new(neck.Position) * look * CFrame.new(0, 0.5, 0)
 
@@ -230,39 +261,128 @@ function ThirdPerson.solve(
 		arms = arms,
 		sword = sword,
 		shift = shift,
-		legYaw = -yaw * LEG_FOLLOW,
-		stance = Vector2.new(stanceR, stanceL),
+		legYaw = -tg.yaw * LEG_FOLLOW,
+		stance = stance,
 	}
+end
+
+-- Solve the body for an eye-space sword pose (see targetsOf). Pose jumps are
+-- only blended by solveAction.
+function ThirdPerson.solve(
+	pose: CFrame,
+	pitch: number,
+	lead: CFrame?,
+	drive: number?,
+	still: number?,
+	carry: number?,
+	memory: Memory?
+): Solution
+	return bodyOf(targetsOf(pose, pitch, lead, drive, still, carry), pitch, memory)
+end
+
+-- Jumps ---------------------------------------------------------------------------
+
+-- What the jump check watches: only what the action timeline drives, so
+-- looking around and walking never count as a jump.
+local CARRY_STUDS = CARRY.Magnitude
+local function signalsOf(pose: CFrame, lead: CFrame, carry: number, drive: number): { Vector3 }
+	local tip = Vector3.new(0, 0, -JUMP_BLADE)
+	return {
+		pose.Position,
+		pose * tip,
+		lead.Position,
+		lead * tip,
+		Vector3.new(carry * CARRY_STUDS, drive * 0.5, 0),
+	}
+end
+
+-- Whether this frame's signals land further from where last frame's motion
+-- was heading than normal motion can.
+local function jumped(memory: Memory, sig: { Vector3 }, dt: number): boolean
+	local last, before = memory.sig, memory.sigBefore
+	if not last then
+		return false
+	end
+	local base = JUMP_TOL + JUMP_KINK * dt + JUMP_ACCEL * dt * dt
+	local scale = if before then dt / math.max(memory.sigDt or dt, 1e-3) else 0
+	for i, s in sig do
+		local guess, tol = last[i], base + JUMP_SPEED * dt
+		if before then
+			local step = (last[i] - before[i]) * scale
+			guess += step
+			tol = base + step:Dot(step) / JUMP_BEND
+		end
+		if (s - guess).Magnitude > tol then
+			return true
+		end
+	end
+	return false
+end
+
+-- drawn minus now
+local function offsetOf(drawn: Targets, now: Targets): Offset
+	local axis, angle = (drawn.sword.Rotation * now.sword.Rotation:Inverse()):ToAxisAngle()
+	if angle ~= angle or axis.Magnitude < 0.5 then
+		axis, angle = Vector3.xAxis, 0
+	elseif angle > math.pi then
+		axis, angle = -axis, 2 * math.pi - angle
+	end
+	return {
+		drawn.sword.Position - now.sword.Position,
+		axis * angle,
+		Vector3.new(drawn.yaw - now.yaw, drawn.lean - now.lean, drawn.roll - now.roll),
+		Vector3.new(drawn.stance.X - now.stance.X, drawn.stance.Y - now.stance.Y, 0),
+	}
+end
+
+-- now plus the offset; the sword turns about its grip
+local function withOffset(tg: Targets, off: Offset): Targets
+	local rot = tg.sword.Rotation
+	local turn = off[2]
+	local angle = turn.Magnitude
+	if angle > 1e-6 then
+		rot = CFrame.fromAxisAngle(turn / angle, angle) * rot
+	end
+	local body, legs = off[3], off[4]
+	return {
+		sword = rot + (tg.sword.Position + off[1]),
+		yaw = tg.yaw + body.X,
+		lean = tg.lean + body.Y,
+		roll = tg.roll + body.Z,
+		stance = tg.stance + Vector2.new(legs.X, legs.Y),
+	}
+end
+
+-- Steps the offset spring by dt (exact, so any frame rate fades the same);
+-- returns false once it has settled.
+local function fade(off: Offset, vel: Offset, dt: number): boolean
+	local w = BLEND_RATE
+	local e = math.exp(-w * dt)
+	local moving = false
+	for i, x in off do
+		local v = vel[i]
+		local k = (v + x * w) * dt
+		x, v = (x + k) * e, (v - k * w) * e
+		off[i], vel[i] = x, v
+		if x.Magnitude > 1e-3 or v.Magnitude > 1e-2 then
+			moving = true
+		end
+	end
+	return moving
 end
 
 -- Solve for an action `t` seconds in (any unknown action or out-of-range
 -- time is the idle guard). `speed` is the root's horizontal speed.
+-- With a Memory, a jump in the pose (judged from the pose itself, whatever
+-- caused it) is faded out over BLEND_TIME from what was drawn last frame,
+-- while the new motion plays on underneath: nothing pops and nothing is late.
+-- The targets are blended and the body re-solved, so the hands stay on the
+-- grip throughout.
 function ThirdPerson.solveAction(action: string, t: number, pitch: number, speed: number?, memory: Memory?): Solution
 	local pose, phase, progress = SwingMath.poseAt(action, t)
 	-- the lead fades in over the first LEAD seconds so starting an action
 	-- does not snap the body
 	local lead = SwingMath.poseAt(action, t + math.clamp(t, 0, LEAD))
-	-- An action that starts before the last one has settled (input buffer,
-	-- early start) would snap the sword; with a Memory, blend out of
-	-- whatever was drawn last frame instead.
-	if memory then
-		if memory.pose and (memory.action ~= action or t < (memory.t or 0)) then
-			memory.from, memory.blend = memory.pose, 0
-		end
-		memory.action, memory.t = action, t
-		local from = memory.from
-		if from then
-			memory.blend = (memory.blend or 0) + math.max(memory.dt, 0)
-			local u = (memory.blend :: number) / ACTION_BLEND
-			if u >= 1 then
-				memory.from = nil
-			else
-				pose = from:Lerp(pose, smooth(u))
-				lead = from:Lerp(lead, smooth(u))
-			end
-		end
-		memory.pose = pose
-	end
 	local drive = if phase == "Release" then math.sin(math.pi * progress) else 0
 	local still = 1 - math.clamp(((speed or 0) - 1) / 5, 0, 1)
 	local carry = if phase == "Windup"
@@ -270,7 +390,37 @@ function ThirdPerson.solveAction(action: string, t: number, pitch: number, speed
 		elseif phase == "Release" then 0
 		elseif phase == "Recovery" then smooth(progress)
 		else 1
-	return ThirdPerson.solve(pose, pitch, lead, drive, still, carry, memory)
+	local tg = targetsOf(pose, pitch, lead, drive, still, carry)
+	if memory then
+		local dt = math.max(memory.dt, 0)
+		local sig = signalsOf(pose, lead, carry, drive)
+		local drawn = memory.drawn
+		local step = dt
+		if jumped(memory, sig, dt) then
+			-- the motion that led here is no guide to the next frame
+			memory.sigBefore, memory.sigDt = nil, nil
+			if drawn then
+				-- start from what is on screen; a fade in progress keeps its speed
+				memory.offset = offsetOf(drawn, tg)
+				memory.offsetVel = memory.offsetVel or { Vector3.zero, Vector3.zero, Vector3.zero, Vector3.zero }
+				-- it happened some time in the last frame: half a frame ago on average
+				step = dt / 2
+			end
+		else
+			memory.sigBefore, memory.sigDt = memory.sig, dt
+		end
+		memory.sig = sig
+		local off, vel = memory.offset, memory.offsetVel
+		if off and vel then
+			if fade(off, vel, step) then
+				tg = withOffset(tg, off)
+			else
+				memory.offset, memory.offsetVel = nil, nil
+			end
+		end
+		memory.drawn = tg
+	end
+	return bodyOf(tg, pitch, memory)
 end
 
 -- Joint bookkeeping: what we wrote last frame and what it was built on, so a

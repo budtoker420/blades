@@ -717,6 +717,188 @@ function Tests.run()
 		expect.near(server.start - client.start, L, "combo timeline offset", 1e-6)
 	end)
 
+	-- Spawn stamina and jumps ------------------------------------------------------------------
+
+	-- A fresh fighter (a spawn) has exactly max stamina, now and later.
+	test("a fresh state holds exactly max stamina", function()
+		local s = fresh()
+		expect.eq(s.stamina, P.Stamina.Max, "stored")
+		expect.eq(stam(s, T0), P.Stamina.Max, "at spawn")
+		expect.eq(stam(s, T0 + 5), P.Stamina.Max, "later")
+	end)
+
+	-- Spawning, falling in and landing go through these states: none costs.
+	test("spawn and landing state changes never charge a jump", function()
+		local s = fresh()
+		local seq = {
+			{ "None", "Running" },
+			{ "Running", "Freefall" },
+			{ "Freefall", "Landed" },
+			{ "Landed", "Running" },
+			{ "None", "Jumping" },
+			{ "Physics", "Jumping" },
+			{ "Freefall", "Jumping" },
+			{ "GettingUp", "Jumping" },
+			{ "FallingDown", "GettingUp" },
+		}
+		for i, pair in seq do
+			local charged = R.onMoveState(s, pair[1], pair[2], T0 + 1 + i * 0.01, P)
+			expect.falsy(charged, pair[1] .. "->" .. pair[2])
+		end
+		expect.eq(s.stamina, P.Stamina.Max, "stored")
+		expect.eq(stam(s, T0 + 2), P.Stamina.Max, "after")
+	end)
+
+	-- Even a ground-to-Jumping change right at spawn is not a jump the player made.
+	test("no jump is charged within JumpGrace of spawning", function()
+		local s = fresh()
+		expect.falsy(R.onMoveState(s, "Running", "Jumping", T0, P), "at spawn")
+		expect.falsy(R.onMoveState(s, "Landed", "Jumping", T0 + P.Stamina.JumpGrace - 0.01, P), "inside grace")
+		expect.eq(s.stamina, P.Stamina.Max)
+	end)
+
+	-- A real jump costs JumpCost exactly once, through takeoff, flight and landing.
+	test("a real jump costs JumpCost once", function()
+		local s = fresh()
+		local t = T0 + P.Stamina.JumpGrace + 1
+		expect.truthy(R.onMoveState(s, "Running", "Jumping", t, P), "takeoff charges")
+		R.onMoveState(s, "Jumping", "Freefall", t + 0.1, P)
+		R.onMoveState(s, "Freefall", "Jumping", t + 0.2, P)
+		R.onMoveState(s, "Freefall", "Landed", t + 0.5, P)
+		R.onMoveState(s, "Landed", "Running", t + 0.55, P)
+		expect.near(stam(s, t + 0.6), P.Stamina.Max - P.Stamina.JumpCost, "one charge")
+		expect.near(s.regenAt, t + P.Stamina.RegenDelay, "regen waits from the takeoff")
+		-- jumping again straight off the landing is a second jump
+		expect.truthy(R.onMoveState(s, "Landed", "Jumping", t + 0.7, P), "hop charges")
+	end)
+
+	-- Movement -----------------------------------------------------------------------------------
+	local M = P.Movement
+
+	-- Idle and unhurt: full speed, any direction given or none.
+	test("idle fighter moves at full speed", function()
+		local s = fresh()
+		local scale, lunge = R.moveScale(s, T0, P)
+		expect.eq(scale, 1, "no direction")
+		expect.eq(lunge, 1, "no lunge")
+		expect.eq((R.moveScale(s, T0, P, 1)), 1, "forward")
+	end)
+
+	-- Each phase of each kind uses its Config.Movement.Action entry.
+	test("attack and parry phases use their Movement.Action scale", function()
+		for _, action in { "Right", "Stab", "Parry" } do
+			local cfg = A[action]
+			local byKind = M.Action[cfg.kind]
+			local s = fresh()
+			R.input(s, action, T0, 1, P)
+			local times = {
+				Windup = T0 + cfg.windup * 0.5,
+				Release = T0 + cfg.windup + cfg.release * 0.5,
+				Recovery = T0 + cfg.windup + cfg.release + cfg.recovery * 0.5,
+			}
+			for phase, t in times do
+				expect.eq((R.phaseOf(s, t, P)), phase, action .. " phase")
+				expect.near((R.moveScale(s, t, P)), byKind[phase], action .. " " .. phase)
+			end
+			local after = T0 + R.duration(action, P) + 0.01
+			R.tick(s, after, P)
+			expect.eq((R.moveScale(s, after, P)), 1, action .. " after it ends")
+		end
+	end)
+
+	-- Direction: sideways x Strafe, straight back x Back, ahead x 1.
+	test("backpedal and strafe penalties", function()
+		local s = fresh()
+		expect.near((R.moveScale(s, T0, P, 1)), 1, "ahead")
+		expect.near((R.moveScale(s, T0, P, 0)), M.Strafe, "sideways")
+		expect.near((R.moveScale(s, T0, P, -1)), M.Back, "backwards")
+		local diag = R.moveScale(s, T0, P, -0.5)
+		expect.truthy(diag < M.Strafe and diag > M.Back, "back-diagonal lies between")
+	end)
+
+	-- Being parried slows for Movement.Parried.Time, then the phase scale returns.
+	test("being parried slows for Parried.Time", function()
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		local t = T0 + A.Right.windup + 0.1
+		expect.eq(R.resolveHit(att, def, t, true, P).kind, "Parried")
+		expect.near((R.moveScale(att, t + 0.01, P)), M.Parried.Scale, "slowed")
+		local later = t + M.Parried.Time + 0.01
+		local phase = R.phaseOf(att, later, P)
+		local want = if phase == "Idle" then 1 else M.Action.Strike[phase]
+		expect.near((R.moveScale(att, later, P)), want, "slow over")
+		expect.near((R.moveScale(def, t + 0.01, P)), M.Action.Parry.Release, "parrier not slowed by the block")
+	end)
+
+	-- Taking a hit slows for Movement.Hit.Time, flinched or not.
+	test("taking a hit slows for Hit.Time", function()
+		local att, def = duel("Right", nil, 0)
+		local t = T0 + A.Right.windup + 0.1
+		expect.eq(R.resolveHit(att, def, t, true, P).kind, "Hit")
+		expect.near((R.moveScale(def, t + 0.01, P)), M.Hit.Scale, "slowed")
+		expect.near((R.moveScale(def, t + M.Hit.Time + 0.01, P)), 1, "slow over")
+		-- a flinched winding-up defender is slowed the same
+		local att2, def2 = duel("Right", "Left", T0 + 0.3)
+		local out = R.resolveHit(att2, def2, t, false, P)
+		expect.truthy(out.flinched, "flinched")
+		expect.near((R.moveScale(def2, t + 0.01, P)), math.min(M.Hit.Scale, 1), "flinch slowed")
+	end)
+
+	-- Disarmed: Movement.Disarmed for Stamina.DisarmTime.
+	test("disarm slows for DisarmTime", function()
+		local s = fresh()
+		R.onDisarmed(s, T0, P)
+		expect.near((R.moveScale(s, T0 + P.Stamina.DisarmTime - 0.01, P)), M.Disarmed.Scale, "slowed")
+		expect.near((R.moveScale(s, T0 + P.Stamina.DisarmTime + 0.01, P)), 1, "over")
+	end)
+
+	-- Overlapping slows: the strongest holds until the last one ends.
+	test("overlapping slows keep the strongest until the last ends", function()
+		local s = fresh()
+		R.onDisarmed(s, T0, P)
+		R.onHurt(s, T0 + 0.1, P)
+		expect.near((R.moveScale(s, T0 + 0.2, P)), math.min(M.Disarmed.Scale, M.Hit.Scale), "strongest")
+		expect.near(s.slowUntil, math.max(T0 + P.Stamina.DisarmTime, T0 + 0.1 + M.Hit.Time), "last end")
+	end)
+
+	-- Lunge: a forward pulse at the start of release, only when moving forward.
+	test("release lunge only when moving forward, peaking at Lunge.Scale", function()
+		local s = swinging("Right", T0)
+		local mid = T0 + A.Right.windup + M.Lunge.Time * 0.5
+		local _, lunge = R.moveScale(s, mid, P, 1)
+		expect.near(lunge, M.Lunge.Scale, "peak mid-pulse")
+		expect.eq(select(2, R.moveScale(s, mid, P, 0)), 1, "sideways: none")
+		expect.eq(select(2, R.moveScale(s, mid, P)), 1, "no direction: none")
+		expect.eq(select(2, R.moveScale(s, T0 + A.Right.windup * 0.5, P, 1)), 1, "windup: none")
+		expect.eq(select(2, R.moveScale(s, T0 + A.Right.windup + M.Lunge.Time + 0.01, P, 1)), 1, "after the pulse")
+		local p = fresh()
+		R.input(p, "Parry", T0, 1, P)
+		expect.eq(select(2, R.moveScale(p, T0 + A.Parry.windup + 0.01, P, 1)), 1, "parry: none")
+	end)
+
+	-- A parried swing does not lunge.
+	test("a parried swing has no lunge", function()
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		local t = T0 + A.Right.windup + 0.01
+		R.resolveHit(att, def, t, true, P)
+		expect.eq(select(2, R.moveScale(att, t + 0.02, P, 1)), 1)
+	end)
+
+	-- Smoothing eases toward the target (1 - e^-1 of the way after Smooth), never overshoots.
+	test("moveStep eases toward the target over Movement.Smooth", function()
+		local s = swinging("Right", T0)
+		local t = T0 + A.Right.windup * 0.5
+		local target = M.Action.Strike.Windup
+		local mult, eased = R.moveStep(1, s, t, M.Smooth, P)
+		expect.near(eased, target + (1 - target) * math.exp(-1), "one time constant", 1e-9)
+		expect.near(mult, eased, "no lunge in windup")
+		local e = 1
+		for _ = 1, 120 do
+			_, e = R.moveStep(e, s, t, 1 / 60, P)
+			expect.truthy(e >= target - 1e-9, "no overshoot")
+		end
+		expect.near(e, target, "converges", 1e-3)
+	end)
+
 	-- Misc ----------------------------------------------------------------------------------------
 
 	test("delay (hit-stop) shifts the swing later", function()

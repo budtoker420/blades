@@ -51,6 +51,9 @@ export type State = {
 	stamina: number, -- value at staminaAt; regenerates from regenAt
 	staminaAt: number,
 	regenAt: number,
+	bornAt: number, -- when this state was made (the character spawned)
+	slowScale: number, -- timed movement slow (hit, parried, disarmed)...
+	slowUntil: number, -- ...held until this
 }
 
 export type Result = { kind: string, action: string?, reason: string? }
@@ -83,6 +86,9 @@ function Rules.new(now: number, P: any): State
 		stamina = P.Stamina.Max,
 		staminaAt = now,
 		regenAt = NEVER,
+		bornAt = now,
+		slowScale = 1,
+		slowUntil = NEVER,
 	}
 end
 
@@ -137,6 +143,21 @@ local function afford(s: State, now: number, amount: number, P: any): boolean
 	return Rules.staminaAt(s, now, P) >= amount
 end
 
+-- Humanoid states a real jump starts from.
+local GROUNDED = { Running = true, RunningNoPhysics = true, Landed = true, Climbing = true, Swimming = true, Seated = true }
+
+-- A Humanoid state change (Enum.HumanoidStateType item names). Charges
+-- Stamina.JumpCost for a real jump only: Jumping entered from the ground, and
+-- not within Stamina.JumpGrace of spawning, so spawning, falling, landing and
+-- getting up never cost anything. Returns whether it charged.
+function Rules.onMoveState(s: State, old: string, new: string, now: number, P: any): boolean
+	if new ~= "Jumping" or not GROUNDED[old] or now < s.bornAt + (P.Stamina.JumpGrace or 0) then
+		return false
+	end
+	Rules.spend(s, now, P.Stamina.JumpCost, P)
+	return true
+end
+
 -- State changes ------------------------------------------------------------------
 
 local function cancel(s: State, now: number)
@@ -180,11 +201,24 @@ local function begin(s: State, action: string, now: number, seq: number, P: any,
 	end
 end
 
+-- A timed movement slow; the strongest active one holds until the last ends.
+local function hamper(s: State, now: number, scale: number, untilT: number)
+	if now < s.slowUntil then
+		s.slowScale = math.min(s.slowScale, scale)
+		s.slowUntil = math.max(s.slowUntil, untilT)
+	else
+		s.slowScale, s.slowUntil = scale, untilT
+	end
+end
+
 local function disarm(s: State, now: number, P: any)
 	s.stamina = 0
 	s.staminaAt = now
 	s.regenAt = now + P.Stamina.RegenDelay
 	s.disarmedUntil = now + P.Stamina.DisarmTime
+	if P.Movement then
+		hamper(s, now, P.Movement.Disarmed.Scale, s.disarmedUntil)
+	end
 	cancel(s, now)
 	s.lockUntil = math.max(s.lockUntil, s.disarmedUntil)
 	s.parryLockUntil = math.max(s.parryLockUntil, s.disarmedUntil)
@@ -502,6 +536,18 @@ function Rules.onStopped(s: State, now: number, P: any)
 	s.combo = nil
 	s.lockUntil = math.max(s.lockUntil, now + P.ParriedStun)
 	s.parryLockUntil = math.max(s.parryLockUntil, now + P.ParriedParryLock)
+	local M = P.Movement
+	if M then
+		hamper(s, now, M.Parried.Scale, now + M.Parried.Time)
+	end
+end
+
+-- Taking a hit slows the fighter for a moment (flinched or not).
+function Rules.onHurt(s: State, now: number, P: any)
+	local M = P.Movement
+	if M then
+		hamper(s, now, M.Hit.Scale, now + M.Hit.Time)
+	end
 end
 
 -- Taking a hit while winding up (or holding a parry that did not cover it).
@@ -610,6 +656,7 @@ function Rules.resolveHit(att: State, def: State, now: number, covered: boolean,
 		att.missStreak = 0
 	end
 	att.hitAny = true
+	Rules.onHurt(def, now, P)
 	local flinched = false
 	if dcfg and not def.riposte then
 		local phase = Rules.phaseOf(def, now, P)
@@ -648,6 +695,70 @@ function Rules.maxTurn(kind: string, seconds: number, P: any): number
 		return math.huge
 	end
 	return rate * math.max(0, seconds) * P.Validation.TurnFactor + P.Validation.TurnSlackDeg
+end
+
+-- Movement ---------------------------------------------------------------------------
+-- Config.Movement multipliers of walk speed. forward = cosine between the
+-- direction moved and the direction faced (1 ahead, 0 sideways, -1 back);
+-- nil skips the direction penalty and the lunge.
+
+-- Walk speed multiplier and release lunge at `now`. Returns (scale, lunge):
+-- ease toward `scale` (Rules.moveStep does), then multiply by `lunge`, which
+-- is already smooth in time (a half-sine pulse, 1 outside it).
+function Rules.moveScale(s: State, now: number, P: any, forward: number?): (number, number)
+	local M = P.Movement
+	if not M then
+		return 1, 1
+	end
+	local scale = 1
+	local cfg = s.action and P.Actions[s.action]
+	local phase, el = Rules.phaseOf(s, now, P)
+	if cfg then
+		local byKind = M.Action[cfg.kind]
+		scale = byKind and byKind[phase] or 1
+	end
+	local slowed = now < s.slowUntil
+	if slowed then
+		scale = math.min(scale, s.slowScale)
+	end
+	if not forward or forward ~= forward then
+		return scale, 1
+	end
+	local f = math.clamp(forward, -1, 1)
+	if f >= 0 then
+		scale *= M.Strafe + (1 - M.Strafe) * f
+	else
+		scale *= M.Strafe + (M.Back - M.Strafe) * -f
+	end
+	-- lunge: an attack entering release while moving forward (Mordhau)
+	local L = M.Lunge
+	local lunge = 1
+	if cfg and cfg.kind ~= "Parry" and phase == "Release" and not s.stopped and not slowed and f >= L.MinForward then
+		local x = (el - cfg.windup) / L.Time
+		if x >= 0 and x < 1 then
+			lunge = 1 + (L.Scale - 1) * math.sin(math.pi * x)
+		end
+	end
+	return scale, lunge
+end
+
+-- Eases a smoothed scale toward target over Config.Movement.Smooth seconds.
+function Rules.approach(current: number, target: number, dt: number, P: any): number
+	local tau = P.Movement and P.Movement.Smooth or 0
+	if tau <= 0 then
+		return target
+	elseif dt <= 0 then
+		return current
+	end
+	return target + (current - target) * math.exp(-dt / tau)
+end
+
+-- One frame of movement: smooth = last frame's eased scale (start at 1).
+-- Returns (multiplier for this frame's walk speed, new smooth).
+function Rules.moveStep(smooth: number, s: State, now: number, dt: number, P: any, forward: number?): (number, number)
+	local target, lunge = Rules.moveScale(s, now, P, forward)
+	local eased = Rules.approach(smooth, target, dt, P)
+	return eased * lunge, eased
 end
 
 return Rules
