@@ -305,20 +305,25 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 
 	local eye = camera.CFrame
 
-	if swing and phase == "Release" and Config.Actions[swing.action].kind ~= "Parry" then
-		local span = swing.elapsed - prevT
-		local steps = math.clamp(math.ceil(span * Config.SubstepHz), 1, Config.MaxSubsteps)
-		local results = {}
-		for i = 1, steps do
-			local a = i / steps
-			local p, ph = SwingMath.poseAt(swing.action, prevT + span * a)
-			if ph == "Release" then
-				local e = lastEye and lastEye:Lerp(eye, a) or eye
+	local cfg = swing and Config.Actions[swing.action]
+	if swing and cfg and cfg.kind ~= "Parry" then
+		-- sweep the slice of this frame that overlaps the release window,
+		-- starting from the exact release-start pose and including its tail
+		local r0, r1 = cfg.windup, cfg.windup + cfg.release
+		if swing.elapsed > r0 and prevT < r1 then
+			local span = swing.elapsed - prevT
+			local t0, t1 = math.max(prevT, r0), math.min(swing.elapsed, r1 - 1e-6)
+			local steps = math.clamp(math.ceil((t1 - t0) * Config.SubstepHz), 1, Config.MaxSubsteps)
+			local results = {}
+			for i = (prevT < r0 and 0 or 1), steps do
+				local t = t0 + (t1 - t0) * (i / steps)
+				local p = SwingMath.poseAt(swing.action, t)
+				local e = lastEye and span > 0 and lastEye:Lerp(eye, (t - prevT) / span) or eye
 				sweep:step(e * p, results)
 			end
-		end
-		for _, result in results do
-			registerHit(swing, result)
+			for _, result in results do
+				registerHit(swing, result)
+			end
 		end
 	end
 	lastEye = eye

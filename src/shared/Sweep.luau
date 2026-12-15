@@ -32,13 +32,19 @@ function Sweep.step(self: Sweep, swordCFrame: CFrame, out: { RaycastResult })
 	if line then
 		table.insert(out, line)
 	end
+	-- and tip to guard: a ray that starts inside a part never reports that part
+	local back = workspace:Raycast(cur[n], cur[1] - cur[n], self.params)
+	if back then
+		table.insert(out, back)
+	end
 
 	local prev = self.prev
 	if prev then
 		for i = 1, n do
 			local d = cur[i] - prev[i]
 			if d.Magnitude > 1e-4 then
-				local hit = workspace:Raycast(prev[i], d, self.params)
+				-- forwards, then backwards so a sample leaving a part still reports it
+				local hit = workspace:Raycast(prev[i], d, self.params) or workspace:Raycast(cur[i], -d, self.params)
 				if hit then
 					table.insert(out, hit)
 				end

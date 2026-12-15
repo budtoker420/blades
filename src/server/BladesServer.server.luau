@@ -117,7 +117,9 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 		end
 	end
 
-	local mult = Config.ZoneMultiplier[part.Name] or Config.LimbMultiplier
+	-- the root part overlaps the torso; which one a ray reports is arbitrary
+	local zone = part.Name == "HumanoidRootPart" and "Torso" or part.Name
+	local mult = Config.ZoneMultiplier[zone] or Config.LimbMultiplier
 	local damage = math.floor(cfg.damage * mult + 0.5)
 	if target:GetAttribute("IsDummy") and damage >= hum.Health then
 		hum.Health = hum.MaxHealth -- dummies reset instead of dying
@@ -240,12 +242,14 @@ RunService.Heartbeat:Connect(function()
 		end
 		local el = t - s.start
 		local eye = SwingMath.eyeFromRoot(root.CFrame, 0)
-		local steps = math.clamp(math.ceil((el - s.lastT) * Config.SubstepHz), 1, Config.MaxSubsteps)
+		local cfg = Config.Actions[action]
+		local r0, r1 = cfg.windup, cfg.windup + cfg.release
 		local results = {}
-		for i = 1, steps do
-			local st = s.lastT + (el - s.lastT) * (i / steps)
-			local pose, phase = SwingMath.poseAt(action, st)
-			if phase == "Release" then
+		if el > r0 and s.lastT < r1 then
+			local t0, t1 = math.max(s.lastT, r0), math.min(el, r1 - 1e-6)
+			local steps = math.clamp(math.ceil((t1 - t0) * Config.SubstepHz), 1, Config.MaxSubsteps)
+			for i = (s.lastT < r0 and 0 or 1), steps do
+				local pose = SwingMath.poseAt(action, t0 + (t1 - t0) * (i / steps))
 				s.sweep:step(eye * pose, results)
 			end
 		end
