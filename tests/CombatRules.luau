@@ -514,6 +514,40 @@ function Tests.run()
 		expect.eq(s.action, nil, "stale presses dropped")
 	end)
 
+	-- Mashing is punished: every refused press keeps parry locked for MashLock
+	-- after it, so parry only comes back once the button has been let go.
+	test("mashing parry keeps it locked until the button is let go", function()
+		local lock = P.Parry.MashLock
+		local s = fresh()
+		R.input(s, "Parry", T0, 1, P)
+		local t, last = T0 + 0.08, T0
+		while t < T0 + whole + 1.5 do -- mash well past the end of the parry
+			expect.eq(R.classify(s, "Parry", t, P), "Ignored", string.format("mashed press at %.2f", t - T0))
+			R.onParryMash(s, t, P)
+			expect.eq(R.parryReady(s, t, P), false, "not ready while mashing")
+			last = t
+			t += 0.08
+		end
+		expect.eq(s.action, nil, "the one parry ended long ago")
+		expect.eq(R.classify(s, "Parry", last + lock - 0.02, P), "Ignored", "still locked just before MashLock runs out")
+		expect.eq(R.classify(s, "Parry", last + lock + 0.01, P), "Start", "parry is back after letting go")
+		expect.eq(R.parryReady(s, last + lock + 0.01, P), true, "ready again")
+		-- attacks are not caught by the parry lock
+		expect.eq(R.classify(s, "Right", last + 0.01, P), "Start", "attack still allowed")
+	end)
+
+	-- One clean press per parry is never punished.
+	test("a single failed parry adds no extra lock; a successful one is never locked", function()
+		local s = fresh()
+		R.input(s, "Parry", T0, 1, P)
+		expect.eq(R.classify(s, "Parry", T0 + whole + 0.001, P), "Start", "free the moment it ends")
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		local t = T0 + A.Right.windup + 0.1
+		expect.eq(R.resolveHit(att, def, t, true, P).kind, "Parried")
+		R.onParryMash(def, t + 0.01, P)
+		expect.eq(R.classify(def, "Parry", t + 0.02, P), "Start", "re-parry after a block is not locked")
+	end)
+
 	-- The server, with its StartTolerance and InputSlack, refuses the same.
 	test("lenient server refuses every claim that would cut a failed parry short", function()
 		local v = P.Validation

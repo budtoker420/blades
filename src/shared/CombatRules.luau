@@ -564,6 +564,24 @@ function Rules.onFlinched(s: State, now: number, P: any)
 	s.lockUntil = math.max(s.lockUntil, now + P.Flinch.Lockout)
 end
 
+-- A parry press that was refused. Mashing is punished: while a failed parry
+-- (or a parry lock) holds the fighter, every further press keeps parry locked
+-- for Parry.MashLock after that press, so the button has to be let go.
+function Rules.onParryMash(s: State, now: number, P: any)
+	local lock = P.Parry.MashLock
+	if not lock or lock <= 0 or now < s.disarmedUntil or parryCancellable(s, P) then
+		return
+	end
+	if Rules.kindOf(s.action, P) == "Parry" or now < s.parryLockUntil then
+		s.parryLockUntil = math.max(s.parryLockUntil, now + lock)
+	end
+end
+
+-- Whether a parry press would do something right now (for the HUD).
+function Rules.parryReady(s: State, now: number, P: any): boolean
+	return now >= s.disarmedUntil and (feintable(s, now, P, 0) or canBegin(s, "Parry", now, P, 0))
+end
+
 -- This fighter's parry blocked something (client mirror of resolveHit).
 function Rules.onParrySuccess(s: State, now: number, P: any)
 	s.parrySuccessAt = now

@@ -82,6 +82,20 @@ Config.Parry = {
 	LateTolerance = 0.10, -- latency slack on the end of the block window (network delay, not scaled with the window)
 	SuccessExtend = 0.10, -- a successful parry keeps blocking this much longer
 	Buffered = false, -- false: a parry pressed while locked out is dropped, never queued (no mashing)
+	MashLock = 0.5, -- each parry press during a failed parry's lockout keeps parry locked this long after that press
+}
+
+-- A killing cut takes off the limb it lands on (head, arm or leg).
+Config.Dismember = {
+	Enabled = true,
+	StabSevers = false, -- thrusts kill without taking a limb
+	Fling = 10, -- studs/s away from the attacker
+	Lift = 16, -- studs/s upward
+	Scatter = 4, -- random sideways studs/s
+	Spin = 14, -- rad/s tumble
+	Lifetime = 12, -- seconds a severed limb stays on the ground
+	BleedTime = 6, -- seconds the wound keeps bleeding
+	DummyRestore = 2.5, -- seconds until a dummy grows the limb back
 }
 
 Config.Flinch = {

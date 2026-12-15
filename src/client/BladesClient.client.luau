@@ -249,7 +249,8 @@ local function syncStamina(character: Model)
 end
 
 local function onCharacter(character: Model)
-	sweepParams.FilterDescendantsInstances = { character, viewmodel }
+	-- severed limbs lie around as physics parts: a blade passes through them
+	sweepParams.FilterDescendantsInstances = { character, viewmodel, workspace:WaitForChild("BladesGore", 5) :: Instance }
 	current = nil
 	fighter = Rules.new(clock(), Config)
 	swingKey = ""
@@ -291,6 +292,9 @@ local function press(input: string)
 	local t = clock()
 	local claim = Rules.classify(fighter, input, t, Config)
 	if claim == "Ignored" then
+		if input == "Parry" then
+			Rules.onParryMash(fighter, t, Config) -- mashing keeps parry locked
+		end
 		return
 	end
 	local useSeq = fighter.seq -- a feint or morph belongs to the current swing
@@ -319,6 +323,11 @@ local function stepFighter(dt: number): (Swing?, number)
 		then Color3.fromRGB(120, 120, 120)
 		elseif st < 0.25 then Color3.fromRGB(220, 70, 50)
 		else Color3.fromRGB(235, 200, 90)
+
+	-- the crosshair turns red while a parry press would do nothing
+	crosshair.BackgroundColor3 = if Rules.parryReady(fighter, t, Config)
+		then Color3.new(1, 1, 1)
+		else Color3.fromRGB(235, 70, 50)
 
 	local action = fighter.action
 	if not action then

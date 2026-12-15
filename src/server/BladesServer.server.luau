@@ -25,6 +25,7 @@ local Sweep = require(Blades.Sweep)
 local Rules = require(Blades.CombatRules)
 local BotBrain = require(Blades.BotBrain)
 local DebugBus = require(Blades:WaitForChild("DebugBus")) -- no-op hooks unless BladesDebugServer is on
+local Dismember = require(script.Parent:WaitForChild("BladesDismember"))
 local Remotes = Blades:WaitForChild("Remotes")
 local ActionRemote = Remotes.Action :: RemoteEvent
 local HitRemote = Remotes.Hit :: RemoteEvent
@@ -226,13 +227,25 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 	local zone = part.Name == "HumanoidRootPart" and "Torso" or part.Name
 	local mult = Config.ZoneMultiplier[zone] or Config.LimbMultiplier
 	local damage = math.floor(cfg.damage * mult + 0.5)
-	if target:GetAttribute("IsDummy") and damage >= hum.Health then
+	local lethal = damage >= hum.Health
+	if lethal then
+		-- a killing cut takes the limb it landed on (before death breaks the rig)
+		local aRoot = attacker:FindFirstChild("HumanoidRootPart")
+		local from = if aRoot and aRoot:IsA("BasePart") then aRoot.Position else nil
+		Dismember.sever(target, zone, cfg.kind, from, Config)
+	end
+	if target:GetAttribute("IsDummy") and lethal then
 		hum.Health = hum.MaxHealth -- dummies reset instead of dying
 		FeedbackRemote:FireAllClients("Kill", attacker, target, damage, part.Position)
 		duelNote(attacker, target, "Kill", outcome.flinched)
+		task.delay(Config.Dismember.DummyRestore, function()
+			if target.Parent then
+				Dismember.restore(target)
+			end
+		end)
 	else
 		hum:TakeDamage(damage)
-		FeedbackRemote:FireAllClients("Hit", attacker, target, damage, part.Position)
+		FeedbackRemote:FireAllClients(if lethal then "Kill" else "Hit", attacker, target, damage, part.Position)
 		duelNote(attacker, target, "Hit", outcome.flinched)
 	end
 	if outcome.flinched then
@@ -528,7 +541,7 @@ local function sweepDummy(dummy: Model, info: Info, root: BasePart, t: number)
 	if not info.sweep then
 		local params = RaycastParams.new()
 		params.FilterType = Enum.RaycastFilterType.Exclude
-		params.FilterDescendantsInstances = { dummy }
+		params.FilterDescendantsInstances = { dummy, Dismember.folder() } -- severed limbs never stop a blade
 		info.sweep = Sweep.new(params, BLADE_BASE, BLADE_TIP, Config.BladeSamples)
 	end
 	local el = t - s.start
