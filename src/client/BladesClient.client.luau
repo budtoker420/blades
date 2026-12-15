@@ -15,6 +15,7 @@ local Config = require(Blades:WaitForChild("Config"))
 local SwingMath = require(Blades:WaitForChild("SwingMath"))
 local Sweep = require(Blades:WaitForChild("Sweep"))
 local Rules = require(Blades:WaitForChild("CombatRules"))
+local DebugBus = require(Blades:WaitForChild("DebugBus")) -- no-op hooks unless BladesDebug is on
 local Remotes = Blades:WaitForChild("Remotes")
 local ActionRemote = Remotes:WaitForChild("Action") :: RemoteEvent
 local HitRemote = Remotes:WaitForChild("Hit") :: RemoteEvent
@@ -61,14 +62,16 @@ for _, d in vmSword:GetDescendants() do
 	end
 end
 
--- Robloxian 2.0 R6 arms: the package's CharacterMesh meshes (asset 27112039
--- right, 27112052 left) on plain parts, stretched into long forearms.
+-- Robloxian 2.0 R6 arms, each in two pieces: the package's arm mesh (asset
+-- 27112039 right, 27112052 left) as the forearm and fist, and the same mesh
+-- turned round as the upper arm, its fist hidden at the shoulder. The elbows
+-- are solved by SwingMath.viewmodelRig.
 local ARM_MESHES = { Right = "rbxassetid://27111864", Left = "rbxassetid://27111419" }
-local function makeArm(side: string): Part
-	local A = SwingMath.Arms
+type ArmPiece = { part: Part, mesh: SpecialMesh, width: number }
+local function makeArm(side: string, name: string, width: number): ArmPiece
 	local arm = Instance.new("Part")
-	arm.Name = side .. " Arm"
-	arm.Size = Vector3.new(A.Width, A.Length, A.Width)
+	arm.Name = side .. " " .. name
+	arm.Size = Vector3.new(width, 1, width)
 	arm.Anchored = true
 	arm.CanCollide = false
 	arm.CanQuery = false
@@ -78,23 +81,44 @@ local function makeArm(side: string): Part
 	local mesh = Instance.new("SpecialMesh")
 	mesh.MeshType = Enum.MeshType.FileMesh
 	mesh.MeshId = ARM_MESHES[side]
-	mesh.Scale = Vector3.new(A.Width, A.Length / 2, A.Width) -- the mesh fits a 1x2x1 arm
+	mesh.Scale = Vector3.new(width, 0.5, width) -- the mesh fits a 1x2x1 arm
 	mesh.Parent = arm
 	arm.Parent = viewmodel
-	return arm
+	return { part = arm, mesh = mesh, width = width }
 end
-local rightArm, leftArm = makeArm("Right"), makeArm("Left")
+local function placeArm(piece: ArmPiece, cf: CFrame, length: number)
+	local part = piece.part
+	if math.abs(part.Size.Y - length) > 0.005 then
+		part.Size = Vector3.new(piece.width, length, piece.width)
+		piece.mesh.Scale = Vector3.new(piece.width, length / 2, piece.width)
+	end
+	part.CFrame = cf
+end
+local ARMS = SwingMath.Arms
+local rightFore, leftFore = makeArm("Right", "Arm", ARMS.Width), makeArm("Left", "Arm", ARMS.Width)
+local rightUpper, leftUpper = makeArm("Right", "Upper Arm", ARMS.UpperWidth), makeArm("Left", "Upper Arm", ARMS.UpperWidth)
+local lastRig: any = nil -- last frame's arms, so a fist never spins round
 
 local function colourArms(character: Model)
 	local r = character:WaitForChild("Right Arm", 5)
 	local l = character:WaitForChild("Left Arm", 5)
 	if r and r:IsA("BasePart") then
-		rightArm.Color = r.Color
+		rightFore.part.Color = r.Color
+		rightUpper.part.Color = r.Color
 	end
 	if l and l:IsA("BasePart") then
-		leftArm.Color = l.Color
+		leftFore.part.Color = l.Color
+		leftUpper.part.Color = l.Color
 	end
 end
+
+-- Purely visual, never seen by the hit sweep: pose jumps fade instead of
+-- snapping, and the viewmodel sways, bobs, dips and recoils (ViewmodelFeel).
+local ViewmodelFeel = require(script.Parent:WaitForChild("ViewmodelFeel"))
+local poseBlend = ViewmodelFeel.blend()
+local motion = ViewmodelFeel.motion()
+local lastDrawnTip: Vector3? = nil -- eye space, gives the blade's direction at a hit
+local wasHitStop = false
 
 -- blade trail, visible only while the swing can hit
 vmSword:PivotTo(CFrame.identity)
@@ -405,6 +429,7 @@ local function registerHit(swing: Swing, result: RaycastResult)
 	swing.hit[target] = true
 	fighter.hitAny = true -- a connecting swing costs no miss stamina
 	HitRemote:FireServer(swing.seq, target, result.Instance.Name)
+	DebugBus.hitSent(swing.seq, target, result)
 	hitStopUntil = os.clock() + Config.HitStop
 	shake = 1
 end
@@ -428,10 +453,11 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 		local k = kick and math.sin(math.pi * progress) or 0
 		local kv = kick or Vector3.zero
 		local s = shake * 0.012
+		local n = os.clock() * 28 -- smooth noise, not a fresh random jolt every frame
 		appliedKick = CFrame.Angles(
-			math.rad(kv.X) * k + (math.random() - 0.5) * s,
-			math.rad(kv.Y) * k + (math.random() - 0.5) * s,
-			math.rad(kv.Z) * k
+			math.rad(kv.X) * k + math.noise(n, 0.5) * s,
+			math.rad(kv.Y) * k + math.noise(0.5, n) * s,
+			math.rad(kv.Z) * k + math.noise(n, 7.5) * s * 0.5
 		)
 		camera.CFrame *= appliedKick -- capTurn takes it back out next frame
 	end
@@ -453,6 +479,7 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 				local t = t0 + (t1 - t0) * (i / steps)
 				local p = SwingMath.poseAt(swing.action, t)
 				local e = lastEye and span > 0 and lastEye:Lerp(eye, (t - prevT) / span) or eye
+				DebugBus.sweep(sweep, e * p, results, swing.action, t)
 				sweep:step(e * p, results)
 			end
 			for _, result in results do
@@ -461,13 +488,15 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 		end
 	end
 	lastEye = eye
+	DebugBus.localState(swing, fighter, phase, progress)
 
-	local shown = pose
-	if blendFrom and blendLeft > 0 then
-		blendLeft = math.max(0, blendLeft - dt)
-		local u = 1 - blendLeft / BLEND_TIME
-		shown = blendFrom:Lerp(pose, u * u * (3 - 2 * u))
+	-- what is drawn: the authored pose, any jump in it (new swing, feint,
+	-- morph, parried) faded out over the motion instead of snapped
+	if blendFrom then
+		poseBlend:jump(blendFrom)
+		blendFrom = nil
 	end
+	local shown = poseBlend:step(dt, pose, swingKey, if swing then swing.elapsed else 0)
 	drawnPose = shown
 
 	-- debug: freeze the viewmodel on one moment of an action (for captures)
@@ -477,12 +506,33 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 		shown = SwingMath.poseAt(debugAction, typeof(debugTime) == "number" and debugTime or 0)
 	end
 
-	local bob = CFrame.new(0, math.sin(os.clock() * 1.7) * 0.012, 0)
-	local view = eye * bob
+	-- secondary motion: turn lag, walk bob, landing dip, breathing, hit recoil
+	local character = player.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local hum = character and character:FindFirstChildOfClass("Humanoid")
+	local vel = if root and root:IsA("BasePart") then root.AssemblyLinearVelocity else Vector3.zero
+	local hitStop = os.clock() < hitStopUntil
+	local tip = shown * Vector3.new(0, 0, -BLADE_TIP)
+	local hitDir: Vector3? = nil
+	if hitStop and not wasHitStop and lastDrawnTip and (tip - lastDrawnTip).Magnitude > 1e-3 then
+		hitDir = (tip - lastDrawnTip).Unit
+	end
+	wasHitStop, lastDrawnTip = hitStop, tip
+	local view = eye
+		* motion:step(dt, eye, {
+			speed = Vector2.new(vel.X, vel.Z).Magnitude,
+			grounded = hum ~= nil and hum.FloorMaterial ~= Enum.Material.Air,
+			fall = -vel.Y,
+			swinging = swing ~= nil,
+			hit = hitDir,
+		})
 	vmSword:PivotTo(view * shown)
-	local rightCF, leftCF = SwingMath.viewmodelArms(shown)
-	rightArm.CFrame = view * rightCF
-	leftArm.CFrame = view * leftCF
+	local rig = SwingMath.viewmodelRig(shown, lastRig, dt)
+	lastRig = rig
+	placeArm(rightFore, view * rig.rightFore, rig.foreLength)
+	placeArm(leftFore, view * rig.leftFore, rig.foreLength)
+	placeArm(rightUpper, view * rig.rightUpper, rig.rightUpperLength)
+	placeArm(leftUpper, view * rig.leftUpper, rig.leftUpperLength)
 	trail.Enabled = phase == "Release" and swing ~= nil and Config.Actions[swing.action].kind ~= "Parry"
 
 	if os.clock() > feedbackUntil then

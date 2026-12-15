@@ -6,18 +6,25 @@
 -- -Z, +X is right, +Y is up. The sword pivot sits at the grip centre, its
 -- LookVector points at the tip and its UpVector points along a cutting edge.
 --
--- Each action is a short list of authored key poses (grip position and blade
--- direction) placed on a timeline counted in phases: 0..1 is the windup,
--- 1..2 the release, 2..3 the recovery. The keys are joined by a cubic
--- Hermite spline in real seconds, so velocity stays continuous across phase
--- changes; how far apart the keys sit is what sets the rhythm.
+-- An action is authored in two separate parts, so the shape of the motion
+-- and its rhythm can be tuned on their own:
+--   * a path: key poses (grip position, blade direction) joined by a
+--     centripetal Catmull-Rom spline, which runs through every key on smooth
+--     arcs without loops or overshoot, measured by arc length;
+--   * a timing: some keys carry a time, in phases (0..1 windup, 1..2
+--     release, 2..3 recovery), and how far along the path the sword is at
+--     any moment is a monotone cubic through those times. It never runs
+--     backwards and its speed changes smoothly, so how fast the blade moves
+--     depends only on the timed keys, not on how the shape keys are spaced.
+-- During a strike the blade's turn runs a little behind the hands early in
+-- the release and a little ahead of them late in it (a wrist whip); the hit
+-- sweep uses exactly this pose.
 
 local Config = require(script.Parent.Config)
 
 local SwingMath = {}
 
-type Key = { at: number, pos: Vector3?, dir: Vector3?, edge: Vector3?, ease: number? }
-type Track = { times: { number }, pos: { Vector3 }, dir: { Vector3 }, edge: { Vector3 }, ease: { number } }
+type Key = { at: number?, pos: Vector3?, dir: Vector3?, edge: Vector3?, ease: number?, calm: boolean?, free: boolean? }
 
 local function v(x: number, y: number, z: number): Vector3
 	return Vector3.new(x, y, z)
@@ -39,25 +46,40 @@ local function sword(pos: Vector3, dir: Vector3, edge: Vector3): CFrame
 	return CFrame.lookAlong(pos, d, orthoEdge(d, edge))
 end
 
--- Rest pose: hands low and right of centre, blade angled up and to the right.
-local IDLE_POS = v(0.42, -0.98, -1.3)
-local IDLE_DIR = v(0.32, 0.88, -0.36).Unit
+-- Rest pose: hands low and right of centre, blade rising up and to the right.
+local IDLE_POS = v(0.4, -0.95, -1.32)
+local IDLE_DIR = v(0.42, 0.84, -0.34).Unit
 local IDLE_EDGE = v(-0.45, 0, -0.9)
 local IDLE = sword(IDLE_POS, IDLE_DIR, IDLE_EDGE)
 SwingMath.Idle = IDLE
 
--- Key helper. ease scales the key's tangent: 0 stops dead on it, below 1
--- lingers, above 1 rushes through.
-local function K(at: number, pos: Vector3, dir: Vector3, ease: number?, edge: Vector3?): Key
+-- Key helpers. P is a shape key (no time); T is a shape key the timing
+-- passes through at `at`. ease scales the speed there: 0 stops dead on it,
+-- below 1 lingers, above 1 rushes through.
+local function P(pos: Vector3, dir: Vector3, edge: Vector3?): Key
+	return { pos = pos, dir = dir, edge = edge }
+end
+local function T(at: number, pos: Vector3, dir: Vector3, ease: number?, edge: Vector3?): Key
 	return { at = at, pos = pos, dir = dir, ease = ease, edge = edge }
 end
-local REST = function(at: number): Key
+local function REST(at: number): Key
 	return { at = at, ease = 0 }
+end
+-- leaving or coming back to rest: the edge faces as it does at rest, so the
+-- blade does not roll on its way in or out
+local function calm(k: Key): Key
+	k.calm = true
+	return k
+end
+-- no edge of its own: the roll between its neighbours is shared out evenly
+local function free(k: Key): Key
+	k.free = true
+	return k
 end
 
 -- Strikes give the axis the blade turns about; each key's cutting edge is
 -- the way that turn moves the blade, so the edge always leads the cut.
-type Spec = { axis: Vector3?, edge: Vector3?, keys: { Key } }
+type Spec = { axis: Vector3?, edge: Vector3?, keys: { Key }, whip: number? }
 
 local SPECS: { [string]: Spec } = {
 	-- blade travels from the right, across the centre line, out to the left
@@ -65,35 +87,36 @@ local SPECS: { [string]: Spec } = {
 		axis = v(-0.25, 1, 0),
 		keys = {
 			REST(0),
-			K(0.42, v(0.78, -0.72, -1.1), v(0.62, 0.76, 0.12)),
-			K(0.82, v(0.92, -0.56, -0.98), v(0.72, 0.62, 0.14), 0.6),
-			K(1.0, v(0.96, -0.54, -0.95), v(0.75, 0.58, 0.16), 0.5),
-			K(1.3, v(0.62, -0.7, -1.3), v(0.95, 0.1, -0.3)),
-			K(1.5, v(0.3, -0.78, -1.64), v(0.35, 0.02, -0.94)),
-			K(1.62, v(0.14, -0.8, -1.7), v(-0.3, 0.04, -0.95)),
-			K(1.8, v(-0.35, -0.82, -1.5), v(-0.85, -0.08, -0.5)),
-			K(2.0, v(-0.78, -0.8, -1.08), v(-0.95, -0.22, 0.12)),
-			K(2.28, v(-0.84, -0.86, -1.05), v(-0.9, -0.32, 0.2)),
-			K(2.5, v(-0.56, -0.92, -1.16), v(-0.9, 0.15, -0.4)),
-			K(2.75, v(0.0, -1.0, -1.25), v(-0.25, 0.7, -0.65)),
+			calm(P(v(0.66, -0.84, -1.2), v(0.62, 0.78, -0.08))),
+			T(0.7, v(0.86, -0.6, -1.0), v(0.72, 0.62, 0.3)),
+			T(1.0, v(0.94, -0.52, -0.95), v(0.74, 0.5, 0.45), 0),
+			P(v(0.82, -0.6, -1.22), v(0.95, 0.24, -0.1)),
+			P(v(0.5, -0.72, -1.55), v(0.66, 0.06, -0.75)),
+			P(v(0.12, -0.78, -1.72), v(-0.08, -0.02, -1)),
+			P(v(-0.3, -0.84, -1.55), v(-0.72, -0.14, -0.68)),
+			T(2.1, v(-0.62, -0.8, -1.2), v(-0.94, -0.26, -0.22)),
+			T(2.28, v(-0.68, -0.84, -1.14), v(-0.92, -0.34, -0.1), 0),
+			free(P(v(-0.48, -0.92, -1.18), v(-0.8, 0.1, -0.5))),
+			free(T(2.72, v(-0.1, -1.0, -1.26), v(-0.2, 0.78, -0.55))),
 			REST(3),
 		},
 	},
 	-- blade rises over the right shoulder and drives down the centre line
 	Overhead = {
-		axis = v(-1, 0, 0.05),
+		axis = v(-1, 0, 0.12),
 		keys = {
 			REST(0),
-			K(0.45, v(0.62, -0.72, -1.12), v(0.32, 0.92, 0.05)),
-			K(0.82, v(0.66, -0.52, -1.08), v(0.3, 0.95, 0.1), 0.6),
-			K(1.0, v(0.65, -0.5, -1.07), v(0.28, 0.95, 0.14), 0.5),
-			K(1.3, v(0.42, -0.5, -1.35), v(0.12, 0.98, -0.1)),
-			K(1.5, v(0.25, -0.6, -1.55), v(0.06, 0.62, -0.78)),
-			K(1.62, v(0.16, -0.68, -1.58), v(0.02, 0.08, -1)),
-			K(1.8, v(0.04, -0.82, -1.48), v(-0.08, -0.32, -0.95)),
-			K(2.0, v(-0.12, -0.9, -1.38), v(-0.25, -0.5, -0.83)),
-			K(2.3, v(-0.18, -0.95, -1.28), v(-0.38, -0.58, -0.72)),
-			K(2.62, v(0.12, -1.0, -1.3), v(0.05, 0.1, -0.99)),
+			calm(P(v(0.6, -0.72, -1.18), v(0.4, 0.9, -0.05))),
+			T(0.7, v(0.62, -0.36, -1.0), v(0.3, 0.82, 0.5)),
+			T(1.0, v(0.6, -0.3, -0.96), v(0.26, 0.72, 0.64), 0),
+			P(v(0.46, -0.3, -1.22), v(0.16, 0.98, 0.12)),
+			P(v(0.3, -0.42, -1.5), v(0.08, 0.72, -0.68)),
+			P(v(0.18, -0.58, -1.62), v(0.03, 0.12, -1)),
+			P(v(0.04, -0.74, -1.56), v(-0.16, -0.42, -0.89)),
+			T(2.1, v(-0.12, -0.84, -1.42), v(-0.42, -0.62, -0.66)),
+			T(2.28, v(-0.16, -0.88, -1.36), v(-0.48, -0.68, -0.55), 0),
+			free(P(v(0.08, -0.96, -1.34), v(-0.05, -0.05, -1))),
+			free(T(2.72, v(0.28, -0.98, -1.32), v(0.3, 0.66, -0.68))),
 			REST(3),
 		},
 	},
@@ -102,16 +125,17 @@ local SPECS: { [string]: Spec } = {
 		axis = v(1, 0.35, 0),
 		keys = {
 			REST(0),
-			K(0.45, v(0.78, -0.95, -1.05), v(0.85, 0.25, -0.1)),
-			K(0.82, v(0.84, -0.88, -1.0), v(0.75, -0.48, 0.3), 0.6),
-			K(1.0, v(0.85, -0.9, -0.98), v(0.72, -0.52, 0.32), 0.5),
-			K(1.3, v(0.62, -0.92, -1.3), v(0.55, -0.7, -0.45)),
-			K(1.5, v(0.32, -0.88, -1.62), v(0.2, -0.3, -0.93)),
-			K(1.62, v(0.18, -0.86, -1.7), v(-0.2, -0.05, -0.98)),
-			K(1.8, v(-0.15, -0.68, -1.56), v(-0.42, 0.45, -0.78)),
-			K(2.0, v(-0.45, -0.48, -1.3), v(-0.4, 0.85, -0.3)),
-			K(2.3, v(-0.5, -0.5, -1.2), v(-0.35, 0.9, 0.15)),
-			K(2.65, v(0.0, -0.85, -1.25), v(0.05, 0.95, -0.2)),
+			calm(P(v(0.7, -1.0, -1.15), v(0.85, 0.4, -0.2))),
+			T(0.7, v(0.84, -0.98, -1.0), v(0.78, -0.4, 0.4)),
+			T(1.0, v(0.88, -0.98, -0.96), v(0.66, -0.56, 0.5), 0),
+			P(v(0.72, -1.0, -1.22), v(0.66, -0.72, -0.2)),
+			P(v(0.42, -0.94, -1.55), v(0.3, -0.42, -0.86)),
+			P(v(0.14, -0.86, -1.68), v(-0.12, -0.02, -1)),
+			P(v(-0.18, -0.7, -1.56), v(-0.42, 0.45, -0.78)),
+			T(2.1, v(-0.44, -0.52, -1.32), v(-0.42, 0.82, -0.38)),
+			T(2.28, v(-0.5, -0.5, -1.22), v(-0.36, 0.9, 0.1), 0),
+			free(P(v(-0.24, -0.72, -1.22), v(-0.12, 0.96, -0.1))),
+			free(T(2.72, v(0.12, -0.9, -1.28), v(0.22, 0.92, -0.3))),
 			REST(3),
 		},
 	},
@@ -120,25 +144,26 @@ local SPECS: { [string]: Spec } = {
 		edge = v(-1, 0.2, 0),
 		keys = {
 			REST(0),
-			K(0.5, v(0.6, -0.84, -0.85), v(-0.15, 0.15, -1)),
-			K(1.0, v(0.55, -0.82, -0.62), v(-0.14, 0.0, -1), 0.4),
-			K(1.5, v(0.34, -0.72, -1.62), v(-0.09, 0.03, -1)),
-			K(1.68, v(0.3, -0.7, -1.78), v(-0.08, 0.03, -1), 0.4),
-			K(2.0, v(0.3, -0.71, -1.74), v(-0.08, 0.03, -1), 0.3),
-			K(2.25, v(0.32, -0.76, -1.62), v(-0.04, 0.15, -1)),
-			K(2.65, v(0.42, -0.92, -1.32), v(0.22, 0.6, -0.75)),
+			P(v(0.52, -0.92, -1.1), v(0.05, 0.55, -0.85)),
+			T(0.7, v(0.56, -0.66, -0.84), v(-0.14, 0.02, -1)),
+			T(1.0, v(0.56, -0.62, -0.74), v(-0.16, -0.02, -1), 0),
+			T(1.6, v(0.3, -0.72, -1.72), v(-0.08, 0.03, -1)),
+			T(2.05, v(0.28, -0.71, -1.78), v(-0.07, 0.04, -1), 0),
+			P(v(0.34, -0.8, -1.6), v(0.0, 0.3, -0.95)),
+			P(v(0.4, -0.92, -1.36), v(0.3, 0.72, -0.62)),
 			REST(3),
 		},
 	},
 	-- snap up to a guard across the body, hold it firm, lower it
 	Parry = {
 		edge = v(0.55, 0.4, -0.7), -- half towards the eye, so the flat reads
+		whip = 0,
 		keys = {
 			REST(0),
-			K(1.0, v(0.32, -0.55, -1.12), v(-0.62, 0.78, -0.06), 0.4),
-			K(1.25, v(0.3, -0.58, -1.15), v(-0.6, 0.8, -0.08), 0),
-			K(2.0, v(0.31, -0.6, -1.15), v(-0.58, 0.8, -0.08), 0),
-			K(2.4, v(0.38, -0.75, -1.2), v(-0.2, 0.9, -0.2)),
+			T(1.0, v(0.32, -0.55, -1.12), v(-0.62, 0.78, -0.06), 0.4),
+			T(1.3, v(0.3, -0.58, -1.15), v(-0.6, 0.8, -0.08), 0.2),
+			T(2.0, v(0.31, -0.6, -1.15), v(-0.58, 0.8, -0.08), 0.2),
+			P(v(0.38, -0.78, -1.24), v(-0.1, 0.92, -0.3)),
 			REST(3),
 		},
 	},
@@ -154,10 +179,150 @@ do
 			pos = k.pos and k.pos * v(-1, 1, 1),
 			dir = k.dir and k.dir * v(-1, 1, 1),
 			ease = k.ease,
+			calm = k.calm,
+			free = k.free,
 			mirror = true,
 		} :: any
 	end
 	SPECS.Left = { axis = right.axis, keys = keys, mirror = true } :: any
+end
+
+-- Path ---------------------------------------------------------------------------
+
+local BLADE_MARK = 2.9 -- arc length is measured at the grip and at this point along the blade
+local SAMPLES = 40 -- arc-length table samples per path segment
+local WHIP = 0.035 -- seconds the blade's turn trails (then leads) the hands
+
+type Track = {
+	pos: { Vector3 }, -- per key, with one mirrored key added at each end
+	dir: { Vector3 },
+	edge: { Vector3 }, -- the cutting edge wanted at each key
+	roll: { number }, -- per key: that edge's roll about the blade from ref, radians
+	knot: { number }, -- centripetal spline parameter per key
+	n: number, -- number of real keys
+	arcS: { number }, -- arc-length table: spline parameter ...
+	arcL: { number }, -- ... the arc length reached there ...
+	ref: { Vector3 }, -- ... and an edge carried along the path without rolling
+	tT: { number }, -- timing knots: seconds ...
+	tL: { number }, -- ... arc length ...
+	tM: { number }, -- ... slope (arc length per second) ...
+	tC: { number }, -- ... and the time integral of arc length up to each knot
+	whip: number,
+	r0: number, -- whip window in seconds
+	r1: number,
+}
+
+-- Barry-Goldman form of the Catmull-Rom spline over keys i-1 .. i+2.
+local function cr(k: { number }, a: { Vector3 }, i: number, s: number): Vector3
+	local t0, t1, t2, t3 = k[i - 1], k[i], k[i + 1], k[i + 2]
+	local p0, p1, p2, p3 = a[i - 1], a[i], a[i + 1], a[i + 2]
+	local a1 = p0 * ((t1 - s) / (t1 - t0)) + p1 * ((s - t0) / (t1 - t0))
+	local a2 = p1 * ((t2 - s) / (t2 - t1)) + p2 * ((s - t1) / (t2 - t1))
+	local a3 = p2 * ((t3 - s) / (t3 - t2)) + p3 * ((s - t2) / (t3 - t2))
+	local b1 = a1 * ((t2 - s) / (t2 - t0)) + a2 * ((s - t0) / (t2 - t0))
+	local b2 = a2 * ((t3 - s) / (t3 - t1)) + a3 * ((s - t1) / (t3 - t1))
+	return b1 * ((t2 - s) / (t2 - t1)) + b2 * ((s - t1) / (t2 - t1))
+end
+local function crn(k: { number }, a: { number }, i: number, s: number): number
+	local t0, t1, t2, t3 = k[i - 1], k[i], k[i + 1], k[i + 2]
+	local p0, p1, p2, p3 = a[i - 1], a[i], a[i + 1], a[i + 2]
+	local a1 = p0 * ((t1 - s) / (t1 - t0)) + p1 * ((s - t0) / (t1 - t0))
+	local a2 = p1 * ((t2 - s) / (t2 - t1)) + p2 * ((s - t1) / (t2 - t1))
+	local a3 = p2 * ((t3 - s) / (t3 - t2)) + p3 * ((s - t2) / (t3 - t2))
+	local b1 = a1 * ((t2 - s) / (t2 - t0)) + a2 * ((s - t0) / (t2 - t0))
+	local b2 = a2 * ((t3 - s) / (t3 - t1)) + a3 * ((s - t1) / (t3 - t1))
+	return b1 * ((t2 - s) / (t2 - t1)) + b2 * ((s - t1) / (t2 - t1))
+end
+
+-- Arrays are offset by one so the mirrored end keys sit at 1 and n + 2.
+local function segmentOf(track: Track, s: number): number
+	local k = track.knot
+	local i = 2
+	while i < track.n and s > k[i + 1] do
+		i += 1
+	end
+	return i
+end
+
+-- Grip, blade direction and edge at spline parameter s, which lies a
+-- fraction u of the way from arc-table sample j to the next. The edge is
+-- the rolling-free edge carried along the path, turned by a roll that is
+-- splined between the keys, so the blade only rolls as the keys ask and
+-- always the short way round.
+local function shapeAt(track: Track, s: number, j: number, u: number): (Vector3, Vector3, Vector3)
+	local i = segmentOf(track, s)
+	s = math.clamp(s, track.knot[i], track.knot[i + 1])
+	local pos, dir = cr(track.knot, track.pos, i, s), cr(track.knot, track.dir, i, s)
+	dir = dir.Magnitude > 1e-4 and dir.Unit or IDLE_DIR
+	local R = track.ref
+	local ref = orthoEdge(dir, R[j]:Lerp(R[math.min(j + 1, #R)], u))
+	local roll = crn(track.knot, track.roll, i, s)
+	return pos, dir, ref * math.cos(roll) + dir:Cross(ref) * math.sin(roll)
+end
+
+-- how far the sword moves between two poses: the mean of how far the grip
+-- and the tip move, so neither a turn about the grip nor one about the tip
+-- counts as standing still
+local function moved(p0: Vector3, d0: Vector3, p1: Vector3, d1: Vector3): number
+	return ((p1 - p0).Magnitude + (p1 + d1.Unit * BLADE_MARK - p0 - d0.Unit * BLADE_MARK).Magnitude) / 2
+end
+
+-- spline parameter at arc length L, and where it falls in the arc table
+local function paramAt(track: Track, L: number): (number, number, number)
+	local S, A = track.arcS, track.arcL
+	local lo, hi = 1, #A
+	if L <= A[1] then
+		return S[1], 1, 0
+	elseif L >= A[hi] then
+		return S[hi], hi, 0
+	end
+	while hi - lo > 1 do
+		local mid = (lo + hi) // 2
+		if A[mid] <= L then
+			lo = mid
+		else
+			hi = mid
+		end
+	end
+	local span = A[hi] - A[lo]
+	local u = span > 1e-9 and (L - A[lo]) / span or 0
+	return S[lo] + (S[hi] - S[lo]) * u, lo, u
+end
+
+-- Timing --------------------------------------------------------------------------
+
+-- Time integral of the arc length reached by time t, where the arc length
+-- is a monotone cubic Hermite through the timing knots.
+local function integralAt(track: Track, t: number): number
+	local T, L, M, C = track.tT, track.tL, track.tM, track.tC
+	local n = #T
+	if t <= T[1] then
+		return L[1] * (t - T[1])
+	elseif t >= T[n] then
+		return C[n] + L[n] * (t - T[n])
+	end
+	local i = 1
+	while i < n - 1 and t >= T[i + 1] do
+		i += 1
+	end
+	local h = T[i + 1] - T[i]
+	local u = (t - T[i]) / h
+	local u2, u3, u4 = u * u, u * u * u, u * u * u * u
+	return C[i]
+		+ h
+			* (
+				L[i] * (u4 / 2 - u3 + u)
+				+ M[i] * h * (u4 / 4 - 2 * u3 / 3 + u2 / 2)
+				+ L[i + 1] * (u3 - u4 / 2)
+				+ M[i + 1] * h * (u4 / 4 - u3 / 3)
+			)
+end
+
+-- Arc length reached at time t: the cubic averaged over a short window,
+-- which keeps it monotone and makes the speed change without corners.
+local SMOOTH = 0.06
+local function lengthAt(track: Track, t: number): number
+	return (integralAt(track, t + SMOOTH / 2) - integralAt(track, t - SMOOTH / 2)) / SMOOTH
 end
 
 local function buildTrack(spec: Spec, cfg: any): Track
@@ -170,31 +335,125 @@ local function buildTrack(spec: Spec, cfg: any): Track
 		end
 		return w + r + (at - 2) * c
 	end
-	local track: Track = { times = {}, pos = {}, dir = {}, edge = {}, ease = {} }
+
+	local n = #spec.keys
+	local pos, dir, edge = {}, {}, {}
 	for i, k in spec.keys do
-		local pos, dir, edge = IDLE_POS, IDLE_DIR, IDLE_EDGE
+		local p, d, e = IDLE_POS, IDLE_DIR, IDLE_EDGE
 		if k.pos and k.dir then
-			pos, dir = k.pos, k.dir.Unit
-			if k.edge then
-				edge = k.edge
+			p, d = k.pos, k.dir.Unit
+			if k.calm then
+				e = IDLE_EDGE
+			elseif k.edge then
+				e = k.edge
 			elseif spec.axis then
 				local axis = spec.axis
-				local mirrored = (k :: any).mirror
-				if mirrored then -- turn as Right does, then reflect the result
-					local rd = dir * v(-1, 1, 1)
-					edge = axis:Cross(rd) * v(-1, 1, 1)
+				if (k :: any).mirror then -- turn as Right does, then reflect the result
+					e = axis:Cross(d * v(-1, 1, 1)) * v(-1, 1, 1)
 				else
-					edge = axis:Cross(dir)
+					e = axis:Cross(d)
 				end
 			elseif spec.edge then
-				edge = spec.edge
+				e = spec.edge
 			end
 		end
-		track.times[i] = seconds(k.at)
-		track.pos[i] = pos
-		track.dir[i] = dir
-		track.edge[i] = orthoEdge(dir, edge)
-		track.ease[i] = k.ease or 1
+		pos[i + 1], dir[i + 1], edge[i + 1] = p, d, orthoEdge(d, e)
+	end
+	-- mirrored end keys, so the spline leaves and reaches rest along the path
+	pos[1], dir[1], edge[1] = pos[2] * 2 - pos[3], dir[2] * 2 - dir[3], edge[2] * 2 - edge[3]
+	pos[n + 2], dir[n + 2], edge[n + 2] = pos[n + 1] * 2 - pos[n], dir[n + 1] * 2 - dir[n], edge[n + 1] * 2 - edge[n]
+
+	-- centripetal knots from how far the sword moves between keys
+	local knot = { 0 }
+	for i = 2, n + 2 do
+		local d = moved(pos[i - 1], dir[i - 1], pos[i], dir[i])
+		knot[i] = knot[i - 1] + math.max(math.sqrt(d), 1e-3)
+	end
+
+	local track: Track = {
+		pos = pos, dir = dir, edge = edge, roll = {}, knot = knot, n = n,
+		arcS = {}, arcL = {}, ref = {}, tT = {}, tL = {}, tM = {}, tC = {},
+		whip = (spec.whip or WHIP),
+		r0 = w, r1 = w + r,
+	}
+
+	-- arc-length table, the arc length at each key, and an edge carried
+	-- along the path by the smallest turn that keeps it square to the blade
+	local keyL, keyJ = { [2] = 0 }, { [2] = 1 }
+	local S, A, R = track.arcS, track.arcL, track.ref
+	local lastP, lastD = pos[2], dir[2]
+	local acc = 0
+	S[1], A[1], R[1] = knot[2], 0, edge[2]
+	for i = 2, n do
+		for j = 1, SAMPLES do
+			local s = knot[i] + (knot[i + 1] - knot[i]) * j / SAMPLES
+			local p, d = cr(knot, pos, i, s), cr(knot, dir, i, s)
+			acc += moved(lastP, lastD, p, d)
+			lastP, lastD = p, d
+			S[#S + 1], A[#A + 1], R[#R + 1] = s, acc, orthoEdge(d.Unit, R[#R])
+		end
+		keyL[i + 1], keyJ[i + 1] = acc, #S
+	end
+	-- each key's edge as a roll from the carried edge, unwound so the blade
+	-- turns the short way between keys
+	local roll = track.roll
+	local last
+	for i = 2, n + 1 do
+		if not spec.keys[i - 1].free then
+			local d, ref, e = dir[i], R[keyJ[i]], edge[i]
+			local a = math.atan2(e:Dot(d:Cross(ref)), e:Dot(ref))
+			if last then
+				a = roll[last] + (a - roll[last] + math.pi) % (2 * math.pi) - math.pi
+				for f = last + 1, i - 1 do
+					roll[f] = roll[last] + (a - roll[last]) * (knot[f] - knot[last]) / (knot[i] - knot[last])
+				end
+			end
+			roll[i], last = a, i
+		end
+	end
+	roll[1], roll[n + 2] = 2 * roll[2] - roll[3], 2 * roll[n + 1] - roll[n]
+
+	-- timing knots, with Fritsch-Carlson slopes (monotone, no overshoot)
+	local TT, TL, ease = track.tT, track.tL, {}
+	for i, k in spec.keys do
+		if k.at then
+			TT[#TT + 1] = seconds(k.at)
+			TL[#TL + 1] = keyL[i + 1]
+			ease[#ease + 1] = k.ease or 1
+		end
+	end
+	local m = #TT
+	local delta = {}
+	for i = 1, m - 1 do
+		delta[i] = (TL[i + 1] - TL[i]) / (TT[i + 1] - TT[i])
+	end
+	for i = 1, m do
+		local slope
+		if i == 1 or i == m then
+			slope = 0
+		else
+			local a, b = delta[i - 1], delta[i]
+			if a <= 0 or b <= 0 then
+				slope = 0
+			else
+				local ha, hb = TT[i] - TT[i - 1], TT[i + 1] - TT[i]
+				local w1, w2 = 2 * hb + ha, hb + 2 * ha
+				slope = (w1 + w2) / (w1 / a + w2 / b)
+			end
+		end
+		track.tM[i] = slope * ease[i]
+	end
+	local TM, TC = track.tM, track.tC
+	TC[1] = 0
+	for i = 1, m - 1 do
+		local h = TT[i + 1] - TT[i]
+		TC[i + 1] = TC[i] + h * ((TL[i] + TL[i + 1]) / 2 + h * (TM[i] - TM[i + 1]) / 12)
+	end
+	-- the whip runs from the start of the release to the next timed key
+	for i = 1, m - 1 do
+		if math.abs(TT[i] - w) < 1e-6 then
+			track.r1 = TT[i + 1]
+		end
 	end
 	return track
 end
@@ -207,42 +466,18 @@ for name, spec in SPECS do
 	end
 end
 
--- Non-uniform Catmull-Rom tangent at key i, scaled by the key's ease.
-local function tangent(times: { number }, vals: { Vector3 }, ease: { number }, i: number): Vector3
-	local n = #times
-	if i == 1 or i == n or ease[i] == 0 then
-		return Vector3.zero
-	end
-	local t0, t1, t2 = times[i - 1], times[i], times[i + 1]
-	local a = (vals[i] - vals[i - 1]) / (t1 - t0)
-	local b = (vals[i + 1] - vals[i]) / (t2 - t1)
-	return (a * (t2 - t1) + b * (t1 - t0)) / (t2 - t0) * ease[i]
-end
-
-local function hermite(track: Track, vals: { Vector3 }, i: number, t: number): Vector3
-	local t0, t1 = track.times[i], track.times[i + 1]
-	local h = t1 - t0
-	local s = (t - t0) / h
-	local s2, s3 = s * s, s * s * s
-	local m0 = tangent(track.times, vals, track.ease, i)
-	local m1 = tangent(track.times, vals, track.ease, i + 1)
-	return vals[i] * (2 * s3 - 3 * s2 + 1)
-		+ m0 * (h * (s3 - 2 * s2 + s))
-		+ vals[i + 1] * (-2 * s3 + 3 * s2)
-		+ m1 * (h * (s3 - s2))
-end
-
 local function evaluate(track: Track, t: number): CFrame
-	local times = track.times
-	local i = 1
-	while i < #times - 1 and t >= times[i + 1] do
-		i += 1
+	local pos, dir, edge = shapeAt(track, paramAt(track, lengthAt(track, t)))
+	-- the blade's turn trails the hands into the cut and runs ahead out of it
+	local r0, r1 = track.r0, track.r1
+	if track.whip > 0 and t > r0 and t < r1 then
+		local u = (t - r0) / (r1 - r0)
+		local lag = track.whip * math.sin(2 * math.pi * u) * math.sin(math.pi * u)
+		local _, d2, e2 = shapeAt(track, paramAt(track, lengthAt(track, t - lag)))
+		dir, edge = d2, e2
 	end
-	local pos = hermite(track, track.pos, i, t)
-	local dir = hermite(track, track.dir, i, t)
-	local edge = hermite(track, track.edge, i, t)
 	if dir.Magnitude < 1e-4 then
-		dir = track.dir[i]
+		dir = IDLE_DIR
 	end
 	return sword(pos, dir, edge)
 end
@@ -281,8 +516,8 @@ end
 local maxGrip = IDLE_POS.Magnitude
 for action in TRACKS do
 	local total = SwingMath.duration(action)
-	for i = 0, 400 do
-		local pose = SwingMath.poseAt(action, total * i / 400)
+	for i = 0, 1000 do
+		local pose = SwingMath.poseAt(action, total * i / 1000)
 		maxGrip = math.max(maxGrip, pose.Position.Magnitude)
 	end
 end
@@ -293,46 +528,149 @@ function SwingMath.maxReach(bladeTip: number): number
 end
 
 -- First-person arms ------------------------------------------------------------
--- Rigid R6 arms reaching in from below the screen: each fist sits on the
--- grip (right by the guard, left by the pommel) and the arm runs back toward
--- a shoulder anchor hidden below the view. Shoulders slide a little after the
--- hands, as a turning torso would carry them.
+-- Two-bone arms: an upper arm from a shoulder below and beside the view to
+-- the elbow, and a forearm (the Robloxian 2.0 arm mesh, fist and all) from
+-- the elbow to the grip. Each elbow is solved by IK and bends down and out.
+-- The shoulders turn with the hands as the chest would, and slide forward
+-- when the hands reach further than the arm. The wrist is the fist mesh, so
+-- the forearm leans towards square with the grip to keep it straight.
 SwingMath.Arms = {
-	Width = 0.5, -- arm part is Width x Length x Width; a 1x2x1 mesh is scaled to fit
-	Length = 2.6,
+	Width = 0.46, -- forearm part is Width x length x Width; the mesh fits a 1x2x1 arm
+	UpperWidth = 0.5,
+	Upper = 1.05, -- shoulder to elbow
+	Fore = 1.25, -- elbow to the grip point in the fist
 	Hand = v(0.14, -1.26, 0), -- knuckles of the 2.0 arm mesh's fist, in unscaled mesh units
 	RightHand = 0.2, -- grip point from the sword pivot towards the tip
 	LeftHand = -0.2,
-	RightShoulder = v(1.0, -1.75, 0.3),
-	LeftShoulder = v(-0.8, -1.75, 0.3),
-	Follow = v(0.35, 0.15, 0),
-	Wrist = 0.3,
+	RightShoulder = v(1.05, -1.6, 0.3),
+	LeftShoulder = v(-1.05, -1.6, 0.3),
+	Spine = v(0, 0, 0.35), -- the chest turns about a vertical axis through here
+	Turn = 0.45, -- how much of the hands' bearing the chest follows
+	RightPole = v(0.5, -1, 0.1), -- elbows bend this way
+	LeftPole = v(-0.5, -1, 0.1),
+	Wrist = 0.15, -- 0: forearm as the IK lays it, 1: square with the grip
+	WristLock = 0.4, -- more squaring as the blade comes in line with the forearm
+	FistTurn = math.rad(1100), -- fastest a fist turns about its forearm, rad/s
 }
 
-local function armAt(pose: CFrame, along: number, shoulder: Vector3, side: number): CFrame
-	local A = SwingMath.Arms
-	local hand = pose.Position + pose.LookVector * along
-	local s = shoulder + hand * A.Follow
-	local up = (s - hand).Unit
-	-- the wrist keeps the forearm closer to square with the grip than a
-	-- straight line to the shoulder would
-	up -= pose.LookVector * up:Dot(pose.LookVector) * A.Wrist
-	up = up.Magnitude > 1e-3 and up.Unit or Vector3.yAxis
-	-- the grip runs through the fist front to back, blade out of the front
-	local front = pose.LookVector - up * pose.LookVector:Dot(up)
-	if front.Magnitude < 1e-3 then
-		front = Vector3.new(0, 0, -1) - up * -up.Z
+export type ArmRig = {
+	rightFore: CFrame,
+	leftFore: CFrame,
+	rightUpper: CFrame,
+	leftUpper: CFrame,
+	rightUpperLength: number,
+	leftUpperLength: number,
+	foreLength: number, -- part length of the forearm mesh
+}
+
+-- R6 arm orientation for a segment: +Y runs from `from` to `to`, the part
+-- faces `front`.
+local function segment(from: Vector3, to: Vector3, front: Vector3): CFrame
+	local up = to - from
+	up = up.Magnitude > 1e-4 and up.Unit or Vector3.yAxis
+	local f = front - up * front:Dot(up)
+	if f.Magnitude < 1e-3 then
+		f = Vector3.new(0, 0, -1) - up * -up.Z
 	end
-	local rot = CFrame.lookAlong(Vector3.zero, front.Unit, up)
-	local fist = Vector3.new(A.Hand.X * side * A.Width, A.Hand.Y * A.Length / 2, A.Hand.Z * A.Width)
-	return rot + (hand - rot:VectorToWorldSpace(fist))
+	return CFrame.lookAlong((from + to) / 2, f.Unit, up)
 end
 
--- Eye-space CFrames for the right and left arm parts (R6 arm orientation:
--- +Y towards the shoulder) for a given eye-space sword pose.
-function SwingMath.viewmodelArms(pose: CFrame): (CFrame, CFrame)
+local function solveArm(
+	pose: CFrame,
+	along: number,
+	shoulder: Vector3,
+	pole: Vector3,
+	side: number,
+	last: Vector3?,
+	dt: number?
+)
 	local A = SwingMath.Arms
-	return armAt(pose, A.RightHand, A.RightShoulder, 1), armAt(pose, A.LeftHand, A.LeftShoulder, -1)
+	local look = pose.LookVector
+	local hand = pose.Position + look * along
+	local reach = A.Upper + A.Fore
+	local toHand = hand - shoulder
+	local d = toHand.Magnitude
+	if d > reach * 0.98 then -- shoulder reaches forward
+		shoulder = hand - toHand.Unit * reach * 0.98
+		toHand = hand - shoulder
+		d = reach * 0.98
+	end
+	local axis = toHand.Unit
+	-- elbow from the law of cosines, bending towards the pole
+	local cosA = math.clamp((A.Upper * A.Upper + d * d - A.Fore * A.Fore) / (2 * A.Upper * d), -1, 1)
+	local bend = pole - axis * pole:Dot(axis)
+	bend = bend.Magnitude > 1e-4 and bend.Unit or Vector3.yAxis:Cross(axis).Unit
+	local elbow = shoulder + axis * (A.Upper * cosA) + bend * (A.Upper * math.sqrt(1 - cosA * cosA))
+	-- the wrist squares the forearm a little to the grip
+	local fore = (elbow - hand).Unit
+	local along = fore:Dot(look)
+	fore = fore - look * along * (A.Wrist + A.WristLock * math.clamp((math.abs(along) - 0.5) / 0.4, 0, 1))
+	fore = fore.Magnitude > 1e-4 and fore.Unit or Vector3.yAxis
+	elbow = hand + fore * A.Fore
+	-- forearm part: fist on the grip, blade out of the front of the fist.
+	-- When the blade sweeps across the line of the forearm that front turns
+	-- half round in an instant, so given last frame's front the fist turns
+	-- towards it no faster than FistTurn.
+	local front = look - fore * look:Dot(fore)
+	if last and dt and front.Magnitude > 1e-4 then
+		local prev = last - fore * last:Dot(fore)
+		if prev.Magnitude > 1e-3 then
+			prev = prev.Unit
+			local cur = front.Unit
+			local turn = math.atan2(fore:Dot(prev:Cross(cur)), prev:Dot(cur))
+			local most = A.FistTurn * dt
+			if math.abs(turn) > most then
+				turn = math.sign(turn) * most
+				front = prev * math.cos(turn) + fore:Cross(prev) * math.sin(turn)
+			end
+		end
+	end
+	if front.Magnitude < 1e-3 then
+		front = Vector3.new(0, 0, -1) - fore * -fore.Z
+	end
+	local rot = CFrame.lookAlong(Vector3.zero, front.Unit, fore)
+	-- the mesh runs from its top (y = 1, the elbow) to the knuckles (Hand.Y)
+	local partLength = A.Fore / ((1 - A.Hand.Y) / 2)
+	local fist = Vector3.new(A.Hand.X * side * A.Width, A.Hand.Y * partLength / 2, A.Hand.Z * A.Width)
+	local foreCF = rot + (hand - rot:VectorToWorldSpace(fist))
+	-- upper arm: the same mesh turned round, its fist hidden at the shoulder,
+	-- facing across the plane the arm bends in
+	local upperCF = segment(shoulder, elbow, axis:Cross(bend):Cross(elbow - shoulder))
+	return foreCF, upperCF, (shoulder - elbow).Magnitude, partLength
+end
+
+local function shoulders(pose: CFrame): (Vector3, Vector3)
+	local A = SwingMath.Arms
+	local mid = pose.Position - A.Spine
+	local yaw = math.atan2(-mid.X, -mid.Z) * A.Turn
+	local turn = CFrame.new(A.Spine) * CFrame.Angles(0, yaw, 0) * CFrame.new(-A.Spine)
+	return turn * A.RightShoulder, turn * A.LeftShoulder
+end
+
+-- Eye-space CFrames for every arm segment for a given eye-space sword pose.
+-- Pass last frame's rig and the frame time to keep the fists from flipping
+-- round when the blade crosses the line of a forearm.
+function SwingMath.viewmodelRig(pose: CFrame, last: ArmRig?, dt: number?): ArmRig
+	local A = SwingMath.Arms
+	local rs, ls = shoulders(pose)
+	local rf, ru, rl, len = solveArm(pose, A.RightHand, rs, A.RightPole, 1, last and last.rightFore.LookVector, dt)
+	local lf, lu, ll = solveArm(pose, A.LeftHand, ls, A.LeftPole, -1, last and last.leftFore.LookVector, dt)
+	return {
+		rightFore = rf,
+		leftFore = lf,
+		rightUpper = ru,
+		leftUpper = lu,
+		rightUpperLength = rl,
+		leftUpperLength = ll,
+		foreLength = len,
+	}
+end
+
+-- Eye-space CFrames for the right and left forearm parts (R6 arm
+-- orientation: +Y towards the elbow) for a given eye-space sword pose.
+function SwingMath.viewmodelArms(pose: CFrame): (CFrame, CFrame)
+	local rig = SwingMath.viewmodelRig(pose)
+	return rig.rightFore, rig.leftFore
 end
 
 return SwingMath

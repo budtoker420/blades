@@ -180,13 +180,12 @@ local function play(name: string, at: Vector3, follow: Model?)
 	audio.TimePosition = 0
 	audio.PlaybackSpeed = randomIn(cue.pitch)
 	local root = follow and follow:FindFirstChild("HumanoidRootPart")
-	if root then
-		voice.emitter.PositionType = Enum.EmitterPositionType.Instance
-		voice.emitter.PositionInstance = root
+	-- AudioEmitter.PositionType is not enabled in the engine yet, so the voice
+	-- is placed once at the source; the cues are too short to need following.
+	if root and root:IsA("BasePart") then
 		voice.follow = follow
+		voice.anchor.WorldPosition = root.Position
 	else
-		voice.emitter.PositionType = Enum.EmitterPositionType.Parent
-		voice.emitter.PositionInstance = nil
 		voice.follow = nil
 		voice.anchor.WorldPosition = at
 	end
@@ -198,8 +197,6 @@ local function releaseFollowers(model: Model)
 	for _, voice in allVoices do
 		if voice.follow == model then
 			voice.audio:Stop()
-			voice.emitter.PositionType = Enum.EmitterPositionType.Parent
-			voice.emitter.PositionInstance = nil
 			voice.follow = nil
 		end
 	end
@@ -207,7 +204,13 @@ end
 
 -- Listener: rely on the engine's when it makes one, never add a second.
 task.spawn(function()
-	local location = SoundService.DefaultListenerLocation
+	-- scripts may not be allowed to read this; the engine default is Camera
+	local ok, location = pcall(function()
+		return SoundService.DefaultListenerLocation
+	end)
+	if not ok then
+		return
+	end
 	if location == Enum.ListenerLocation.Camera or location == Enum.ListenerLocation.Character then
 		return
 	end
