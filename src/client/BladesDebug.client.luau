@@ -1131,7 +1131,7 @@ make("TextLabel", {
 	TextSize = 11,
 	TextColor3 = THEME.dim,
 	TextXAlignment = Enum.TextXAlignment.Right,
-	Text = "F2 / DBG to close",
+	Text = "K / F2 / DBG to close",
 }, title)
 
 local function grid(cellWidthScale: number, cellHeight: number)

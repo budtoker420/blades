@@ -65,6 +65,9 @@ action("Feint", Enum.InputActionType.Bool, {
 })
 action("DebugMenu", Enum.InputActionType.Bool, { -- BladesDebug panel (Studio / place creator only)
 	Keyboard = { KeyCode = Enum.KeyCode.F2 },
+	-- Studio can swallow F2, so two plain keys open it as well
+	KeyboardK = { KeyCode = Enum.KeyCode.K },
+	KeyboardBackquote = { KeyCode = Enum.KeyCode.RightBracket },
 })
 
 local blades = ensure(ReplicatedStorage, "Folder", "Blades")
