@@ -81,6 +81,7 @@ Config.Parry = {
 	ConeDeg = 75, -- the blade must come from within this angle of the defender's view
 	LateTolerance = 0.10, -- latency slack on the end of the block window (network delay, not scaled with the window)
 	SuccessExtend = 0.10, -- a successful parry keeps blocking this much longer
+	Buffered = false, -- false: a parry pressed while locked out is dropped, never queued (no mashing)
 }
 
 Config.Flinch = {

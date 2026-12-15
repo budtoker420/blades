@@ -323,7 +323,12 @@ function Rules.classify(s: State, input: string, now: number, P: any): string
 		if feintable(s, now, P, 0) then
 			return "FeintParry"
 		end
-		return if canBegin(s, "Parry", now, P, 0) then "Start" else "Queued"
+		if canBegin(s, "Parry", now, P, 0) then
+			return "Start"
+		end
+		-- a parry is a timed commitment: unless Config says otherwise it cannot
+		-- be queued, so mashing the button never chains one parry into the next
+		return if P.Parry.Buffered then "Queued" else "Ignored"
 	end
 	local phase = Rules.phaseOf(s, now, P)
 	local kind = Rules.kindOf(s.action, P)
@@ -371,7 +376,7 @@ function Rules.input(s: State, input: string, now: number, seq: number, P: any, 
 				end
 				if canBegin(s, "Parry", now, P, tolerance) then
 					begin(s, input, now, seq, P)
-				else
+				elseif P.Parry.Buffered then
 					s.queued = { input = input, seq = seq, at = now, combo = false }
 				end
 				return { kind = "FeintParry", action = input }
@@ -430,6 +435,9 @@ function Rules.input(s: State, input: string, now: number, seq: number, P: any, 
 	if canBegin(s, icfg.kind, now, P, tolerance) then
 		begin(s, input, now, seq, P, slack)
 		return { kind = "Start", action = input }
+	end
+	if icfg.kind == "Parry" and not P.Parry.Buffered then
+		return ignored("parry locked")
 	end
 	s.queued = { input = input, seq = seq, at = now, combo = false }
 	return { kind = "Queued", action = input }
