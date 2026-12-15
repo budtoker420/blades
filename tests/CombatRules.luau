@@ -456,6 +456,125 @@ function Tests.run()
 		expect.eq(R.classify(def, "Right", t + P.Stamina.DisarmTime + 0.01, P), "Start", "armed again")
 	end)
 
+	-- Parry timing (Mordhau: 325 ms window, ~600-675 ms recovery, ~1000 ms for a failed parry)
+	local pc = A.Parry
+	local window = pc.windup + pc.release -- the block is up from the press
+	local whole = R.duration("Parry", P)
+	-- an attacker whose Right is in release at time t
+	local function strikingAt(t)
+		return swinging("Right", t - A.Right.windup - 0.1)
+	end
+
+	test("parry numbers follow Mordhau: 325 ms window, 600-675 ms recovery, ~1.0 s in all", function()
+		expect.near(window, 0.325, "block window", 1e-6)
+		expect.truthy(pc.recovery >= 0.6 - 1e-9 and pc.recovery <= 0.675 + 1e-9, "recovery " .. pc.recovery)
+		expect.near(whole, 1.0, "failed parry total", 0.03)
+		expect.truthy(pc.windup <= 0.1, "the raise is quick")
+	end)
+
+	-- A parry that blocks nothing holds the fighter for the whole parry: every
+	-- attack and a second parry are refused (only buffered) until it ends.
+	test("failed parry: no attack and no parry until the full ~1.0 s has passed", function()
+		local s = fresh()
+		expect.eq(R.input(s, "Parry", T0, 1, P).kind, "Start", "parry")
+		for _, dt in { 0.02, window * 0.5, window + 0.01, window + pc.recovery * 0.5, whole - 0.01 } do
+			local t = T0 + dt
+			local at = string.format(" at %.3f", dt)
+			expect.eq(R.classify(s, "Right", t, P), "Queued", "strike" .. at)
+			expect.eq(R.classify(s, "Stab", t, P), "Queued", "stab" .. at)
+			expect.eq(R.classify(s, "Parry", t, P), "Queued", "parry" .. at)
+			expect.eq(R.classify(s, "Feint", t, P), "Ignored", "feint" .. at)
+			expect.eq(s.action, "Parry", "still the parry" .. at)
+			expect.near(s.began, T0, "same parry" .. at)
+		end
+		expect.eq(R.classify(s, "Right", T0 + whole + 0.001, P), "Start", "attack after it ends")
+		expect.eq(R.classify(s, "Parry", T0 + whole + 0.001, P), "Start", "parry after it ends")
+	end)
+
+	-- Mashing parry neither restarts nor extends the block: the first parry
+	-- plays out, its window stays where it was, and a stale press is dropped.
+	test("parry spam is refused: one block window, then the recovery", function()
+		local s = fresh()
+		R.input(s, "Parry", T0, 1, P)
+		local seq = 1
+		local t = T0 + 0.05
+		while t < T0 + whole - P.InputBuffer - 0.05 do
+			seq += 1
+			local r = R.input(s, "Parry", t, seq, P)
+			expect.truthy(r.kind ~= "Start", string.format("press at %.2f: %s", t - T0, r.kind))
+			expect.eq(s.seq, 1, "first parry kept")
+			t += 0.05
+		end
+		expect.near(s.parryUntil, T0 + window, "window not extended")
+		expect.truthy(t > T0 + window + P.Parry.LateTolerance, "sanity: past the window")
+		local out = R.resolveHit(strikingAt(t), s, t, true, P)
+		expect.eq(out.kind, "Hit", "hit in the recovery lands")
+		R.tick(s, T0 + whole + 0.01, P)
+		expect.eq(s.action, nil, "stale presses dropped")
+	end)
+
+	-- The server, with its StartTolerance and InputSlack, refuses the same.
+	test("lenient server refuses every claim that would cut a failed parry short", function()
+		local v = P.Validation
+		local t = T0 + whole - v.StartTolerance - 0.05
+		for _, case in { { "Right", "Start" }, { "Parry", "Start" }, { "Left", "Combo" }, { "Stab", "Morph" }, { "Parry", "FeintParry" }, { "Feint", "Feint" } } do
+			local s = fresh()
+			R.input(s, "Parry", T0, 1, P, "Start", true)
+			local r = R.input(s, case[1], t, 2, P, case[2], true)
+			expect.truthy(r.kind == "Ignored" or r.kind == "Queued", case[1] .. "/" .. case[2] .. ": " .. r.kind)
+			expect.eq(s.action, "Parry", case[1] .. "/" .. case[2] .. " action")
+			expect.eq(s.seq, 1, case[1] .. "/" .. case[2] .. " seq")
+		end
+	end)
+
+	-- The block is up from the press to the end of the window (plus the
+	-- server's latency slack), and not after: a hit then lands on a fighter
+	-- stuck in the parry recovery (not flinched: the whiff penalty stands).
+	test("a parry blocks only inside its window", function()
+		for _, dt in { 0.01, pc.windup + 0.01, window - 0.01, window + P.Parry.LateTolerance - 0.01 } do
+			local def = fresh()
+			R.input(def, "Parry", T0, 1, P)
+			local t = T0 + dt
+			expect.eq(R.resolveHit(strikingAt(t), def, t, true, P).kind, "Parried", string.format("at %.3f", dt))
+		end
+		local def = fresh()
+		R.input(def, "Parry", T0, 1, P)
+		local t = T0 + window + P.Parry.LateTolerance + 0.01
+		local out = R.resolveHit(strikingAt(t), def, t, true, P)
+		expect.eq(out.kind, "Hit", "after the window")
+		expect.falsy(out.flinched, "not flinched")
+		expect.eq(def.action, "Parry", "still recovering")
+		expect.eq(R.classify(def, "Right", t + 0.01, P), "Queued", "still locked out")
+	end)
+
+	-- A parry that blocks carries no penalty: riposte or parry again at once,
+	-- even late in what would have been its recovery.
+	test("successful parry: immediate riposte or re-parry, no recovery lockout", function()
+		local hitAt = T0 + 0.15
+		local function parried()
+			local def = fresh()
+			R.input(def, "Parry", T0, 1, P)
+			expect.eq(R.resolveHit(strikingAt(hitAt), def, hitAt, true, P).kind, "Parried", "blocked")
+			return def
+		end
+		local a = parried()
+		expect.eq(R.input(a, "Left", hitAt + 0.01, 2, P).kind, "Start", "riposte at once")
+		expect.truthy(a.riposte, "riposte")
+		local b = parried()
+		expect.eq(R.input(b, "Parry", hitAt + 0.01, 2, P).kind, "Start", "parry again at once")
+		local c = parried()
+		local late = T0 + whole - 0.05 -- in the recovery a whiff would pay
+		expect.eq((R.phaseOf(c, late, P)), "Recovery", "sanity")
+		expect.eq(R.classify(c, "Right", late, P), "Start", "attack late in the recovery")
+		expect.eq(R.classify(c, "Parry", late, P), "Start", "parry late in the recovery")
+		-- the block is extended past the window by SuccessExtend
+		local d = fresh()
+		R.input(d, "Parry", T0, 1, P)
+		local edge = T0 + window - 0.01
+		R.resolveHit(strikingAt(edge), d, edge, true, P)
+		expect.near(d.parryUntil, edge + P.Parry.SuccessExtend, "extended")
+	end)
+
 	-- Riposte ------------------------------------------------------------------------------------
 
 	test("attack right after a successful parry is a faster riposte", function()

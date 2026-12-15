@@ -504,6 +504,35 @@ function Tests.run()
 		expect.truthy(plan.at >= 10.55, "at " .. plan.at)
 	end)
 
+	-- The lead centres the block window (press to parryUntil + LateTolerance)
+	-- on the expected hit, so an early and a late error are forgiven alike.
+	test("parryLead centres the block window on the hit", function()
+		local block = P.Actions.Parry.windup + P.Actions.Parry.release + P.Parry.LateTolerance
+		expect.near(B.parryLead(P), block / 2, "lead")
+		local t = traits({ chamberSkill = 0, parrySkill = 1, timingError = 0.1 })
+		local plan = B.defend(threat({ t = 9 }), t, scripted({ 0.99, 0, 0.5, 0.5 }), P)
+		expect.near(plan.at, 10.6 - B.parryLead(P), "no error: pressed at hit - lead")
+	end)
+
+	-- A bot parry timed by defend really blocks by the rules, even at the
+	-- widest timing error a personality can have, for a strike and a stab.
+	test("a planned parry blocks the attack under the rules", function()
+		for _, action in { "Right", "Stab" } do
+			for _, roll in { 0, 0.5, 1 } do
+				local cfg = P.Actions[action]
+				local att = R.new(0, P)
+				R.input(att, action, 0, 1, P)
+				local hitAt = B.hitEta(action, cfg.windup, P)
+				local t = traits({ chamberSkill = 0, parrySkill = 1, timingError = 0.14 })
+				local plan = B.defend(threat({ t = 0.2, action = action, hitAt = hitAt }), t, scripted({ 0.99, 0, roll, roll }), P)
+				local def = R.new(0, P)
+				expect.eq(R.input(def, "Parry", plan.at, 1, P).kind, "Start", action .. " parry starts")
+				local out = R.resolveHit(att, def, hitAt, true, P)
+				expect.eq(out.kind, "Parried", string.format("%s roll %g (pressed %.3f before the hit)", action, roll, hitAt - plan.at))
+			end
+		end
+	end)
+
 	-- hitEta lands inside the incoming attack's release.
 	test("hitEta is inside the release window", function()
 		for action, cfg in P.Actions do

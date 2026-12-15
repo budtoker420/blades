@@ -465,7 +465,9 @@ local function defend(dummy: Model, info: Info, root: BasePart, t: number)
 		local roll = rng:NextNumber()
 		local jitter = (rng:NextNumber() * 2 - 1) * D.ReactJitter
 		if roll < D.ParryChance then
-			table.insert(info.plans, { at = releaseAt - 0.1 + jitter, input = "Parry" })
+			-- centred on the expected hit: the block window is short
+			local hitAt = BotBrain.hitEta(os_.action :: string, releaseAt, Config)
+			table.insert(info.plans, { at = hitAt - BotBrain.parryLead(Config) + jitter, input = "Parry" })
 		elseif roll < D.ParryChance + D.ChamberChance and not info.rules.action then
 			table.insert(info.plans, { at = releaseAt - 0.05 + jitter, input = os_.action :: string })
 		end

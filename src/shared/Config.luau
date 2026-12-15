@@ -16,8 +16,13 @@ Config.Actions = {
 	Overhead = { kind = "Strike", windup = 0.52, release = 0.40, recovery = 0.65, damage = 45 },
 	Under = { kind = "Strike", windup = 0.48, release = 0.40, recovery = 0.58, damage = 35 },
 	Stab = { kind = "Stab", windup = 0.55, release = 0.28, recovery = 0.60, damage = 32 },
-	-- windup = raise, release = the window in which hits are blocked
-	Parry = { kind = "Parry", windup = 0.08, release = 0.42, recovery = 0.35, damage = 0 },
+	-- Parry (Mordhau: 325 ms window, ~600-675 ms recovery, ~1000 ms in all).
+	-- The block is active from the press: windup (the raise, animation only)
+	-- + release = the 0.325 s block window. A parry that blocked nothing holds
+	-- the fighter to the end of recovery, 1.0 s in all (no attack, no parry);
+	-- one that blocked something may be cut short at once by a riposte or
+	-- another parry (CombatRules), so only a whiff pays the recovery.
+	Parry = { kind = "Parry", windup = 0.08, release = 0.245, recovery = 0.675, damage = 0 },
 }
 
 Config.ZoneMultiplier = { Head = 1.5, Torso = 1.0 }
@@ -74,7 +79,7 @@ Config.Chamber = {
 
 Config.Parry = {
 	ConeDeg = 75, -- the blade must come from within this angle of the defender's view
-	LateTolerance = 0.10, -- latency slack on the end of the block window
+	LateTolerance = 0.10, -- latency slack on the end of the block window (network delay, not scaled with the window)
 	SuccessExtend = 0.10, -- a successful parry keeps blocking this much longer
 }
 
@@ -111,6 +116,7 @@ Config.Movement = {
 	Action = {
 		Strike = { Windup = 0.8, Release = 0.7, Recovery = 0.85 },
 		Stab = { Windup = 0.8, Release = 0.7, Recovery = 0.85 },
+		-- a whiffed parry's long recovery costs time, not much speed
 		Parry = { Windup = 0.8, Release = 0.8, Recovery = 0.9 },
 	},
 	-- timed slows; the strongest active one holds

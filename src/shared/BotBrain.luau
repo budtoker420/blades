@@ -309,6 +309,14 @@ function BotBrain.hitEta(action: string, releaseAt: number, P: any): number
 	return releaseAt + cfg.release * share
 end
 
+-- How long before the expected hit a parry is pressed: the middle of the
+-- block window the rules allow (from the press to parryUntil +
+-- Parry.LateTolerance), so an error either way is forgiven equally.
+function BotBrain.parryLead(P: any): number
+	local cfg = P.Actions.Parry
+	return (cfg.windup + cfg.release + P.Parry.LateTolerance) / 2
+end
+
 -- A symmetric error in [-spread, spread], peaked at zero.
 local function wobble(rng: Rng, spread: number): number
 	return (rng:NextNumber() + rng:NextNumber() - 1) * spread
@@ -330,7 +338,7 @@ function BotBrain.defend(c: DefendContext, traits: Traits, rng: Rng, P: any): Pl
 		return { input = c.action, at = math.max(c.t, at), kind = "Chamber" }
 	end
 	if rng:NextNumber() < traits.parrySkill then
-		local at = c.hitAt - 0.25 + wobble(rng, traits.timingError * 1.5)
+		local at = c.hitAt - BotBrain.parryLead(P) + wobble(rng, traits.timingError * 1.5)
 		return { input = "Parry", at = math.max(c.t, at), kind = "Parry" }
 	end
 	return nil
