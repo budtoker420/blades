@@ -24,9 +24,78 @@ Config.ZoneMultiplier = { Head = 1.5, Torso = 1.0 }
 Config.LimbMultiplier = 0.75
 
 Config.HitStop = 0.07 -- attacker freeze on a connecting hit
-Config.ParriedStun = 0.70 -- attacker lockout after being parried
+Config.ParriedStun = 0.70 -- no attack this long after being parried or chambered
+Config.ParriedParryLock = 0.20 -- but a parry is allowed again after this (defend the riposte)
 Config.InputBuffer = 0.25 -- how early the next input may be queued
 Config.ParryFacingDot = 0.3 -- defender must face the attacker this much
+
+-- Rules below are applied by CombatRules (shared by client and server).
+-- Mordhau reference values (longsword) are noted where one was found.
+
+-- Camera turn limit while attacking, degrees per second; X = yaw, Y = pitch.
+-- A phase with no entry is not limited. Mordhau longsword: 253.75 / 177.625
+-- (strike), stab Y 199.5; the cap holds while swinging, not in recovery.
+Config.TurnCap = {
+	Strike = { Windup = { X = 254, Y = 178 }, Release = { X = 254, Y = 178 } },
+	Stab = { Windup = { X = 254, Y = 200 }, Release = { X = 254, Y = 200 } },
+	-- lifted the moment the parry blocks something (Mordhau does the same)
+	Parry = { Windup = { X = 330, Y = 240 }, Release = { X = 330, Y = 240 } },
+}
+
+Config.Feint = {
+	Cutoff = 0.05, -- no feint in the last 50 ms of windup (Mordhau)
+	Lockout = 0.35, -- no attack this long after a feint (Mordhau 350-400 ms)
+}
+
+Config.Morph = {
+	Cutoff = 0.15, -- morph window closes earlier than the feint window
+	Keep = 0.5, -- the new attack keeps this share of the windup progress
+}
+
+Config.Combo = {
+	-- release end to the next release start when an attack is chained
+	-- (Mordhau longsword combo 710 ms strike / 775-815 ms stab, scaled to
+	-- these shorter swings); recovery + a fresh windup takes 1.1 s
+	Time = { Strike = 0.65, Stab = 0.73 },
+	LateInput = 0.10, -- a combo may still be input this far into recovery
+}
+
+Config.Riposte = {
+	Window = 0.60, -- an attack this soon after a successful parry is a riposte
+	WindupScale = 0.75, -- riposte windup relative to a normal one
+}
+
+Config.Chamber = {
+	-- at the moment the incoming attack connects, the chamberer's own attack
+	-- (same stab, or the same strike: mirror images meet head on) must have
+	-- begun after it and no longer ago than this
+	Window = 0.30,
+}
+
+Config.Parry = {
+	ConeDeg = 75, -- the blade must come from within this angle of the defender's view
+	LateTolerance = 0.10, -- latency slack on the end of the block window
+	SuccessExtend = 0.10, -- a successful parry keeps blocking this much longer
+}
+
+Config.Flinch = {
+	Lockout = 0.30, -- no attack this long after being flinched (parry allowed)
+}
+
+Config.Stamina = {
+	Max = 100,
+	RegenDelay = 1.3, -- after any spend (Mordhau patch 10)
+	RegenRate = 15, -- per second (Mordhau's rate was not found; tuned by feel)
+	MissCost = { Strike = 8, Stab = 8 }, -- longsword
+	MissStreakMult = 2, -- consecutive misses in one combo cost double
+	FeintCost = 10,
+	MorphCost = 7,
+	Drain = { Strike = 19, Stab = 19 }, -- what blocking this attack costs...
+	ParryNegation = 13, -- ...minus this (longsword)
+	EasyParryWindow = 0.5, -- a parry this soon after a successful one is free
+	JumpCost = 13,
+	DisarmTime = 1.5, -- parrying or chambering with too little stamina
+}
 
 -- Server-side checks on client-reported hits.
 Config.Validation = {
@@ -34,8 +103,24 @@ Config.Validation = {
 	LateTolerance = 0.40, -- or this long after it closes (latency + hit-stop)
 	RangeTolerance = 3.5, -- slack on top of the weapon's geometric reach
 	StartTolerance = 0.10, -- next action may start this early
+	InputSlack = 0.08, -- feint / morph / combo windows are this lenient on the server
+	TurnFactor = 1.35, -- attacker yaw travel may exceed the turn cap by this factor...
+	TurnSlackDeg = 25, -- ...plus this, before a hit is rejected
 }
 
-Config.DummyAttackInterval = 3.5
+-- Dummy behaviour, switched on per dummy with attributes:
+-- AutoAttack (attacks), AutoDefend (parries / chambers), FaceTarget (turns).
+Config.Dummy = {
+	AttackInterval = { 2.0, 3.6 },
+	StabChance = 0.25,
+	FeintChance = 0.2,
+	MorphChance = 0.15,
+	ComboChance = 0.25,
+	ParryChance = 0.55,
+	ChamberChance = 0.25,
+	ReactJitter = 0.06, -- random error on defensive timing
+	TurnRate = 120, -- degrees per second when FaceTarget is on
+	SightRange = 14,
+}
 
 return Config

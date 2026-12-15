@@ -14,6 +14,7 @@ local Blades = ReplicatedStorage:WaitForChild("Blades")
 local Config = require(Blades:WaitForChild("Config"))
 local SwingMath = require(Blades:WaitForChild("SwingMath"))
 local Sweep = require(Blades:WaitForChild("Sweep"))
+local Rules = require(Blades:WaitForChild("CombatRules"))
 local Remotes = Blades:WaitForChild("Remotes")
 local ActionRemote = Remotes:WaitForChild("Action") :: RemoteEvent
 local HitRemote = Remotes:WaitForChild("Hit") :: RemoteEvent
@@ -25,6 +26,7 @@ local attackAction = context:WaitForChild("Attack") :: InputAction
 local parryAction = context:WaitForChild("Parry") :: InputAction
 local stabAction = context:WaitForChild("Stab") :: InputAction
 local directionAction = context:WaitForChild("SwingDirection") :: InputAction
+local feintAction = context:WaitForChild("Feint", 10) :: InputAction?
 
 local swordAsset = ReplicatedStorage:WaitForChild("Assets"):WaitForChild("Longsword") :: Model
 local BLADE_BASE = swordAsset:GetAttribute("BladeBase") :: number
@@ -140,15 +142,31 @@ feedbackLabel.Parent = gui
 local helpLabel = Instance.new("TextLabel")
 helpLabel.AnchorPoint = Vector2.new(0, 1)
 helpLabel.Position = UDim2.new(0, 12, 1, -12)
-helpLabel.Size = UDim2.fromOffset(520, 20)
+helpLabel.Size = UDim2.fromOffset(900, 20)
 helpLabel.BackgroundTransparency = 1
 helpLabel.Font = Enum.Font.Gotham
 helpLabel.TextSize = 14
 helpLabel.TextXAlignment = Enum.TextXAlignment.Left
 helpLabel.TextColor3 = Color3.fromRGB(220, 220, 220)
 helpLabel.TextStrokeTransparency = 0.5
-helpLabel.Text = "LMB strike (flick the mouse to pick the side)   F / MMB stab   RMB parry"
+helpLabel.Text = "LMB strike (flick to pick the side)   F / MMB stab   RMB parry   Q feint   "
+	.. "RMB in windup: feint to parry   other attack in windup: morph   attack in release: combo"
 helpLabel.Parent = gui
+
+-- stamina bar, bottom centre
+local staminaBack = Instance.new("Frame")
+staminaBack.AnchorPoint = Vector2.new(0.5, 1)
+staminaBack.Position = UDim2.new(0.5, 0, 1, -30)
+staminaBack.Size = UDim2.fromOffset(240, 8)
+staminaBack.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+staminaBack.BackgroundTransparency = 0.35
+staminaBack.BorderSizePixel = 0
+staminaBack.Parent = gui
+local staminaFill = Instance.new("Frame")
+staminaFill.Size = UDim2.fromScale(1, 1)
+staminaFill.BackgroundColor3 = Color3.fromRGB(235, 200, 90)
+staminaFill.BorderSizePixel = 0
+staminaFill.Parent = staminaBack
 
 local hurtFlash = Instance.new("Frame")
 hurtFlash.Size = UDim2.fromScale(1, 1)
@@ -168,8 +186,18 @@ end
 type Swing = { action: string, elapsed: number, seq: number, total: number, hit: { [Model]: boolean } }
 
 local current: Swing? = nil
-local buffered: { action: string, at: number }? = nil
 local seq = 0
+
+-- The local fighter: CombatRules state on the server clock, predicted here
+-- and corrected by the server (Feedback, and the stamina attributes).
+local function clock(): number
+	return workspace:GetServerTimeNow()
+end
+local fighter: Rules.State = Rules.new(clock(), Config)
+local swingKey = "" -- seq:action:began of the swing on screen
+local swingHit: { [Model]: boolean } = {}
+local lastElapsed = 0
+local appliedKick = CFrame.identity -- camera kick added last frame
 local hitStopUntil = 0
 local shake = 0
 local directionAccum = Vector2.zero
@@ -183,10 +211,40 @@ local sweepParams = RaycastParams.new()
 sweepParams.FilterType = Enum.RaycastFilterType.Exclude
 local sweep = Sweep.new(sweepParams, BLADE_BASE, BLADE_TIP, Config.BladeSamples)
 
+-- Stamina is the server's; between its updates the local rules predict it.
+local function syncStamina(character: Model)
+	local s, at, regen = character:GetAttribute("BladeStamina"), character:GetAttribute("BladeStaminaAt"), character:GetAttribute("BladeRegenAt")
+	if typeof(s) == "number" and typeof(at) == "number" and typeof(regen) == "number" then
+		fighter.stamina, fighter.staminaAt, fighter.regenAt = s, at, regen
+	end
+	local disarmed = character:GetAttribute("BladeDisarmedUntil")
+	if typeof(disarmed) == "number" then
+		fighter.disarmedUntil = disarmed
+	end
+end
+
 local function onCharacter(character: Model)
 	sweepParams.FilterDescendantsInstances = { character, viewmodel }
 	current = nil
+	fighter = Rules.new(clock(), Config)
+	swingKey = ""
 	task.spawn(colourArms, character)
+	for _, name in { "BladeStamina", "BladeStaminaAt", "BladeRegenAt", "BladeDisarmedUntil" } do
+		character:GetAttributeChangedSignal(name):Connect(function()
+			syncStamina(character)
+		end)
+	end
+	syncStamina(character)
+	task.spawn(function()
+		local hum = character:WaitForChild("Humanoid", 10)
+		if hum and hum:IsA("Humanoid") then
+			hum.StateChanged:Connect(function(_, new)
+				if new == Enum.HumanoidStateType.Jumping then
+					Rules.spend(fighter, clock(), Config.Stamina.JumpCost, Config)
+				end
+			end)
+		end
+	end)
 end
 player.CharacterAdded:Connect(onCharacter)
 if player.Character then
@@ -197,24 +255,107 @@ local function lookPitch(): number
 	return math.asin(math.clamp(camera.CFrame.LookVector.Y, -1, 1))
 end
 
-local function start(action: string)
+-- Feeds one input to the local rules and tells the server what it became
+-- (the server checks that claim with a little slack for the trip).
+local function press(input: string)
 	local character = player.Character
 	local hum = character and character:FindFirstChildOfClass("Humanoid")
 	if not hum or hum.Health <= 0 then
 		return
 	end
-	seq += 1
-	current = { action = action, elapsed = 0, seq = seq, total = SwingMath.duration(action), hit = {} }
-	sweep:reset()
-	lastEye = nil
-	ActionRemote:FireServer(seq, action, lookPitch())
+	local t = clock()
+	local claim = Rules.classify(fighter, input, t, Config)
+	if claim == "Ignored" then
+		return
+	end
+	local useSeq = fighter.seq -- a feint or morph belongs to the current swing
+	if claim ~= "Feint" and claim ~= "Morph" then
+		seq = math.max(seq, fighter.seq) + 1
+		useSeq = seq
+	end
+	local result = Rules.input(fighter, input, t, useSeq, Config, claim)
+	if result.kind ~= "Ignored" then
+		ActionRemote:FireServer(useSeq, input, lookPitch(), claim)
+	end
 end
 
-local function request(action: string)
-	if current then
-		buffered = { action = action, at = os.clock() }
-	else
-		start(action)
+-- Advances the local fighter one frame; returns the swing to draw and the
+-- swing time at the previous frame (where this frame's sweep starts).
+local function stepFighter(dt: number): (Swing?, number)
+	if os.clock() < hitStopUntil then
+		Rules.delay(fighter, dt * 0.96) -- hit-stop: the swing nearly freezes
+	end
+	local t = clock()
+	Rules.tick(fighter, t, Config)
+
+	local st = math.clamp(Rules.staminaAt(fighter, t, Config) / Config.Stamina.Max, 0, 1)
+	staminaFill.Size = UDim2.fromScale(st, 1)
+	staminaFill.BackgroundColor3 = if t < fighter.disarmedUntil
+		then Color3.fromRGB(120, 120, 120)
+		elseif st < 0.25 then Color3.fromRGB(220, 70, 50)
+		else Color3.fromRGB(235, 200, 90)
+
+	local action = fighter.action
+	if not action then
+		if swingKey ~= "" then
+			-- cut short (feint, flinch, disarm): ease back to the rest pose
+			if current and lastElapsed < current.total - 0.05 then
+				blendFrom, blendLeft = drawnPose, BLEND_TIME
+			end
+			swingKey = ""
+		end
+		current = nil
+		return nil, 0
+	end
+	local el = t - fighter.start
+	local prevT = lastElapsed
+	local key = `{fighter.seq}:{action}:{fighter.began}`
+	if key ~= swingKey then
+		-- a new swing, combo, riposte or morph: ease in from what is on screen
+		blendFrom, blendLeft = drawnPose, BLEND_TIME
+		if not current or current.seq ~= fighter.seq then
+			swingHit = {}
+		end
+		swingKey = key
+		sweep:reset()
+		lastEye = nil
+		prevT = el
+	end
+	lastElapsed = el
+	current = { action = action, elapsed = el, seq = fighter.seq, total = SwingMath.duration(action), hit = swingHit }
+	return current, prevT
+end
+
+-- Camera turn cap (Mordhau's "turncap"): while attacking, the view may turn
+-- at most Config.TurnCap deg/s. The default camera builds each frame's view
+-- from the previous camera.CFrame plus this frame's look input, so clamping
+-- the change here (after the camera, before anything reads the view) and
+-- writing it back holds: the excess turn is dropped, the character faces the
+-- clamped view, and gamepad look goes through the same path. The kick added
+-- last frame is taken out first so it never accumulates.
+local capYaw: number? = nil
+local capPitch = 0
+local function capTurn(dt: number)
+	local cf = camera.CFrame * appliedKick:Inverse()
+	local hadKick = appliedKick ~= CFrame.identity
+	appliedKick = CFrame.identity
+	local look = cf.LookVector
+	local yaw, pitch = math.atan2(-look.X, -look.Z), math.asin(math.clamp(look.Y, -1, 1))
+	local focus = camera.Focus.Position
+	local dist = (cf.Position - focus).Magnitude
+	local firstPerson = camera.CameraType == Enum.CameraType.Custom and dist < 2
+	local limit = if firstPerson and capYaw then Rules.turnCap(fighter, clock(), Config) else nil
+	if limit and capYaw then
+		local maxYaw, maxPitch = math.rad(limit.X) * dt, math.rad(limit.Y) * dt
+		local dYaw = (yaw - capYaw + math.pi) % (2 * math.pi) - math.pi
+		yaw = capYaw + math.clamp(dYaw, -maxYaw, maxYaw)
+		pitch = capPitch + math.clamp(pitch - capPitch, -maxPitch, maxPitch)
+	end
+	capYaw, capPitch = if firstPerson then yaw else nil, pitch
+	if limit or hadKick then
+		local rot = CFrame.Angles(0, yaw, 0) * CFrame.Angles(pitch, 0, 0)
+		local pos = if firstPerson then focus - rot.LookVector * dist else cf.Position
+		camera.CFrame = CFrame.new(pos) * rot
 	end
 end
 
@@ -230,14 +371,19 @@ local function strikeFromMouse(): string
 end
 
 attackAction.Pressed:Connect(function()
-	request(strikeFromMouse())
+	press(strikeFromMouse())
 end)
 stabAction.Pressed:Connect(function()
-	request("Stab")
+	press("Stab")
 end)
 parryAction.Pressed:Connect(function()
-	request("Parry")
+	press("Parry")
 end)
+if feintAction then
+	feintAction.Pressed:Connect(function()
+		press("Feint")
+	end)
+end
 
 local KICK: { [string]: Vector3 } = { -- pitch, yaw, roll in degrees at mid-release
 	Right = Vector3.new(-0.6, 1.2, 2.2),
@@ -257,6 +403,7 @@ local function registerHit(swing: Swing, result: RaycastResult)
 		return
 	end
 	swing.hit[target] = true
+	fighter.hitAny = true -- a connecting swing costs no miss stamina
 	HitRemote:FireServer(swing.seq, target, result.Instance.Name)
 	hitStopUntil = os.clock() + Config.HitStop
 	shake = 1
@@ -268,26 +415,12 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 		directionAccum = directionAccum * math.exp(-dt / 0.12) + d
 	end
 
-	local swing = current
+	local swing, prevT = stepFighter(dt)
 	local pose, phase, progress = SwingMath.Idle, "Idle", 0
-	local prevT = 0
 	if swing then
-		local scale = os.clock() < hitStopUntil and 0.04 or 1
-		prevT = swing.elapsed
-		swing.elapsed += dt * scale
-		if swing.elapsed >= swing.total then
-			current = nil
-			swing = nil
-		else
-			pose, phase, progress = SwingMath.poseAt(swing.action, swing.elapsed)
-		end
+		pose, phase, progress = SwingMath.poseAt(swing.action, swing.elapsed)
 	end
-	if not current and buffered then
-		if os.clock() - buffered.at <= Config.InputBuffer then
-			start(buffered.action)
-		end
-		buffered = nil
-	end
+	capTurn(dt)
 
 	-- camera kick and impact shake; the default camera resets it every frame
 	local kick = swing and phase == "Release" and KICK[swing.action]
@@ -295,18 +428,19 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 		local k = kick and math.sin(math.pi * progress) or 0
 		local kv = kick or Vector3.zero
 		local s = shake * 0.012
-		camera.CFrame *= CFrame.Angles(
+		appliedKick = CFrame.Angles(
 			math.rad(kv.X) * k + (math.random() - 0.5) * s,
 			math.rad(kv.Y) * k + (math.random() - 0.5) * s,
 			math.rad(kv.Z) * k
 		)
+		camera.CFrame *= appliedKick -- capTurn takes it back out next frame
 	end
 	shake *= math.exp(-dt / 0.08)
 
 	local eye = camera.CFrame
 
 	local cfg = swing and Config.Actions[swing.action]
-	if swing and cfg and cfg.kind ~= "Parry" then
+	if swing and cfg and cfg.kind ~= "Parry" and not fighter.stopped then
 		-- sweep the slice of this frame that overlaps the release window,
 		-- starting from the exact release-start pose and including its tail
 		local r0, r1 = cfg.windup, cfg.windup + cfg.release
@@ -364,23 +498,62 @@ task.spawn(function()
 	end
 end)
 
-FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage)
+-- The server turned down an input: take its view of our swing, unless we
+-- have pressed something newer since.
+local function resync(deniedSeq: any, action: any, start: any, serverSeq: any)
+	if deniedSeq ~= seq or typeof(action) ~= "string" or typeof(start) ~= "number" or typeof(serverSeq) ~= "number" then
+		return
+	end
+	local t = clock()
+	local cfg = Config.Actions[action]
+	fighter.queued, fighter.combo, fighter.riposte, fighter.stopped = nil, nil, false, false
+	if not cfg or t - start >= SwingMath.duration(action) then
+		fighter.action = nil
+		fighter.endedAt = t
+	else
+		fighter.action, fighter.start, fighter.seq, fighter.began = action, start, serverSeq, t
+		fighter.released = t - start >= cfg.windup + cfg.release
+	end
+	seq = math.max(seq, serverSeq)
+end
+
+FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage, _position, how)
 	local me = player.Character
 	if kind == "Rejected" then
 		showFeedback("hit rejected: " .. tostring(attacker), Color3.fromRGB(255, 190, 90))
+	elseif kind == "Denied" then
+		-- ("Denied", seq, reason, action, start, serverSeq)
+		resync(attacker, damage, _position, how)
 	elseif kind == "Parried" then
+		local chamber = how == "Chamber"
 		if attacker == me then
-			showFeedback("PARRIED", Color3.fromRGB(255, 190, 90))
-			local swing = current
-			if swing then -- knocked straight into recovery
-				local cfg = Config.Actions[swing.action]
-				swing.elapsed = math.max(swing.elapsed, cfg.windup + cfg.release)
+			showFeedback(if chamber then "CHAMBERED" else "PARRIED", Color3.fromRGB(255, 190, 90))
+			if fighter.action then -- knocked straight into recovery
+				Rules.onStopped(fighter, clock(), Config)
 				blendFrom, blendLeft = drawnPose, BLEND_TIME
 			end
 			shake = 1.5
 		elseif target == me then
-			showFeedback("BLOCKED", Color3.fromRGB(140, 220, 255))
+			if chamber then
+				showFeedback("CHAMBER", Color3.fromRGB(140, 220, 255)) -- our attack goes on
+			else
+				Rules.onParrySuccess(fighter, clock(), Config) -- riposte now
+				showFeedback("BLOCKED", Color3.fromRGB(140, 220, 255))
+			end
 			shake = 0.8
+		end
+	elseif kind == "Flinched" then
+		if target == me then
+			Rules.onFlinched(fighter, clock(), Config)
+			showFeedback("FLINCHED", Color3.fromRGB(255, 120, 90))
+		end
+	elseif kind == "Disarmed" then
+		if target == me then
+			Rules.onDisarmed(fighter, clock(), Config)
+			showFeedback("DISARMED - out of stamina", Color3.fromRGB(255, 90, 70))
+		elseif attacker == me then
+			local name = typeof(target) == "Instance" and target.Name or "?"
+			showFeedback(`DISARMED {name}`, Color3.fromRGB(255, 255, 255))
 		end
 	elseif kind == "Hit" or kind == "Kill" then
 		if attacker == me then

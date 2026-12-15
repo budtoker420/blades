@@ -1,0 +1,653 @@
+--!strict
+-- Pure combat rules, shared by client prediction and server authority.
+-- No Instances, services or clocks: every function is given the time it
+-- acts at and the Config table (P), so the client predicting its own
+-- fighter and the server deciding for everyone reach the same answer, and
+-- tests can drive it step by step.
+--
+-- Timeline: every action plays on SwingMath's nominal timeline
+-- (Config.Actions windup / release / recovery). Faster variants (riposte,
+-- combo, morph) keep that timeline and move the action's start earlier
+-- instead, so `now - start` is always nominal time and everything that reads
+-- BladeStart (third person, whoosh, hit windows) stays in step.
+--
+-- Inputs: a strike name (Right / Left / Overhead / Under), "Stab", "Parry"
+-- or "Feint". What an input means depends on the state:
+--   idle                    -> start it (an attack soon after a successful
+--                              parry is a riposte)
+--   attack windup           -> Feint cancels; Parry feints into a parry;
+--                              the other attack type morphs
+--   attack release          -> an attack is queued as a combo
+--   busy otherwise          -> buffered for Config.InputBuffer
+-- Hits are settled by resolveHit: parry, chamber, or a hit that flinches a
+-- winding-up defender.
+
+local Rules = {}
+
+export type Queued = { input: string, seq: number, at: number, combo: boolean }
+export type Combo = { action: string, seq: number, start: number, began: number }
+
+export type State = {
+	action: string?, -- current action, nil when idle
+	seq: number, -- client sequence number of the current action
+	start: number, -- virtual start: nominal time is now - start
+	began: number, -- real time the current action (or its morph) began
+	endedAt: number, -- when the last action ended or was cancelled
+	riposte: boolean, -- current attack is a riposte
+	chain: number, -- 0 for a fresh attack, +1 per combo
+	hitAny: boolean, -- current swing connected
+	stopped: boolean, -- current swing was parried or chambered
+	released: boolean, -- release-end bookkeeping done for the current swing
+	missStreak: number, -- misses in a row within one combo
+	lockUntil: number, -- no attack before this
+	parryLockUntil: number, -- no parry before this
+	parryFrom: number, -- the block window: hits in [parryFrom, parryUntil]
+	parryUntil: number, -- are parried (kept through a riposte)
+	parryEasy: boolean, -- the current parry costs no stamina
+	parrySuccessAt: number, -- last successful parry (riposte, easy parry)
+	queued: Queued?,
+	combo: Combo?, -- scheduled combo, starts at combo.began
+	disarmedUntil: number,
+	stamina: number, -- value at staminaAt; regenerates from regenAt
+	staminaAt: number,
+	regenAt: number,
+}
+
+export type Result = { kind: string, action: string?, reason: string? }
+export type Outcome = { kind: string, flinched: boolean, disarmed: boolean, drain: number }
+
+local NEVER = -1e9
+
+function Rules.new(now: number, P: any): State
+	return {
+		action = nil,
+		seq = 0,
+		start = now,
+		began = now,
+		endedAt = NEVER,
+		riposte = false,
+		chain = 0,
+		hitAny = false,
+		stopped = false,
+		released = false,
+		missStreak = 0,
+		lockUntil = NEVER,
+		parryLockUntil = NEVER,
+		parryFrom = NEVER,
+		parryUntil = NEVER,
+		parryEasy = false,
+		parrySuccessAt = NEVER,
+		queued = nil,
+		combo = nil,
+		disarmedUntil = NEVER,
+		stamina = P.Stamina.Max,
+		staminaAt = now,
+		regenAt = NEVER,
+	}
+end
+
+function Rules.kindOf(action: string?, P: any): string?
+	local cfg = action and P.Actions[action]
+	return cfg and cfg.kind or nil
+end
+
+function Rules.duration(action: string, P: any): number
+	local cfg = P.Actions[action]
+	return cfg.windup + cfg.release + cfg.recovery
+end
+
+-- Phase of the current action and nominal time into it.
+-- "Idle", "Windup", "Release" or "Recovery".
+function Rules.phaseOf(s: State, now: number, P: any): (string, number)
+	local cfg = s.action and P.Actions[s.action]
+	if not cfg then
+		return "Idle", 0
+	end
+	local el = now - s.start
+	if el < cfg.windup then
+		return "Windup", el
+	elseif el < cfg.windup + cfg.release then
+		return "Release", el
+	elseif el < cfg.windup + cfg.release + cfg.recovery then
+		return "Recovery", el
+	end
+	return "Idle", el
+end
+
+-- Stamina ----------------------------------------------------------------------
+
+function Rules.staminaAt(s: State, now: number, P: any): number
+	local from = math.max(s.regenAt, s.staminaAt)
+	if now <= from then
+		return s.stamina
+	end
+	return math.min(P.Stamina.Max, s.stamina + (now - from) * P.Stamina.RegenRate)
+end
+
+function Rules.spend(s: State, now: number, amount: number, P: any)
+	if amount <= 0 then
+		return
+	end
+	s.stamina = math.max(0, Rules.staminaAt(s, now, P) - amount)
+	s.staminaAt = now
+	s.regenAt = now + P.Stamina.RegenDelay
+end
+
+local function afford(s: State, now: number, amount: number, P: any): boolean
+	return Rules.staminaAt(s, now, P) >= amount
+end
+
+-- State changes ------------------------------------------------------------------
+
+local function cancel(s: State, now: number)
+	s.action = nil
+	s.start = now
+	s.endedAt = now
+	s.riposte = false
+	s.queued = nil
+	s.combo = nil
+	s.parryUntil = math.min(s.parryUntil, now)
+end
+
+local function begin(s: State, action: string, now: number, seq: number, P: any, slack: number?)
+	local cfg = P.Actions[action]
+	local windup = cfg.windup
+	-- slack: the server learns of the parry before the client does, so a
+	-- client's riposte reaches it a round trip later in the window
+	local riposte = cfg.kind ~= "Parry" and now - s.parrySuccessAt <= P.Riposte.Window + 2 * (slack or 0)
+	if riposte then
+		windup *= P.Riposte.WindupScale
+		s.parrySuccessAt = NEVER -- one riposte per parry
+	elseif cfg.kind ~= "Parry" then
+		s.parryUntil = math.min(s.parryUntil, now) -- attacking ends a block
+	end
+	s.action = action
+	s.seq = seq
+	s.start = now - (cfg.windup - windup)
+	s.began = now
+	s.riposte = riposte
+	s.chain = 0
+	s.hitAny = false
+	s.stopped = false
+	s.released = false
+	s.missStreak = 0
+	s.queued = nil
+	s.combo = nil
+	if cfg.kind == "Parry" then
+		s.parryFrom = now
+		s.parryUntil = now + cfg.windup + cfg.release
+		s.parryEasy = now - s.parrySuccessAt <= P.Stamina.EasyParryWindow
+	end
+end
+
+local function disarm(s: State, now: number, P: any)
+	s.stamina = 0
+	s.staminaAt = now
+	s.regenAt = now + P.Stamina.RegenDelay
+	s.disarmedUntil = now + P.Stamina.DisarmTime
+	cancel(s, now)
+	s.lockUntil = math.max(s.lockUntil, s.disarmedUntil)
+	s.parryLockUntil = math.max(s.parryLockUntil, s.disarmedUntil)
+end
+
+-- The current parry blocked something: it may now be cut short by a riposte
+-- or another parry.
+local function parryCancellable(s: State, P: any): boolean
+	return Rules.kindOf(s.action, P) == "Parry" and s.parrySuccessAt >= s.began
+end
+
+-- When the current action stops holding the fighter.
+local function freeAt(s: State, P: any): number
+	if not s.action then
+		return s.endedAt
+	end
+	return s.start + Rules.duration(s.action :: string, P)
+end
+
+-- Whether an action of this kind may begin now (tolerance: server leniency).
+local function canBegin(s: State, kind: string, now: number, P: any, tolerance: number): boolean
+	local t = now + tolerance
+	if t < s.disarmedUntil then
+		return false
+	end
+	if kind == "Parry" then
+		if t < s.parryLockUntil then
+			return false
+		end
+		if parryCancellable(s, P) then
+			return true
+		end
+		if s.stopped and s.action then
+			return true -- parried / chambered: a parry is allowed in the recovery
+		end
+	else
+		if t < s.lockUntil then
+			return false
+		end
+		if parryCancellable(s, P) then
+			return true -- riposte
+		end
+	end
+	return t >= freeAt(s, P)
+end
+
+-- Inputs -----------------------------------------------------------------------
+
+local function ignored(reason: string): Result
+	return { kind = "Ignored", reason = reason }
+end
+
+-- Window checks shared by classify (strict) and input (maybe lenient).
+local function feintable(s: State, now: number, P: any, slack: number): boolean
+	local cfg = s.action and P.Actions[s.action]
+	if not cfg or cfg.kind == "Parry" or s.riposte or s.stopped then
+		return false
+	end
+	local el = now - s.start
+	return el < cfg.windup + slack and el - slack < cfg.windup - P.Feint.Cutoff
+end
+
+local function morphable(s: State, input: string, now: number, P: any, slack: number): boolean
+	local cfg = s.action and P.Actions[s.action]
+	local icfg = P.Actions[input]
+	if not cfg or not icfg or cfg.kind == "Parry" or icfg.kind == "Parry" or icfg.kind == cfg.kind then
+		return false
+	end
+	if s.riposte or s.stopped then
+		return false
+	end
+	local el = now - s.start
+	return el - slack < cfg.windup - P.Morph.Cutoff
+end
+
+local function comboable(s: State, now: number, P: any, slack: number): boolean
+	local cfg = s.action and P.Actions[s.action]
+	if not cfg or cfg.kind == "Parry" or s.stopped or s.combo then
+		return false
+	end
+	local el = now - s.start
+	return el + slack >= cfg.windup and el - slack < cfg.windup + cfg.release + P.Combo.LateInput
+end
+
+-- What an input would do in this state, judged strictly (no slack):
+-- "Feint", "FeintParry", "Morph", "Combo", "Start", "Queued" or "Ignored".
+-- The client sends this along with the input, and the server checks that
+-- claim leniently instead of guessing again from a slightly later clock.
+function Rules.classify(s: State, input: string, now: number, P: any): string
+	Rules.tick(s, now, P)
+	if now < s.disarmedUntil then
+		return "Ignored"
+	end
+	if input == "Feint" then
+		return if feintable(s, now, P, 0) then "Feint" else "Ignored"
+	end
+	local icfg = P.Actions[input]
+	if not icfg then
+		return "Ignored"
+	end
+	if icfg.kind == "Parry" then
+		if feintable(s, now, P, 0) then
+			return "FeintParry"
+		end
+		return if canBegin(s, "Parry", now, P, 0) then "Start" else "Queued"
+	end
+	local phase = Rules.phaseOf(s, now, P)
+	local kind = Rules.kindOf(s.action, P)
+	if kind and kind ~= "Parry" and phase == "Windup" then
+		return if morphable(s, input, now, P, 0) then "Morph" else "Ignored"
+	end
+	if comboable(s, now, P, 0) then
+		return "Combo"
+	end
+	return if canBegin(s, icfg.kind, now, P, 0) then "Start" else "Queued"
+end
+
+-- Applies one input. claim = what the sender's own classify said (the
+-- server passes the client's claim); without one it is classified here.
+-- lenient = judging an input that left the client a moment ago: windows get
+-- Config.Validation slack.
+function Rules.input(s: State, input: string, now: number, seq: number, P: any, claim: string?, lenient: boolean?): Result
+	Rules.tick(s, now, P)
+	local slack = if lenient then P.Validation.InputSlack else 0
+	local tolerance = if lenient then P.Validation.StartTolerance else 0
+	local kind = claim or Rules.classify(s, input, now, P)
+	if kind == "Ignored" then
+		return ignored("not allowed now")
+	end
+	if now + tolerance < s.disarmedUntil then
+		return ignored("disarmed")
+	end
+	local icfg = P.Actions[input]
+	if input ~= "Feint" and not icfg then
+		return ignored("unknown input")
+	end
+
+	if kind == "Feint" or kind == "FeintParry" then
+		if (kind == "Feint") ~= (input == "Feint") or (kind == "FeintParry" and icfg.kind ~= "Parry") then
+			return ignored("bad claim")
+		end
+		if not feintable(s, now, P, slack) then
+			-- the attack it cancels may still be waiting to start here
+			local q = s.queued
+			if q and not q.combo and Rules.kindOf(q.input, P) ~= "Parry" then
+				s.queued = nil
+				if kind == "Feint" then
+					s.lockUntil = math.max(s.lockUntil, now + P.Feint.Lockout)
+					return { kind = "Feint" }
+				end
+				if canBegin(s, "Parry", now, P, tolerance) then
+					begin(s, input, now, seq, P)
+				else
+					s.queued = { input = input, seq = seq, at = now, combo = false }
+				end
+				return { kind = "FeintParry", action = input }
+			end
+			return ignored("too late to feint")
+		end
+		if not afford(s, now, P.Stamina.FeintCost, P) then
+			return ignored("stamina")
+		end
+		Rules.spend(s, now, P.Stamina.FeintCost, P)
+		cancel(s, now)
+		if kind == "Feint" then
+			s.lockUntil = math.max(s.lockUntil, now + P.Feint.Lockout)
+			return { kind = "Feint" }
+		end
+		begin(s, input, now, seq, P)
+		return { kind = "FeintParry", action = input }
+	end
+
+	if kind == "Morph" then
+		if not morphable(s, input, now, P, slack) then
+			return ignored("too late to morph")
+		end
+		if not afford(s, now, P.Stamina.MorphCost, P) then
+			return ignored("stamina")
+		end
+		Rules.spend(s, now, P.Stamina.MorphCost, P)
+		local cfg = P.Actions[s.action :: string]
+		local keep = math.clamp((now - s.start) / cfg.windup, 0, 1) * P.Morph.Keep
+		s.action = input
+		s.start = now - keep * icfg.windup
+		s.began = now
+		return { kind = "Morph", action = input }
+	end
+
+	if kind == "Combo" then
+		if icfg.kind == "Parry" or not comboable(s, now, P, slack) then
+			return ignored("no combo now")
+		end
+		if s.released then
+			-- the release has already been settled: chain straight away
+			local cfg = P.Actions[s.action :: string]
+			local releaseEnd = s.start + cfg.windup + cfg.release
+			local start = releaseEnd + P.Combo.Time[icfg.kind] - icfg.windup
+			s.combo = { action = input, seq = seq, start = start, began = math.max(now, start) }
+			Rules.tick(s, now, P)
+		else
+			s.queued = { input = input, seq = seq, at = now, combo = true }
+		end
+		return { kind = "Combo", action = input }
+	end
+
+	if kind ~= "Start" and kind ~= "Queued" then
+		return ignored("bad claim")
+	end
+	if canBegin(s, icfg.kind, now, P, tolerance) then
+		begin(s, input, now, seq, P, slack)
+		return { kind = "Start", action = input }
+	end
+	s.queued = { input = input, seq = seq, at = now, combo = false }
+	return { kind = "Queued", action = input }
+end
+
+-- Advances time: settles the end of a release (miss cost, combo), starts a
+-- scheduled combo, ends a finished action and starts a buffered input.
+-- Returns event names ("Missed", "Combo", "Ended", "Buffered").
+function Rules.tick(s: State, now: number, P: any): { string }
+	local events = {}
+	for _ = 1, 6 do -- each pass may change the action; bounded
+		local cfg = s.action and P.Actions[s.action]
+		if cfg then
+			local releaseEnd = s.start + cfg.windup + cfg.release
+			if cfg.kind ~= "Parry" and not s.released and not s.stopped and now >= releaseEnd then
+				s.released = true
+				if s.hitAny then
+					s.missStreak = 0
+				else
+					s.missStreak += 1
+					local cost = P.Stamina.MissCost[cfg.kind] or 0
+					if s.missStreak >= 2 then
+						cost *= P.Stamina.MissStreakMult
+					end
+					Rules.spend(s, releaseEnd, cost, P)
+					table.insert(events, "Missed")
+				end
+				local q = s.queued
+				if q and q.combo then
+					local ncfg = P.Actions[q.input]
+					local start = releaseEnd + P.Combo.Time[ncfg.kind] - ncfg.windup
+					s.combo = { action = q.input, seq = q.seq, start = start, began = math.max(releaseEnd, start) }
+					s.queued = nil
+				end
+			end
+			local c = s.combo
+			if c and now >= c.began then
+				local chain, streak = s.chain + 1, s.missStreak
+				begin(s, c.action, c.began, c.seq, P)
+				s.start = c.start
+				s.riposte = false
+				s.chain = chain
+				s.missStreak = streak
+				table.insert(events, "Combo")
+				continue
+			end
+			local finish = s.start + cfg.windup + cfg.release + cfg.recovery
+			if now >= finish then
+				s.action = nil
+				s.endedAt = finish
+				s.riposte = false
+				s.combo = nil
+				table.insert(events, "Ended")
+				continue
+			end
+			break
+		end
+		-- idle: start a buffered input once allowed, if it is still fresh
+		local q = s.queued
+		if not q then
+			break
+		end
+		local kind = Rules.kindOf(q.input, P) or "Strike"
+		local lock = if kind == "Parry" then s.parryLockUntil else s.lockUntil
+		local at = math.max(s.endedAt, lock, s.disarmedUntil, q.at)
+		if at - q.at > P.InputBuffer then
+			s.queued = nil
+			break
+		end
+		if now < at then
+			break
+		end
+		s.queued = nil
+		begin(s, q.input, at, q.seq, P)
+		table.insert(events, "Buffered")
+	end
+	return events
+end
+
+-- Shifts the current action later (hit-stop freezes the swing for a moment).
+function Rules.delay(s: State, amount: number)
+	if s.action and amount > 0 then
+		s.start += amount
+		local c = s.combo
+		if c then
+			c.start += amount
+			c.began += amount
+		end
+	end
+end
+
+-- The attacker's swing was parried or chambered: straight into recovery.
+function Rules.onStopped(s: State, now: number, P: any)
+	local cfg = s.action and P.Actions[s.action]
+	if cfg then
+		local recovery = cfg.windup + cfg.release
+		if now - s.start < recovery then
+			s.start = now - recovery
+		end
+	end
+	s.stopped = true
+	s.released = true
+	s.queued = nil
+	s.combo = nil
+	s.lockUntil = math.max(s.lockUntil, now + P.ParriedStun)
+	s.parryLockUntil = math.max(s.parryLockUntil, now + P.ParriedParryLock)
+end
+
+-- Taking a hit while winding up (or holding a parry that did not cover it).
+function Rules.onFlinched(s: State, now: number, P: any)
+	cancel(s, now)
+	s.lockUntil = math.max(s.lockUntil, now + P.Flinch.Lockout)
+end
+
+-- This fighter's parry blocked something (client mirror of resolveHit).
+function Rules.onParrySuccess(s: State, now: number, P: any)
+	s.parrySuccessAt = now
+	s.parryUntil = math.max(s.parryUntil, now + P.Parry.SuccessExtend)
+end
+
+function Rules.onDisarmed(s: State, now: number, P: any)
+	disarm(s, now, P)
+end
+
+-- Hits ----------------------------------------------------------------------------
+
+-- Same stab, or the same strike: two fighters facing each other swinging the
+-- same named strike are mirror images, so their blades meet head on.
+function Rules.chambers(incoming: string, own: string, P: any): boolean
+	local a, b = Rules.kindOf(incoming, P), Rules.kindOf(own, P)
+	if a == "Stab" and b == "Stab" then
+		return true
+	end
+	return a == "Strike" and b == "Strike" and incoming == own
+end
+
+-- Whether a defender looking along defLook from defEye can parry a blade at
+-- threatPoint swung by an attacker standing at attackerPos: the attacker must
+-- be in front, and the blade within the parry cone around the view.
+function Rules.parryCovers(defLook: Vector3, defEye: Vector3, attackerPos: Vector3, threatPoint: Vector3, P: any): boolean
+	local flatLook = defLook * Vector3.new(1, 0, 1)
+	local flatTo = (attackerPos - defEye) * Vector3.new(1, 0, 1)
+	if flatLook.Magnitude > 1e-3 and flatTo.Magnitude > 0.05 then
+		if flatLook.Unit:Dot(flatTo.Unit) < P.ParryFacingDot then
+			return false
+		end
+	end
+	local to = threatPoint - defEye
+	if to.Magnitude < 1e-3 or defLook.Magnitude < 1e-3 then
+		return true
+	end
+	return defLook.Unit:Dot(to.Unit) >= math.cos(math.rad(P.Parry.ConeDeg))
+end
+
+-- Settles the attacker's blade reaching the defender. covered = parryCovers
+-- for this hit. Mutates both states.
+function Rules.resolveHit(att: State, def: State, now: number, covered: boolean, P: any): Outcome
+	local acfg = att.action and P.Actions[att.action]
+	if not acfg or acfg.kind == "Parry" or att.stopped then
+		return { kind = "None", flinched = false, disarmed = false, drain = 0 }
+	end
+	local drain = math.max(0, (P.Stamina.Drain[acfg.kind] or 0) - P.Stamina.ParryNegation)
+	local armed = now >= def.disarmedUntil
+
+	local function block(kind: string, cost: number): Outcome
+		local out = { kind = kind, flinched = false, disarmed = false, drain = cost }
+		if cost > 0 and Rules.staminaAt(def, now, P) - cost <= 0 then
+			disarm(def, now, P) -- the block holds, but the weapon is lost
+			out.disarmed = true
+		else
+			Rules.spend(def, now, cost, P)
+		end
+		Rules.onStopped(att, now, P)
+		return out
+	end
+
+	-- parry: the block window is open (also through a riposte) and covers it
+	if covered and armed and now >= def.parryFrom and now <= def.parryUntil + P.Parry.LateTolerance then
+		local out = block("Parried", if def.parryEasy then 0 else drain)
+		if not out.disarmed then
+			Rules.onParrySuccess(def, now, P)
+		end
+		return out
+	end
+
+	-- chamber: attacking into the attack with the matching one, just in time
+	local dcfg = def.action and P.Actions[def.action]
+	if
+		covered
+		and armed
+		and dcfg
+		and dcfg.kind ~= "Parry"
+		and not def.riposte
+		and not def.stopped
+		and def.began >= att.began
+		and now - def.began <= P.Chamber.Window
+		and Rules.chambers(att.action :: string, def.action :: string, P)
+	then
+		return block("Chambered", drain)
+	end
+
+	-- hit: interrupts a windup (not a riposte's) or an unfinished parry
+	if att.released and not att.hitAny and att.missStreak > 0 then
+		-- the release was settled as a miss a moment before this hit arrived:
+		-- give the miss cost back
+		local cost = P.Stamina.MissCost[acfg.kind] or 0
+		if att.missStreak >= 2 then
+			cost *= P.Stamina.MissStreakMult
+		end
+		att.stamina = math.min(P.Stamina.Max, Rules.staminaAt(att, now, P) + cost)
+		att.staminaAt = now
+		att.missStreak = 0
+	end
+	att.hitAny = true
+	local flinched = false
+	if dcfg and not def.riposte then
+		local phase = Rules.phaseOf(def, now, P)
+		if phase == "Windup" or (dcfg.kind == "Parry" and phase == "Release") then
+			Rules.onFlinched(def, now, P)
+			flinched = true
+		end
+	end
+	return { kind = "Hit", flinched = flinched, disarmed = false, drain = 0 }
+end
+
+-- Camera turn limit for the current phase, deg/s { X, Y }, or nil.
+function Rules.turnCap(s: State, now: number, P: any): { X: number, Y: number }?
+	local cfg = s.action and P.Actions[s.action]
+	if not cfg or s.stopped then
+		return nil
+	end
+	if cfg.kind == "Parry" and s.parrySuccessAt >= s.began then
+		return nil
+	end
+	local caps = P.TurnCap[cfg.kind]
+	local phase = Rules.phaseOf(s, now, P)
+	return caps and caps[phase] or nil
+end
+
+-- Most yaw (degrees) a fighter can have turned in `seconds` of attacking.
+function Rules.maxTurn(kind: string, seconds: number, P: any): number
+	local caps = P.TurnCap[kind]
+	local rate = 0
+	if caps then
+		for _, cap in caps do
+			rate = math.max(rate, cap.X)
+		end
+	end
+	if rate == 0 then
+		return math.huge
+	end
+	return rate * math.max(0, seconds) * P.Validation.TurnFactor + P.Validation.TurnSlackDeg
+end
+
+return Rules

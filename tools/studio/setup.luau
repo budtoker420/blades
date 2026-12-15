@@ -59,6 +59,10 @@ action("SwingDirection", Enum.InputActionType.Direction2D, {
 	Mouse = { KeyCode = Enum.KeyCode.MouseDelta, Scale = 1 },
 	Gamepad = { KeyCode = Enum.KeyCode.Thumbstick2, Scale = 20 },
 })
+action("Feint", Enum.InputActionType.Bool, {
+	Keyboard = { KeyCode = Enum.KeyCode.Q },
+	Gamepad = { KeyCode = Enum.KeyCode.ButtonB },
+})
 
 local blades = ensure(ReplicatedStorage, "Folder", "Blades")
 local remotes = fresh(blades, "Folder", "Remotes")
@@ -66,6 +70,23 @@ for name, className in { Action = "RemoteEvent", Hit = "RemoteEvent", Feedback =
 	local r = Instance.new(className)
 	r.Name = name
 	r.Parent = remotes
+end
+
+-- Training dummies: which ones fight back (see Config.Dummy).
+local dummies = workspace:FindFirstChild("TrainingGround") and workspace.TrainingGround:FindFirstChild("Dummies")
+if dummies then
+	local roles = {
+		Dummy1 = { AutoDefend = true, FaceTarget = true }, -- parries and chambers
+		Dummy4 = { AutoAttack = true, AutoDefend = true, FaceTarget = true }, -- attacks, feints, morphs, combos
+	}
+	for name, attrs in roles do
+		local dummy = dummies:FindFirstChild(name)
+		if dummy then
+			for key, value in attrs do
+				dummy:SetAttribute(key, value)
+			end
+		end
+	end
 end
 
 return "setup done"

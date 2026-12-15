@@ -1,0 +1,752 @@
+--!nonstrict
+-- Unit tests for ReplicatedStorage.Blades.CombatRules (pure module).
+-- Runs in Edit mode; requires fresh clones of Config and CombatRules so an
+-- edited module is always the one tested.
+--   local T = require(game.ServerStorage.BladesTests.CombatRules:Clone())
+--   local res = T.run()   -- { passed, failed, report }
+--   print(res.report)
+-- Expected values come from the rules' contract (Config numbers and the
+-- Mordhau behaviour each case names), never from reading the result back.
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Tests = {}
+
+local function load()
+	local src = ReplicatedStorage:WaitForChild("Blades")
+	local holder = Instance.new("Folder")
+	holder.Name = "_CombatRulesTest"
+	for _, name in { "Config", "CombatRules" } do
+		local m = src:FindFirstChild(name)
+		assert(m and m:IsA("ModuleScript"), "missing ReplicatedStorage.Blades." .. name)
+		m:Clone().Parent = holder
+	end
+	local ok, mods = pcall(function()
+		return { P = require(holder.Config), R = require(holder.CombatRules) }
+	end)
+	holder:Destroy()
+	if not ok then
+		error(mods, 0)
+	end
+	return mods
+end
+
+local function fmt(v)
+	return typeof(v) == "string" and string.format("%q", v) or tostring(v)
+end
+
+local expect = {}
+function expect.eq(a, b, what)
+	if a ~= b then
+		error(string.format("%sexpected %s, got %s", what and (what .. ": ") or "", fmt(b), fmt(a)), 2)
+	end
+end
+function expect.near(a, b, what, tol)
+	tol = tol or 1e-6
+	if typeof(a) ~= "number" or math.abs(a - b) > tol then
+		error(string.format("%sexpected %s (+-%g), got %s", what and (what .. ": ") or "", fmt(b), tol, fmt(a)), 2)
+	end
+end
+function expect.truthy(v, what)
+	if not v then
+		error((what or "value") .. ": expected truthy, got " .. fmt(v), 2)
+	end
+end
+function expect.falsy(v, what)
+	if v then
+		error((what or "value") .. ": expected falsy, got " .. fmt(v), 2)
+	end
+end
+
+function Tests.run()
+	local mods = load()
+	local P, R = mods.P, mods.R
+	local A = P.Actions
+	local lines, passed, failed = {}, 0, 0
+
+	local function test(name, fn)
+		local ok, err = pcall(fn)
+		if ok then
+			passed += 1
+			table.insert(lines, "[PASS] " .. name)
+		else
+			failed += 1
+			table.insert(lines, "[FAIL] " .. name .. " | " .. tostring(err))
+		end
+	end
+
+	local T0 = 100 -- arbitrary clock origin
+	local function fresh()
+		return R.new(T0, P)
+	end
+	local function stam(s, t)
+		return R.staminaAt(s, t, P)
+	end
+	-- an attacker whose swing is in release at time t (started at t0)
+	local function swinging(action, t0)
+		local s = fresh()
+		R.input(s, action, t0, 1, P)
+		return s
+	end
+	local drain = P.Stamina.Drain.Strike - P.Stamina.ParryNegation
+
+	-- Basics -----------------------------------------------------------------------
+
+	-- An attack input while idle starts it and walks the nominal phases.
+	test("idle attack starts and walks windup/release/recovery/idle", function()
+		local s = fresh()
+		local r = R.input(s, "Right", T0, 1, P)
+		expect.eq(r.kind, "Start", "result")
+		expect.eq(s.action, "Right", "action")
+		local w, rl, rc = A.Right.windup, A.Right.release, A.Right.recovery
+		expect.eq((R.phaseOf(s, T0 + w * 0.5, P)), "Windup")
+		expect.eq((R.phaseOf(s, T0 + w + rl * 0.5, P)), "Release")
+		expect.eq((R.phaseOf(s, T0 + w + rl + rc * 0.5, P)), "Recovery")
+		R.tick(s, T0 + w + rl + rc + 0.01, P)
+		expect.eq(s.action, nil, "action after the end")
+	end)
+
+	-- classify reports what an input would do without changing anything visible.
+	test("classify: idle attack is Start, attack during own windup is Ignored", function()
+		local s = fresh()
+		expect.eq(R.classify(s, "Right", T0, P), "Start")
+		R.input(s, "Right", T0, 1, P)
+		expect.eq(R.classify(s, "Left", T0 + 0.1, P), "Ignored")
+		expect.eq(s.action, "Right")
+	end)
+
+	-- An input that arrives while busy is buffered and starts the moment the
+	-- action ends, if that is within InputBuffer.
+	test("buffered input starts exactly when the action ends", function()
+		local s = fresh()
+		R.input(s, "Right", T0, 1, P)
+		local finish = T0 + R.duration("Right", P)
+		local r = R.input(s, "Parry", finish - 0.1, 2, P)
+		expect.eq(r.kind, "Queued")
+		R.tick(s, finish + 0.05, P)
+		expect.eq(s.action, "Parry", "buffered action")
+		expect.near(s.began, finish, "buffered start time")
+		expect.eq(s.seq, 2, "seq")
+	end)
+
+	-- A buffered input older than InputBuffer when the fighter frees up is dropped.
+	test("stale buffered input is dropped", function()
+		local s = fresh()
+		R.input(s, "Right", T0, 1, P)
+		local finish = T0 + R.duration("Right", P)
+		R.input(s, "Parry", finish - P.InputBuffer - 0.1, 2, P)
+		R.tick(s, finish + 0.05, P)
+		expect.eq(s.action, nil)
+	end)
+
+	-- Feint ----------------------------------------------------------------------------
+
+	-- Q in windup before the cutoff cancels, costs FeintCost and locks attacks out.
+	test("feint cancels the windup, costs stamina, locks out attacks", function()
+		local s = swinging("Right", T0)
+		local t = T0 + A.Right.windup * 0.5
+		local r = R.input(s, "Feint", t, 1, P)
+		expect.eq(r.kind, "Feint")
+		expect.eq(s.action, nil, "action")
+		expect.near(stam(s, t), P.Stamina.Max - P.Stamina.FeintCost, "stamina")
+		expect.near(s.lockUntil, t + P.Feint.Lockout, "lockout")
+		expect.eq(R.classify(s, "Right", t + P.Feint.Lockout * 0.5, P), "Queued", "attack during lockout")
+		expect.eq(R.classify(s, "Right", t + P.Feint.Lockout + 0.01, P), "Start", "attack after lockout")
+	end)
+
+	-- Parry is not affected by the feint lockout.
+	test("parry is allowed right after a feint", function()
+		local s = swinging("Right", T0)
+		local t = T0 + 0.1
+		R.input(s, "Feint", t, 1, P)
+		expect.eq(R.input(s, "Parry", t + 0.01, 2, P).kind, "Start")
+	end)
+
+	-- The feint window closes Feint.Cutoff before release.
+	test("feint after the cutoff is ignored and the attack goes on", function()
+		local s = swinging("Right", T0)
+		local t = T0 + A.Right.windup - P.Feint.Cutoff * 0.5
+		expect.eq(R.input(s, "Feint", t, 1, P).kind, "Ignored")
+		expect.eq(s.action, "Right")
+		expect.near(stam(s, t), P.Stamina.Max, "no cost")
+	end)
+
+	-- No feinting in release.
+	test("feint during release is ignored", function()
+		local s = swinging("Right", T0)
+		expect.eq(R.input(s, "Feint", T0 + A.Right.windup + 0.05, 1, P).kind, "Ignored")
+	end)
+
+	-- Not enough stamina: no feint.
+	test("feint needs FeintCost stamina", function()
+		local s = swinging("Right", T0)
+		s.stamina, s.staminaAt, s.regenAt = P.Stamina.FeintCost - 1, T0, T0 + 10
+		expect.eq(R.input(s, "Feint", T0 + 0.1, 1, P).kind, "Ignored")
+		expect.eq(s.action, "Right")
+	end)
+
+	-- Parry pressed in a feintable windup feints into a parry at once.
+	test("parry during windup is a feint-to-parry", function()
+		local s = swinging("Overhead", T0)
+		local t = T0 + 0.15
+		local r = R.input(s, "Parry", t, 2, P)
+		expect.eq(r.kind, "FeintParry")
+		expect.eq(s.action, "Parry")
+		expect.near(s.began, t, "parry start")
+		expect.near(stam(s, t), P.Stamina.Max - P.Stamina.FeintCost, "feint cost")
+	end)
+
+	-- The server, judging a feint that left the client just before the cutoff,
+	-- accepts it with InputSlack; strict judging would not.
+	test("lenient server accepts a feint claimed just before the cutoff", function()
+		local t = T0 + A.Right.windup - P.Feint.Cutoff + P.Validation.InputSlack * 0.5
+		local strict = swinging("Right", T0)
+		expect.eq(R.input(strict, "Feint", t, 1, P, "Feint", false).kind, "Ignored", "strict")
+		local lenient = swinging("Right", T0)
+		expect.eq(R.input(lenient, "Feint", t, 1, P, "Feint", true).kind, "Feint", "lenient")
+	end)
+
+	-- A feint that reaches the server before its attack could start there
+	-- cancels the waiting attack instead of letting it start later.
+	test("feint cancels an attack still queued on the server", function()
+		local s = fresh()
+		s.lockUntil = T0 + 0.2
+		expect.eq(R.input(s, "Right", T0, 1, P, "Start", true).kind, "Queued")
+		expect.eq(R.input(s, "Feint", T0 + 0.05, 1, P, "Feint", true).kind, "Feint")
+		R.tick(s, T0 + 1, P)
+		expect.eq(s.action, nil)
+	end)
+
+	-- Morph ------------------------------------------------------------------------------
+
+	-- Attack input of the other type in the morph window switches the attack,
+	-- keeps seq, costs MorphCost and keeps Morph.Keep of the windup progress.
+	test("morph strike to stab keeps part of the windup", function()
+		local s = swinging("Right", T0)
+		local p = 0.4
+		local t = T0 + A.Right.windup * p
+		local r = R.input(s, "Stab", t, 7, P)
+		expect.eq(r.kind, "Morph")
+		expect.eq(s.action, "Stab")
+		expect.eq(s.seq, 1, "seq kept")
+		expect.near(t - s.start, p * P.Morph.Keep * A.Stab.windup, "time into the stab windup")
+		expect.near(stam(s, t), P.Stamina.Max - P.Stamina.MorphCost, "stamina")
+	end)
+
+	test("morph stab to strike uses the strike named", function()
+		local s = swinging("Stab", T0)
+		expect.eq(R.input(s, "Overhead", T0 + 0.1, 1, P).kind, "Morph")
+		expect.eq(s.action, "Overhead")
+	end)
+
+	-- The morph window closes Morph.Cutoff before release.
+	test("morph after the morph cutoff is ignored", function()
+		local s = swinging("Right", T0)
+		expect.eq(R.input(s, "Stab", T0 + A.Right.windup - P.Morph.Cutoff * 0.5, 1, P).kind, "Ignored")
+		expect.eq(s.action, "Right")
+	end)
+
+	-- A strike pressed while winding up a strike does nothing.
+	test("same-type input during windup is not a morph", function()
+		local s = swinging("Right", T0)
+		expect.eq(R.input(s, "Left", T0 + 0.1, 1, P).kind, "Ignored")
+		expect.eq(s.action, "Right")
+	end)
+
+	-- Combo --------------------------------------------------------------------------------
+
+	-- Attack input in release chains: next release lands Combo.Time after this
+	-- release ends, with a new seq and chain count.
+	test("combo after a miss: timing, seq, chain", function()
+		local s = swinging("Right", T0)
+		local rEnd = T0 + A.Right.windup + A.Right.release
+		local r = R.input(s, "Left", rEnd - 0.1, 2, P)
+		expect.eq(r.kind, "Combo")
+		R.tick(s, rEnd + 0.001, P)
+		local began = math.max(rEnd, rEnd + P.Combo.Time.Strike - A.Left.windup)
+		R.tick(s, began + 0.001, P)
+		expect.eq(s.action, "Left", "combo action")
+		expect.eq(s.seq, 2, "combo seq")
+		expect.eq(s.chain, 1, "chain")
+		expect.near(s.start + A.Left.windup, rEnd + P.Combo.Time.Strike, "combo release start")
+	end)
+
+	-- A combo is faster than recovering and starting fresh.
+	test("combo release comes sooner than recovery + fresh windup", function()
+		local comboRelease = A.Right.windup + A.Right.release + P.Combo.Time.Strike
+		local freshRelease = R.duration("Right", P) + A.Right.windup
+		expect.truthy(comboRelease < freshRelease, "combo faster")
+	end)
+
+	-- Combos work after a hit too, and a hit costs no stamina.
+	test("combo after a hit, no miss cost", function()
+		local s = swinging("Right", T0)
+		s.hitAny = true
+		local rEnd = T0 + A.Right.windup + A.Right.release
+		R.input(s, "Stab", rEnd - 0.05, 2, P)
+		R.tick(s, rEnd + 1, P)
+		expect.near(stam(s, rEnd + 0.01), P.Stamina.Max, "no miss cost")
+		expect.eq(s.chain >= 1, true, "chained")
+	end)
+
+	-- Combo input shortly after release end (LateInput) still chains.
+	test("late combo input in early recovery chains", function()
+		local s = swinging("Right", T0)
+		local rEnd = T0 + A.Right.windup + A.Right.release
+		R.tick(s, rEnd + 0.01, P)
+		expect.eq(R.input(s, "Right", rEnd + P.Combo.LateInput * 0.5, 2, P).kind, "Combo")
+		R.tick(s, rEnd + P.Combo.Time.Strike, P)
+		expect.eq(s.seq, 2)
+		expect.near(s.start + A.Right.windup, rEnd + P.Combo.Time.Strike, "release time")
+	end)
+
+	-- A parried swing cannot combo; its queued combo is dropped.
+	test("no combo out of a parried swing", function()
+		local s = swinging("Right", T0)
+		local t = T0 + A.Right.windup + 0.05
+		R.input(s, "Left", t, 2, P)
+		R.onStopped(s, t + 0.02, P)
+		R.tick(s, t + 2, P)
+		expect.eq(s.seq, 1, "no combo started")
+		expect.eq(R.classify(s, "Left", t + 0.1, P) == "Combo", false)
+	end)
+
+	-- Jitter: the server may still be a hair before release when a combo claim
+	-- arrives; it must stay a combo, not become a morph.
+	test("lenient combo claim just before server release stays a combo", function()
+		local s = swinging("Right", T0)
+		local t = T0 + A.Right.windup - P.Validation.InputSlack * 0.5
+		local r = R.input(s, "Stab", t, 2, P, "Combo", true)
+		expect.eq(r.kind, "Combo")
+		expect.eq(s.action, "Right", "not morphed")
+	end)
+
+	-- Stamina: misses --------------------------------------------------------------------
+
+	test("a missed swing costs MissCost at release end", function()
+		local s = swinging("Right", T0)
+		local rEnd = T0 + A.Right.windup + A.Right.release
+		R.tick(s, rEnd + 0.01, P)
+		expect.near(stam(s, rEnd + 0.01), P.Stamina.Max - P.Stamina.MissCost.Strike)
+	end)
+
+	test("second miss in one combo costs double", function()
+		local s = swinging("Right", T0)
+		local rEnd = T0 + A.Right.windup + A.Right.release
+		R.input(s, "Left", rEnd - 0.05, 2, P)
+		local rEnd2 = rEnd + P.Combo.Time.Strike + A.Left.release
+		R.tick(s, rEnd + 0.01, P)
+		R.tick(s, rEnd2 - 0.2, P)
+		R.tick(s, rEnd2 + 0.01, P)
+		local m = P.Stamina.MissCost.Strike
+		expect.near(stam(s, rEnd2 + 0.01), P.Stamina.Max - m - m * P.Stamina.MissStreakMult)
+	end)
+
+	test("a fresh attack resets the miss streak", function()
+		local s = swinging("Right", T0)
+		local finish = T0 + R.duration("Right", P)
+		R.tick(s, finish + 0.01, P)
+		R.input(s, "Left", finish + 0.1, 2, P)
+		local rEnd = finish + 0.1 + A.Left.windup + A.Left.release
+		R.tick(s, rEnd - 0.01, P)
+		local before = stam(s, rEnd) -- regen since the first miss included
+		R.tick(s, rEnd + 0.01, P)
+		expect.near(stam(s, rEnd + 0.01), before - P.Stamina.MissCost.Strike, "single miss cost")
+	end)
+
+	-- A hit that reaches the server just after it settled the release as a
+	-- miss gives the miss cost back.
+	test("late hit after a settled miss refunds the miss cost", function()
+		local att = swinging("Right", T0)
+		local rEnd = T0 + A.Right.windup + A.Right.release
+		R.tick(att, rEnd + 0.05, P)
+		expect.near(stam(att, rEnd + 0.05), P.Stamina.Max - P.Stamina.MissCost.Strike, "charged")
+		local out = R.resolveHit(att, fresh(), rEnd + 0.1, false, P)
+		expect.eq(out.kind, "Hit")
+		expect.near(stam(att, rEnd + 0.1), P.Stamina.Max, "refunded")
+	end)
+
+	test("stamina waits RegenDelay, then regenerates at RegenRate up to Max", function()
+		local s = fresh()
+		R.spend(s, T0, 30, P)
+		expect.near(stam(s, T0 + P.Stamina.RegenDelay - 0.01), P.Stamina.Max - 30, "during delay")
+		expect.near(stam(s, T0 + P.Stamina.RegenDelay + 1), P.Stamina.Max - 30 + P.Stamina.RegenRate, "1 s of regen")
+		expect.near(stam(s, T0 + 60), P.Stamina.Max, "capped")
+	end)
+
+	-- Parry ------------------------------------------------------------------------------------
+
+	local function duel(attAction, defAction, defAt)
+		local att = swinging(attAction, T0)
+		local def = fresh()
+		if defAction then
+			R.input(def, defAction, defAt, 1, P)
+		end
+		return att, def
+	end
+
+	-- A covered hit inside the parry window is parried: attacker knocked into
+	-- recovery and locked, defender pays Drain - Negation.
+	test("parry blocks a covered hit and drains Drain - Negation", function()
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		local t = T0 + A.Right.windup + 0.1
+		local out = R.resolveHit(att, def, t, true, P)
+		expect.eq(out.kind, "Parried")
+		expect.truthy(att.stopped, "attacker stopped")
+		expect.eq((R.phaseOf(att, t, P)), "Recovery", "attacker in recovery")
+		expect.near(att.lockUntil, t + P.ParriedStun, "attack lockout")
+		expect.near(stam(def, t), P.Stamina.Max - drain, "defender stamina")
+	end)
+
+	-- Parry is directional: not covered means hit, and the parry is flinched away.
+	test("uncovered hit goes through a parry and flinches it", function()
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		local t = T0 + A.Right.windup + 0.1
+		local out = R.resolveHit(att, def, t, false, P)
+		expect.eq(out.kind, "Hit")
+		expect.truthy(out.flinched, "flinched")
+		expect.eq(def.action, nil)
+	end)
+
+	-- After the window (plus tolerance) the parry no longer blocks.
+	test("hit after the parry window lands", function()
+		local att, def = duel("Right", "Parry", T0)
+		local pc = A.Parry
+		local t = T0 + pc.windup + pc.release + P.Parry.LateTolerance + 0.05
+		att.start = t - A.Right.windup - 0.1 -- attacker in release at t
+		att.began = att.start
+		expect.eq(R.resolveHit(att, def, t, true, P).kind, "Hit")
+	end)
+
+	-- A parried attacker cannot attack for ParriedStun but may parry after
+	-- ParriedParryLock (so a riposte can be defended).
+	test("parried attacker: parry allowed after ParriedParryLock, attack after ParriedStun", function()
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		local t = T0 + A.Right.windup + 0.1
+		R.resolveHit(att, def, t, true, P)
+		expect.eq(R.classify(att, "Parry", t + P.ParriedParryLock * 0.5, P), "Queued", "parry too soon")
+		expect.eq(R.classify(att, "Parry", t + P.ParriedParryLock + 0.01, P), "Start", "parry allowed")
+		expect.eq(R.classify(att, "Right", t + P.ParriedStun * 0.9, P), "Queued", "attack still locked")
+	end)
+
+	-- A second parry soon after a successful one is free.
+	test("easy parry right after a successful parry costs nothing", function()
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		local t = T0 + A.Right.windup + 0.1
+		R.resolveHit(att, def, t, true, P)
+		local t2 = t + 0.1
+		expect.eq(R.input(def, "Parry", t2, 2, P).kind, "Start", "chain parry")
+		local att2 = swinging("Left", t2 - A.Left.windup)
+		local before = stam(def, t2 + 0.05)
+		expect.eq(R.resolveHit(att2, def, t2 + 0.05, true, P).kind, "Parried")
+		expect.near(stam(def, t2 + 0.05), before, "no drain")
+	end)
+
+	-- Too little stamina to absorb the block: the block holds but the defender
+	-- is disarmed for DisarmTime and cannot act.
+	test("parry with too little stamina disarms", function()
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		def.stamina, def.staminaAt, def.regenAt = drain - 1, T0, T0 + 10
+		local t = T0 + A.Right.windup + 0.1
+		local out = R.resolveHit(att, def, t, true, P)
+		expect.eq(out.kind, "Parried", "still blocked")
+		expect.truthy(out.disarmed, "disarmed")
+		expect.eq(def.action, nil)
+		expect.eq(R.classify(def, "Parry", t + P.Stamina.DisarmTime * 0.5, P), "Ignored", "no parry while disarmed")
+		expect.eq(R.classify(def, "Right", t + P.Stamina.DisarmTime + 0.01, P), "Start", "armed again")
+	end)
+
+	-- Riposte ------------------------------------------------------------------------------------
+
+	test("attack right after a successful parry is a faster riposte", function()
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		local t = T0 + A.Right.windup + 0.1
+		R.resolveHit(att, def, t, true, P)
+		local r = R.input(def, "Left", t + 0.05, 2, P)
+		expect.eq(r.kind, "Start")
+		expect.truthy(def.riposte, "riposte")
+		expect.near(def.start + A.Left.windup, t + 0.05 + A.Left.windup * P.Riposte.WindupScale, "riposte release")
+	end)
+
+	-- The server judges a riposte claim with a round trip of slack.
+	test("lenient server still counts a riposte that arrives late in the window", function()
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		local t = T0 + A.Right.windup + 0.1
+		R.resolveHit(att, def, t, true, P)
+		local late = t + P.Riposte.Window + P.Validation.InputSlack
+		def.action, def.endedAt = nil, t -- parry already over on the server
+		R.input(def, "Left", late, 2, P, "Start", true)
+		expect.truthy(def.riposte, "riposte")
+	end)
+
+	test("attack after the riposte window is a normal attack", function()
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		local t = T0 + A.Right.windup + 0.1
+		R.resolveHit(att, def, t, true, P)
+		local later = math.max(t + P.Riposte.Window + 0.05, T0 + 0.3 + R.duration("Parry", P) + 0.01)
+		R.input(def, "Left", later, 2, P)
+		expect.falsy(def.riposte, "riposte")
+	end)
+
+	-- The parry keeps blocking through the riposte's windup.
+	test("parry stays up during the riposte windup", function()
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		local t = T0 + A.Right.windup + 0.1
+		R.resolveHit(att, def, t, true, P)
+		R.input(def, "Left", t + 0.02, 2, P)
+		local att2 = swinging("Overhead", t + 0.06 - A.Overhead.windup)
+		expect.eq(R.resolveHit(att2, def, t + 0.06, true, P).kind, "Parried")
+		expect.eq(def.action, "Left", "riposte continues")
+	end)
+
+	-- Hyperarmor: a hit during a riposte windup does not flinch it.
+	test("riposte cannot be flinched", function()
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		local t = T0 + A.Right.windup + 0.1
+		R.resolveHit(att, def, t, true, P)
+		R.input(def, "Left", t + 0.02, 2, P)
+		local att2 = swinging("Overhead", t + 0.1 - A.Overhead.windup)
+		local out = R.resolveHit(att2, def, t + 0.1, false, P)
+		expect.eq(out.kind, "Hit")
+		expect.falsy(out.flinched, "flinched")
+		expect.eq(def.action, "Left")
+	end)
+
+	test("riposte cannot be feinted or morphed", function()
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		local t = T0 + A.Right.windup + 0.1
+		R.resolveHit(att, def, t, true, P)
+		R.input(def, "Left", t + 0.02, 2, P)
+		expect.eq(R.classify(def, "Feint", t + 0.05, P), "Ignored", "feint")
+		expect.eq(R.classify(def, "Stab", t + 0.05, P), "Ignored", "morph")
+	end)
+
+	-- Chamber -----------------------------------------------------------------------------------
+
+	-- Attacking into the incoming attack with the same strike just in time
+	-- blocks it; the chamberer's attack continues and pays like a parry.
+	test("matching strike started into the attack chambers it", function()
+		local hitAt = T0 + A.Right.windup + 0.1
+		local att, def = duel("Right", "Right", hitAt - P.Chamber.Window * 0.6)
+		local out = R.resolveHit(att, def, hitAt, true, P)
+		expect.eq(out.kind, "Chambered")
+		expect.truthy(att.stopped, "attacker stopped")
+		expect.eq(def.action, "Right", "chamberer goes on")
+		expect.near(stam(def, hitAt), P.Stamina.Max - drain, "chamber drain")
+	end)
+
+	test("stab chambers stab", function()
+		local hitAt = T0 + A.Stab.windup + 0.05
+		local att, def = duel("Stab", "Stab", hitAt - 0.1)
+		expect.eq(R.resolveHit(att, def, hitAt, true, P).kind, "Chambered")
+	end)
+
+	test("a different strike does not chamber: hit, and the windup is flinched", function()
+		local hitAt = T0 + A.Right.windup + 0.1
+		local att, def = duel("Right", "Left", hitAt - 0.1)
+		local out = R.resolveHit(att, def, hitAt, true, P)
+		expect.eq(out.kind, "Hit")
+		expect.truthy(out.flinched, "flinched")
+		expect.eq(def.action, nil)
+		expect.near(def.lockUntil, hitAt + P.Flinch.Lockout, "flinch lockout")
+	end)
+
+	test("stab does not chamber a strike", function()
+		local hitAt = T0 + A.Right.windup + 0.1
+		local att, def = duel("Right", "Stab", hitAt - 0.1)
+		expect.eq(R.resolveHit(att, def, hitAt, true, P).kind, "Hit")
+	end)
+
+	test("chamber started too early (outside Chamber.Window) fails", function()
+		local hitAt = T0 + A.Right.windup + 0.1
+		local att, def = duel("Right", "Right", hitAt - P.Chamber.Window - 0.05)
+		def.began = math.max(def.began, att.began) -- still after the attack began
+		expect.eq(R.resolveHit(att, def, hitAt, true, P).kind, "Hit")
+	end)
+
+	test("an attack begun before the incoming one does not chamber it", function()
+		local def = swinging("Right", T0)
+		local att = swinging("Right", T0 + 0.05)
+		local hitAt = T0 + 0.05 + A.Right.windup + 0.05
+		expect.truthy(hitAt - def.began > 0, "sanity")
+		def.start = hitAt - 0.2 -- keep the defender in its windup, begun first
+		expect.eq(R.resolveHit(att, def, hitAt, true, P).kind == "Chambered", false)
+	end)
+
+	test("chamber needs the attack to be covered (in front, aimed)", function()
+		local hitAt = T0 + A.Right.windup + 0.1
+		local att, def = duel("Right", "Right", hitAt - 0.1)
+		expect.eq(R.resolveHit(att, def, hitAt, false, P).kind, "Hit")
+	end)
+
+	test("chambers(): rule table", function()
+		expect.truthy(R.chambers("Right", "Right", P), "Right/Right")
+		expect.truthy(R.chambers("Overhead", "Overhead", P), "Overhead/Overhead")
+		expect.falsy(R.chambers("Right", "Left", P), "Right/Left")
+		expect.falsy(R.chambers("Overhead", "Under", P), "Overhead/Under")
+		expect.truthy(R.chambers("Stab", "Stab", P), "Stab/Stab")
+		expect.falsy(R.chambers("Stab", "Right", P), "Stab/Right")
+		expect.falsy(R.chambers("Parry", "Parry", P), "Parry/Parry")
+	end)
+
+	-- Flinch -----------------------------------------------------------------------------------
+
+	test("hit during the defender's release does not flinch", function()
+		local def = swinging("Left", T0)
+		local att = swinging("Right", T0)
+		local t = T0 + A.Left.windup + 0.05
+		local out = R.resolveHit(att, def, t, false, P)
+		expect.eq(out.kind, "Hit")
+		expect.falsy(out.flinched)
+		expect.eq(def.action, "Left")
+	end)
+
+	test("flinched fighter may parry at once but not attack during the lockout", function()
+		local hitAt = T0 + A.Right.windup + 0.1
+		local att, def = duel("Right", "Left", hitAt - 0.1)
+		R.resolveHit(att, def, hitAt, true, P)
+		expect.eq(R.classify(def, "Parry", hitAt + 0.01, P), "Start", "parry")
+		expect.eq(R.classify(def, "Right", hitAt + 0.01, P), "Queued", "attack")
+	end)
+
+	test("a stopped (parried) swing cannot hit", function()
+		local att = swinging("Right", T0)
+		R.onStopped(att, T0 + A.Right.windup + 0.01, P)
+		local def = fresh()
+		expect.eq(R.resolveHit(att, def, T0 + A.Right.windup + 0.05, false, P).kind, "None")
+	end)
+
+	-- Geometry ------------------------------------------------------------------------------------
+
+	test("parryCovers: in front and in view", function()
+		local eye = Vector3.new(0, 5, 0)
+		local look = Vector3.new(0, 0, -1)
+		local attacker = Vector3.new(0, 3.5, -4)
+		expect.truthy(R.parryCovers(look, eye, attacker, Vector3.new(1, 5.5, -2.5), P), "blade ahead")
+		expect.falsy(R.parryCovers(look, eye, Vector3.new(0, 3.5, 4), Vector3.new(0, 5, 2), P), "attacker behind")
+		expect.falsy(R.parryCovers(look, eye, Vector3.new(4, 3.5, 0), Vector3.new(2, 5, 0), P), "attacker at the side")
+		local sky = Vector3.new(0, 1, -0.05).Unit
+		expect.falsy(R.parryCovers(sky, eye, attacker, Vector3.new(0, 4.5, -2.5), P), "looking at the sky")
+	end)
+
+	-- Turn cap --------------------------------------------------------------------------------------
+
+	test("turn cap follows the phase and lifts on a successful parry", function()
+		local s = swinging("Right", T0)
+		local cap = R.turnCap(s, T0 + 0.1, P)
+		expect.truthy(cap, "windup capped")
+		expect.eq(cap.X, P.TurnCap.Strike.Windup.X)
+		expect.eq(R.turnCap(s, T0 + A.Right.windup + 0.1, P).X, P.TurnCap.Strike.Release.X, "release")
+		expect.eq(R.turnCap(s, T0 + A.Right.windup + A.Right.release + 0.1, P), P.TurnCap.Strike.Recovery, "recovery")
+		expect.eq(R.turnCap(fresh(), T0, P), nil, "idle")
+		local att, def = duel("Right", "Parry", T0 + 0.3)
+		local t = T0 + A.Right.windup + 0.1
+		expect.truthy(R.turnCap(def, t - 0.01, P), "parry capped")
+		R.resolveHit(att, def, t, true, P)
+		expect.eq(R.turnCap(def, t + 0.01, P), nil, "uncapped after success")
+	end)
+
+	test("maxTurn grows with time and includes the slack", function()
+		local cap = P.TurnCap.Strike.Release.X
+		local m = R.maxTurn("Strike", 0.5, P)
+		expect.truthy(m >= cap * 0.5, "at least the cap")
+		expect.near(R.maxTurn("Strike", 0, P), P.Validation.TurnSlackDeg, "slack only")
+	end)
+
+	-- Client prediction vs server authority -------------------------------------------------------
+
+	-- The client classifies and applies an input at its time; the server gets
+	-- it one-way-latency later (start and follow-up may differ by jitter) and
+	-- must accept the same claim with its slack, right up to each window edge.
+	test("server accepts client claims under latency jitter", function()
+		local function scenario(firstInput, secondInput, secondAt, latency, jitter)
+			local client = fresh()
+			local server = fresh()
+			local c0 = T0
+			local claim1 = R.classify(client, firstInput, c0, P)
+			R.input(client, firstInput, c0, 1, P, claim1)
+			R.input(server, firstInput, c0 + latency, 1, P, claim1, true)
+			local c1 = c0 + secondAt
+			local claim2 = R.classify(client, secondInput, c1, P)
+			local seq2 = if claim2 == "Feint" or claim2 == "Morph" then 1 else 2
+			local mine = R.input(client, secondInput, c1, seq2, P, claim2)
+			local theirs = R.input(server, secondInput, c1 + latency + jitter, seq2, P, claim2, true)
+			return claim2, mine.kind, theirs.kind
+		end
+		local w = A.Right.windup
+		local cases = {
+			{ "Right", "Feint", w - P.Feint.Cutoff - 0.01, "Feint" },
+			{ "Right", "Parry", w - P.Feint.Cutoff - 0.01, "FeintParry" },
+			{ "Right", "Stab", w - P.Morph.Cutoff - 0.01, "Morph" },
+			{ "Right", "Left", w + 0.01, "Combo" },
+			{ "Right", "Left", w + A.Right.release - 0.01, "Combo" },
+			{ "Stab", "Overhead", A.Stab.windup * 0.3, "Morph" },
+		}
+		local slack = P.Validation.InputSlack
+		for _, c in cases do
+			for _, latency in { 0.02, 0.08, 0.15 } do
+				for _, jitter in { -slack * 0.9, 0, slack * 0.9 } do
+					local claim, mine, theirs = scenario(c[1], c[2], c[3], latency, jitter)
+					local what = `{c[1]}->{c[2]} at {c[3]} lat {latency} jit {jitter}`
+					expect.eq(claim, c[4], what .. " claim")
+					expect.eq(mine, c[4], what .. " client")
+					expect.eq(theirs, c[4], what .. " server")
+				end
+			end
+		end
+	end)
+
+	-- After the server accepts, both sides hold the same action and timeline
+	-- (shifted by the latency of the first message, as BladeStart is).
+	test("client and server agree on the action after a morph and a combo", function()
+		local L = 0.07
+		local client, server = fresh(), fresh()
+		R.input(client, "Right", T0, 1, P, "Start")
+		R.input(server, "Right", T0 + L, 1, P, "Start", true)
+		R.input(client, "Stab", T0 + 0.2, 1, P, "Morph")
+		R.input(server, "Stab", T0 + 0.2 + L, 1, P, "Morph", true)
+		expect.eq(server.action, client.action, "after morph")
+		expect.near(server.start - client.start, L, "timeline offset", 1e-6)
+		local rEnd = client.start + A.Stab.windup + A.Stab.release
+		R.input(client, "Left", rEnd - 0.05, 2, P, "Combo")
+		R.input(server, "Left", rEnd - 0.05 + L, 2, P, "Combo", true)
+		R.tick(client, rEnd + 1, P)
+		R.tick(server, rEnd + 1 + L, P)
+		expect.eq(server.seq, client.seq, "combo seq")
+		expect.eq(server.action, client.action, "combo action")
+		expect.near(server.start - client.start, L, "combo timeline offset", 1e-6)
+	end)
+
+	-- Misc ----------------------------------------------------------------------------------------
+
+	test("delay (hit-stop) shifts the swing later", function()
+		local s = swinging("Right", T0)
+		R.delay(s, 0.05)
+		expect.near(s.start, T0 + 0.05)
+	end)
+
+	test("same inputs give the same state (deterministic)", function()
+		local function play()
+			local s = fresh()
+			R.input(s, "Right", T0, 1, P)
+			R.input(s, "Stab", T0 + 0.2, 1, P)
+			local t = T0 + 0.9
+			R.input(s, "Left", t, 2, P)
+			for i = 1, 120 do
+				R.tick(s, T0 + i / 60, P)
+			end
+			return s
+		end
+		local a, b = play(), play()
+		for k, v in a do
+			if typeof(v) ~= "table" then
+				expect.eq(b[k], v, k)
+			end
+		end
+	end)
+
+	local report = table.concat(lines, "\n") .. string.format("\n[SUMMARY] %d passed, %d failed", passed, failed)
+	return { passed = passed, failed = failed, report = report }
+end
+
+return Tests
