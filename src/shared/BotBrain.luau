@@ -1,0 +1,346 @@
+--!strict
+-- Decisions for bot duels: two dummies fighting each other with the real
+-- combat rules. Pure: no Instances, services or clocks. The caller passes
+-- positions, times, Config (P) and a random source (anything with
+-- NextNumber / NextInteger, such as a Random), so tests can drive every
+-- choice. BladesServer owns the side effects: moving the rig, feeding the
+-- chosen inputs through CombatRules and sweeping the blades.
+--
+-- A bot is imperfect on purpose: it notices an attack only after its
+-- reaction time, sometimes does not try to defend, times parries with an
+-- error, aims with a wobble, and has its own style from a personality seed.
+
+local BotBrain = {}
+
+local STRIKES = { "Right", "Left", "Overhead", "Under" }
+BotBrain.Strikes = STRIKES
+
+BotBrain.RootHeight = 3 -- R6: HumanoidRootPart centre above the feet (legs 2 + half a root)
+BotBrain.ArenaRadius = 12 -- bots stay this close to the midpoint of their start spots
+BotBrain.StartGap = 9 -- distance between the two start spots
+BotBrain.MinSeparation = 2.6 -- roots never get closer than this (bodies do not overlap)
+BotBrain.SafeRange = 7.5 -- where a tired bot backs off to (out of reach of a lunge)
+
+export type Rng = { NextNumber: (any) -> number, NextInteger: (any, number, number) -> number }
+
+export type Traits = {
+	reaction: number, -- seconds from an attack starting to the bot noticing it
+	reactionJitter: number,
+	parrySkill: number, -- chance to try a parry against a noticed attack
+	chamberSkill: number, -- chance to try a chamber instead (when free to)
+	timingError: number, -- spread of the defensive timing, seconds
+	feint: number, -- chances of a follow-up on the bot's own attack
+	morph: number,
+	combo: number,
+	stab: number, -- share of stabs among its attacks
+	favourite: string, -- a strike it likes to repeat
+	tempo: number, -- typical idle gap between attacks, seconds
+	riposte: number, -- chance to riposte after a successful parry
+	range: number, -- root-to-root distance it fights at
+	turnRate: number, -- deg/s when not capped by an attack
+	aimError: number, -- degrees of aim wobble
+	lowStamina: number, -- backs off below this...
+	recoverTo: number, -- ...until it has this much again
+	moveSpeed: number, -- studs/s
+	circleSpeed: number, -- studs/s sideways while in range
+	circleDir: number, -- +1 / -1
+}
+
+export type Plan = { input: string, at: number, kind: string }
+
+local function lerp(a: number, b: number, u: number): number
+	return a + (b - a) * u
+end
+
+-- A stable number for a name, so a bot keeps its style between duels.
+function BotBrain.seedOf(name: string): number
+	local h = 5381
+	for i = 1, #name do
+		h = (h * 33 + string.byte(name, i)) % 2147483647
+	end
+	return h
+end
+
+-- The fighter a seed describes; the same seed always gives the same traits.
+function BotBrain.personality(seed: number): Traits
+	local r = Random.new(seed)
+	local function range(lo: number, hi: number): number
+		return lerp(lo, hi, r:NextNumber())
+	end
+	return {
+		reaction = range(0.15, 0.28),
+		reactionJitter = range(0.03, 0.08),
+		parrySkill = range(0.65, 0.85),
+		chamberSkill = range(0.06, 0.14),
+		timingError = range(0.06, 0.14),
+		feint = range(0.12, 0.28),
+		morph = range(0.06, 0.18),
+		combo = range(0.15, 0.35),
+		stab = range(0.15, 0.35),
+		favourite = STRIKES[r:NextInteger(1, #STRIKES)],
+		tempo = range(0.4, 1.2),
+		riposte = range(0.45, 0.85),
+		range = range(4.0, 4.9),
+		turnRate = range(220, 340),
+		aimError = range(3, 10),
+		lowStamina = range(22, 35),
+		recoverTo = range(55, 80),
+		moveSpeed = range(6, 8),
+		circleSpeed = range(0.8, 2.2),
+		circleDir = if r:NextNumber() < 0.5 then -1 else 1,
+	}
+end
+
+-- A round's mood: the personality with its chances and timings nudged by up
+-- to +-amount (relative), so the same pair does not fight every round alike.
+-- Keeps personality()'s guarantees: no perfect parry, chances summing below 1.
+local VARIED = {
+	"reaction",
+	"parrySkill",
+	"chamberSkill",
+	"timingError",
+	"feint",
+	"morph",
+	"combo",
+	"stab",
+	"tempo",
+	"riposte",
+	"aimError",
+}
+function BotBrain.vary(traits: Traits, rng: Rng, amount: number): Traits
+	local t = table.clone(traits) :: any
+	for _, key in VARIED do
+		t[key] = (traits :: any)[key] * (1 + (rng:NextNumber() * 2 - 1) * amount)
+	end
+	t.parrySkill = math.min(t.parrySkill, 0.85)
+	t.chamberSkill = math.min(t.chamberSkill, 0.95 - t.parrySkill)
+	local follow = t.feint + t.morph + t.combo
+	if follow > 0.95 then
+		t.feint, t.morph, t.combo = t.feint * 0.95 / follow, t.morph * 0.95 / follow, t.combo * 0.95 / follow
+	end
+	return t :: Traits
+end
+
+-- Turning -----------------------------------------------------------------------
+
+-- Yaw (radians, as BladesServer's yawOf) of a fighter at `from` looking at `to`.
+function BotBrain.yawToward(from: Vector3, to: Vector3): number
+	local d = to - from
+	return math.atan2(-d.X, -d.Z)
+end
+
+-- Turn rate for this moment: the bot's own, capped while attacking exactly as
+-- a player's camera is (cap = CombatRules.turnCap, nil when not capped).
+function BotBrain.turnRate(own: number, cap: { X: number, Y: number }?): number
+	return if cap then math.min(own, cap.X) else own
+end
+
+-- Yaw after turning toward `want` for dt at no more than rateDeg deg/s.
+function BotBrain.turnStep(yaw: number, want: number, rateDeg: number, dt: number): number
+	local diff = (want - yaw + math.pi) % (2 * math.pi) - math.pi
+	local step = math.rad(math.max(rateDeg, 0)) * math.max(dt, 0)
+	return yaw + math.clamp(diff, -step, step)
+end
+
+-- Movement ------------------------------------------------------------------------
+
+-- Tired-bot hysteresis: true while it should keep away and regenerate.
+function BotBrain.regenMode(regen: boolean, stamina: number, traits: Traits): boolean
+	if regen then
+		return stamina < traits.recoverTo
+	end
+	return stamina < traits.lowStamina
+end
+
+local FLAT = Vector3.new(1, 0, 1)
+-- share of the move speed kept in each phase of the bot's own action (attacks
+-- slow you down, as in Mordhau)
+local PHASE_SPEED = { Windup = 0.45, Release = 0.45, Recovery = 0.6 }
+
+export type SteerContext = {
+	pos: Vector3,
+	opp: Vector3,
+	center: Vector3,
+	radius: number,
+	range: number, -- distance to hold
+	speed: number, -- full move speed
+	circle: number, -- signed sideways speed
+	-- the bot's own phase (Idle / Windup / Release / Recovery) for a simple
+	-- slow-down; nil when the caller scales speed itself (CombatRules.moveStep)
+	phase: string?,
+}
+
+-- Wanted horizontal velocity: close in to `range`, back off when nearer, drift
+-- sideways, and keep off the arena edge.
+function BotBrain.steer(c: SteerContext): Vector3
+	local to = (c.opp - c.pos) * FLAT
+	local d = to.Magnitude
+	local dir = if d > 1e-3 then to / d else Vector3.new(0, 0, -1)
+	local side = Vector3.new(-dir.Z, 0, dir.X)
+	local gap = d - c.range
+	local radial = 0
+	if gap > 0.4 then
+		radial = math.min(1, gap / 1.5)
+	elseif gap < -0.4 then
+		radial = math.max(-1, gap / 1.5)
+	end
+	local v = dir * radial * c.speed + side * c.circle
+	local fromC = (c.pos - c.center) * FLAT
+	local edge = fromC.Magnitude - (c.radius - 2.5)
+	if edge > 0 and fromC.Magnitude > 1e-3 then
+		v -= fromC.Unit * c.speed * math.min(1, edge / 2)
+	end
+	local limit = c.speed * (PHASE_SPEED[c.phase or "Idle"] or 1)
+	if v.Magnitude > limit then
+		v = v.Unit * limit
+	end
+	return v
+end
+
+-- Moves pos by vel for dt on the ground plane (Y is kept), then keeps it at
+-- least minSep from every obstacle and inside the arena. A move that cannot
+-- satisfy both is not made (the bot stays where it was).
+function BotBrain.stepPosition(
+	pos: Vector3,
+	vel: Vector3,
+	dt: number,
+	center: Vector3,
+	radius: number,
+	obstacles: { Vector3 },
+	minSep: number
+): Vector3
+	local p = pos + vel * FLAT * dt
+	for _, o in obstacles do
+		local off = (p - o) * FLAT
+		if off.Magnitude < minSep then
+			local away = if off.Magnitude > 1e-3 then off.Unit else ((pos - o) * FLAT)
+			if away.Magnitude < 1e-3 then
+				away = Vector3.new(1, 0, 0)
+			end
+			p = Vector3.new(o.X, p.Y, o.Z) + away.Unit * minSep
+		end
+	end
+	local fromC = (p - center) * FLAT
+	if fromC.Magnitude > radius then
+		p = Vector3.new(center.X, p.Y, center.Z) + fromC.Unit * radius
+	end
+	for _, o in obstacles do
+		local now = ((p - o) * FLAT).Magnitude
+		local before = ((pos - o) * FLAT).Magnitude
+		if now < minSep - 1e-3 and now < before then
+			return pos
+		end
+	end
+	return Vector3.new(p.X, pos.Y, p.Z)
+end
+
+-- Two start spots `gap` apart on the line between two points, centred on
+-- their midpoint. Returns the midpoint and both spots (ground plane only;
+-- the caller drops them onto the terrain).
+function BotBrain.startSpots(a: Vector3, b: Vector3, gap: number): (Vector3, Vector3, Vector3)
+	local mid = (a + b) / 2
+	local d = (b - a) * FLAT
+	local dir = if d.Magnitude > 1e-3 then d.Unit else Vector3.new(0, 0, -1)
+	return mid, mid - dir * gap / 2, mid + dir * gap / 2
+end
+
+-- Fighting ---------------------------------------------------------------------------
+
+-- When the blade of an attack released at releaseAt is expected to arrive.
+function BotBrain.hitEta(action: string, releaseAt: number, P: any): number
+	local cfg = P.Actions[action]
+	local share = if cfg.kind == "Stab" then 0.3 else 0.55
+	return releaseAt + cfg.release * share
+end
+
+-- A symmetric error in [-spread, spread], peaked at zero.
+local function wobble(rng: Rng, spread: number): number
+	return (rng:NextNumber() + rng:NextNumber() - 1) * spread
+end
+
+export type DefendContext = {
+	t: number, -- now (the moment the bot has noticed the attack)
+	action: string, -- the incoming attack
+	hitAt: number, -- when its blade is expected to arrive
+	free: boolean, -- the bot is idle and may start an attack (a chamber)
+	stamina: number,
+}
+
+-- How the bot answers an attack it has just noticed: a parry, a chamber (the
+-- matching attack started just before the blade arrives), or nothing.
+function BotBrain.defend(c: DefendContext, traits: Traits, rng: Rng, P: any): Plan?
+	if c.free and c.stamina > P.Stamina.FeintCost and rng:NextNumber() < traits.chamberSkill then
+		local at = c.hitAt - 0.15 + wobble(rng, traits.timingError)
+		return { input = c.action, at = math.max(c.t, at), kind = "Chamber" }
+	end
+	if rng:NextNumber() < traits.parrySkill then
+		local at = c.hitAt - 0.25 + wobble(rng, traits.timingError * 1.5)
+		return { input = "Parry", at = math.max(c.t, at), kind = "Parry" }
+	end
+	return nil
+end
+
+-- A planned answer to attack `key` is dropped once the bot has seen that
+-- attack change (feint or morph); until then it still goes ahead, which is
+-- how a feint baits a parry.
+function BotBrain.keepPlan(planKey: string?, currentKey: string?, changedAt: number, reaction: number, t: number): boolean
+	if planKey == nil or planKey == currentKey then
+		return true
+	end
+	return t - changedAt < reaction
+end
+
+export type Follow = { input: string, frac: number?, combo: boolean? }
+
+local function otherKind(action: string, rng: Rng): string
+	if action == "Stab" then
+		return STRIKES[rng:NextInteger(1, #STRIKES)]
+	end
+	return "Stab"
+end
+
+local function pickAttack(traits: Traits, rng: Rng): string
+	if rng:NextNumber() < traits.stab then
+		return "Stab"
+	end
+	if rng:NextNumber() < 0.35 then
+		return traits.favourite
+	end
+	return STRIKES[rng:NextInteger(1, #STRIKES)]
+end
+
+-- The bot's next attack and what it means to do with it: feint it or morph
+-- it at `frac` of the windup, or chain a combo. No tricks on a riposte (the
+-- rules forbid them) or when the stamina would not cover them.
+function BotBrain.chooseAttack(traits: Traits, rng: Rng, riposte: boolean, stamina: number, P: any): (string, Follow?)
+	local action = pickAttack(traits, rng)
+	if riposte then
+		return action, nil
+	end
+	local r = rng:NextNumber()
+	local spare = stamina - P.Stamina.MissCost.Strike
+	if r < traits.feint then
+		if spare > P.Stamina.FeintCost then
+			return action, { input = "Feint", frac = lerp(0.3, 0.75, rng:NextNumber()) }
+		end
+	elseif r < traits.feint + traits.morph then
+		if spare > P.Stamina.MorphCost then
+			return action, { input = otherKind(action, rng), frac = lerp(0.2, 0.6, rng:NextNumber()) }
+		end
+	elseif r < traits.feint + traits.morph + traits.combo then
+		return action, { input = pickAttack(traits, rng), combo = true }
+	end
+	return action, nil
+end
+
+-- Idle gap before the next attack, around the bot's tempo.
+function BotBrain.attackGap(traits: Traits, rng: Rng): number
+	return traits.tempo * lerp(0.5, 1.5, rng:NextNumber())
+end
+
+-- "Dummy2 3 : 1 Dummy3"
+function BotBrain.scoreText(a: string, scoreA: number, scoreB: number, b: string): string
+	return string.format("%s %d : %d %s", a, scoreA, scoreB, b)
+end
+
+return BotBrain

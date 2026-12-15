@@ -1,0 +1,467 @@
+--!nonstrict
+-- Unit tests for ReplicatedStorage.Blades.BotBrain (pure duel decisions).
+-- Runs in Edit mode; requires fresh clones of Config, CombatRules and
+-- BotBrain so an edited module is always the one tested.
+--   local T = require(game.ServerStorage.BladesTests.BotBrain:Clone())
+--   local res = T.run()   -- { passed, failed, report }
+--   print(res.report)
+-- Random choices are driven by a scripted stand-in for Random, so every case
+-- is deterministic.
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Tests = {}
+
+local function load()
+	local src = ReplicatedStorage:WaitForChild("Blades")
+	local holder = Instance.new("Folder")
+	holder.Name = "_BotBrainTest"
+	for _, name in { "Config", "CombatRules", "BotBrain" } do
+		local m = src:FindFirstChild(name)
+		assert(m and m:IsA("ModuleScript"), "missing ReplicatedStorage.Blades." .. name)
+		m:Clone().Parent = holder
+	end
+	local ok, mods = pcall(function()
+		return { P = require(holder.Config), R = require(holder.CombatRules), B = require(holder.BotBrain) }
+	end)
+	holder:Destroy()
+	if not ok then
+		error(mods, 0)
+	end
+	return mods
+end
+
+local function fmt(v)
+	return typeof(v) == "string" and string.format("%q", v) or tostring(v)
+end
+
+local expect = {}
+function expect.eq(a, b, what)
+	if a ~= b then
+		error(string.format("%sexpected %s, got %s", what and (what .. ": ") or "", fmt(b), fmt(a)), 2)
+	end
+end
+function expect.near(a, b, what, tol)
+	tol = tol or 1e-6
+	if typeof(a) ~= "number" or math.abs(a - b) > tol then
+		error(string.format("%sexpected %s (+-%g), got %s", what and (what .. ": ") or "", fmt(b), tol, fmt(a)), 2)
+	end
+end
+function expect.truthy(v, what)
+	if not v then
+		error((what or "value") .. ": expected truthy, got " .. fmt(v), 2)
+	end
+end
+function expect.falsy(v, what)
+	if v then
+		error((what or "value") .. ": expected falsy, got " .. fmt(v), 2)
+	end
+end
+
+-- A stand-in for Random that returns scripted values (then repeats the last).
+local function scripted(numbers, integers)
+	local i, j = 0, 0
+	return {
+		NextNumber = function()
+			i += 1
+			return numbers[math.min(i, #numbers)] or 0.5
+		end,
+		NextInteger = function(_, lo, hi)
+			j += 1
+			local v = integers and integers[math.min(j, #integers)] or lo
+			return math.clamp(v, lo, hi)
+		end,
+	}
+end
+
+function Tests.run()
+	local mods = load()
+	local P, R, B = mods.P, mods.R, mods.B
+	local lines, passed, failed = {}, 0, 0
+
+	local function test(name, fn)
+		local ok, err = pcall(fn)
+		if ok then
+			passed += 1
+			table.insert(lines, "[PASS] " .. name)
+		else
+			failed += 1
+			table.insert(lines, "[FAIL] " .. name .. " | " .. tostring(err))
+		end
+	end
+
+	-- traits with every chance spelled out, so a case controls each roll
+	local function traits(over)
+		local t = B.personality(1)
+		for k, v in over or {} do
+			t[k] = v
+		end
+		return t
+	end
+
+	-- Personality -------------------------------------------------------------------
+
+	-- The same seed always describes the same fighter.
+	test("personality is deterministic per seed", function()
+		local a, b = B.personality(42), B.personality(42)
+		for k, v in a do
+			expect.eq(b[k], v, k)
+		end
+	end)
+
+	-- Different names give different fighters (no mirror matches).
+	test("different names give different personalities", function()
+		local a = B.personality(B.seedOf("Dummy2"))
+		local b = B.personality(B.seedOf("Dummy3"))
+		local differ = 0
+		for k, v in a do
+			if b[k] ~= v then
+				differ += 1
+			end
+		end
+		expect.truthy(differ >= 10, "traits that differ (" .. differ .. ")")
+	end)
+
+	-- Every trait stays in a range that makes a beatable but competent fighter.
+	test("personality traits stay within sane bounds over many seeds", function()
+		for seed = 1, 200 do
+			local t = B.personality(seed)
+			expect.truthy(t.reaction >= 0.1 and t.reaction <= 0.35, "reaction")
+			expect.truthy(t.parrySkill > 0.3 and t.parrySkill < 0.9, "parrySkill (never perfect)")
+			expect.truthy(t.chamberSkill + t.parrySkill < 1, "some attacks always go undefended")
+			expect.truthy(t.feint + t.morph + t.combo < 1, "follow-up chances")
+			expect.truthy(t.range > 3 and t.range < 5.5, "range inside blade reach")
+			expect.truthy(t.lowStamina < t.recoverTo, "stamina hysteresis")
+			expect.truthy(t.lowStamina > P.Stamina.FeintCost, "backs off before stamina is gone")
+			expect.truthy(t.circleDir == 1 or t.circleDir == -1, "circleDir")
+			expect.truthy(table.find(B.Strikes, t.favourite) ~= nil, "favourite is a strike")
+		end
+	end)
+
+	-- A round's mood stays a sane fighter even at the extremes of the nudge.
+	test("vary keeps the personality guarantees", function()
+		for seed = 1, 50 do
+			local base = B.personality(seed)
+			for _, roll in { 0, 1 } do
+				local t = B.vary(base, scripted({ roll }), 0.3)
+				expect.truthy(t.parrySkill <= 0.85, "parry never perfect")
+				expect.truthy(t.parrySkill + t.chamberSkill < 1, "some attacks go undefended")
+				expect.truthy(t.feint + t.morph + t.combo < 1, "follow-up chances")
+				expect.eq(t.range, base.range, "range is not varied")
+				expect.eq(t.favourite, base.favourite, "favourite is kept")
+			end
+		end
+	end)
+
+	-- The nudge is relative and bounded by amount; the base is left alone.
+	test("vary nudges by at most amount and does not touch the base", function()
+		local base = B.personality(3)
+		local before = base.tempo
+		local up = B.vary(base, scripted({ 1 }), 0.2)
+		local none = B.vary(base, scripted({ 0.5 }), 0.2)
+		expect.near(up.tempo, before * 1.2, "tempo +20%")
+		expect.near(none.tempo, before, "no nudge at the middle roll")
+		expect.eq(base.tempo, before, "base unchanged")
+	end)
+
+	-- Turning -----------------------------------------------------------------------
+
+	-- yawToward uses the server's yaw convention (CFrame.Angles(0, yaw, 0) looks at the target).
+	test("yawToward matches CFrame.Angles yaw", function()
+		local from, to = Vector3.new(1, 0, 2), Vector3.new(4, 5, -2)
+		local look = CFrame.Angles(0, B.yawToward(from, to), 0).LookVector
+		local want = ((to - from) * Vector3.new(1, 0, 1)).Unit
+		expect.near(look:Dot(want), 1, "look along the target", 1e-6)
+	end)
+
+	-- A turn never exceeds rate * dt.
+	test("turnStep limits the turn to rate * dt", function()
+		local yaw = B.turnStep(0, math.rad(90), 100, 0.1)
+		expect.near(math.deg(yaw), 10, "turned degrees", 1e-6)
+	end)
+
+	-- A small enough turn lands exactly on the target.
+	test("turnStep reaches a close target", function()
+		expect.near(B.turnStep(0.1, 0.12, 300, 0.1), 0.12, "yaw")
+	end)
+
+	-- Turning goes the short way round across +-180 degrees.
+	test("turnStep takes the short way across the wrap", function()
+		local yaw = B.turnStep(math.rad(170), math.rad(-170), 100, 0.05)
+		expect.near(math.deg(yaw), 175, "short way", 1e-6)
+	end)
+
+	-- While attacking the bot obeys the same cap as a player's camera.
+	test("turnRate is capped by the attack turn cap", function()
+		expect.eq(B.turnRate(330, { X = 254, Y = 178 }), 254, "capped")
+		expect.eq(B.turnRate(200, { X = 254, Y = 178 }), 200, "own rate is lower")
+		expect.eq(B.turnRate(330, nil), 330, "no cap")
+	end)
+
+	-- The cap is the CombatRules one: a bot in its strike windup turns at most TurnCap.Strike.Windup.X.
+	test("bot strike windup turn obeys Config.TurnCap", function()
+		local s = R.new(0, P)
+		R.input(s, "Right", 0, 1, P)
+		local rate = B.turnRate(1000, R.turnCap(s, 0.1, P))
+		local yaw = B.turnStep(0, math.pi, rate, 0.1)
+		expect.near(math.abs(math.deg(yaw)), P.TurnCap.Strike.Windup.X * 0.1, "degrees in 0.1 s", 1e-6)
+	end)
+
+	-- Stamina ---------------------------------------------------------------------------
+
+	-- Below lowStamina the bot backs off and keeps away until recoverTo.
+	test("regenMode has hysteresis between lowStamina and recoverTo", function()
+		local t = traits({ lowStamina = 30, recoverTo = 70 })
+		expect.falsy(B.regenMode(false, 50, t), "fresh at 50")
+		expect.truthy(B.regenMode(false, 29, t), "tired below 30")
+		expect.truthy(B.regenMode(true, 50, t), "still tired at 50")
+		expect.falsy(B.regenMode(true, 70, t), "rested at 70")
+	end)
+
+	-- Movement --------------------------------------------------------------------------
+
+	local center = Vector3.new(0, 0, 0)
+	local function ctx(over)
+		local c = {
+			pos = Vector3.new(0, 0, 0),
+			opp = Vector3.new(0, 0, -10),
+			center = center,
+			radius = 12,
+			range = 4.5,
+			speed = 7,
+			circle = 0,
+			phase = "Idle",
+		}
+		for k, v in over or {} do
+			c[k] = v
+		end
+		return c
+	end
+
+	-- Far away: walk straight at the opponent at full speed.
+	test("steer approaches a distant opponent at full speed", function()
+		local v = B.steer(ctx())
+		expect.near(v.Magnitude, 7, "speed", 1e-4)
+		expect.near(v.Unit:Dot(Vector3.new(0, 0, -1)), 1, "toward", 1e-4)
+	end)
+
+	-- Too close: back off.
+	test("steer backs off when closer than range", function()
+		local v = B.steer(ctx({ opp = Vector3.new(0, 0, -2.5) }))
+		expect.truthy(v:Dot(Vector3.new(0, 0, -1)) < 0, "moving away")
+	end)
+
+	-- At range with no circling: stand.
+	test("steer holds still at range", function()
+		local v = B.steer(ctx({ opp = Vector3.new(0, 0, -4.5) }))
+		expect.near(v.Magnitude, 0, "speed", 1e-6)
+	end)
+
+	-- At range with circling: move sideways only.
+	test("steer circles sideways at range", function()
+		local v = B.steer(ctx({ opp = Vector3.new(0, 0, -4.5), circle = 1.5 }))
+		expect.near(v.Magnitude, 1.5, "speed", 1e-4)
+		expect.near(v:Dot(Vector3.new(0, 0, -1)), 0, "no radial part", 1e-4)
+	end)
+
+	-- Attacking slows the feet.
+	test("steer slows down during an attack", function()
+		local idle = B.steer(ctx()).Magnitude
+		local winding = B.steer(ctx({ phase = "Windup" })).Magnitude
+		expect.truthy(winding < idle * 0.6, "windup speed " .. winding)
+	end)
+
+	-- Near the arena edge the steer pulls back in.
+	test("steer pulls back toward the centre near the edge", function()
+		-- at the edge, opponent further out: the edge pull must win
+		local v = B.steer(ctx({ pos = Vector3.new(11.5, 0, 0), opp = Vector3.new(20, 0, 0) }))
+		expect.truthy(v.X < 0.5, "outward speed " .. v.X)
+	end)
+
+	-- A step never leaves the arena.
+	test("stepPosition stays inside the arena", function()
+		local p = B.stepPosition(Vector3.new(11.9, 5, 0), Vector3.new(10, 0, 0), 0.1, center, 12, {}, 2.6)
+		expect.truthy(((p - center) * Vector3.new(1, 0, 1)).Magnitude <= 12 + 1e-4, "inside")
+		expect.eq(p.Y, 5, "height kept for the caller")
+	end)
+
+	-- A step never brings two fighters closer than minSep.
+	test("stepPosition keeps the separation", function()
+		local o = Vector3.new(0, 3, -3)
+		local p = B.stepPosition(Vector3.new(0, 3, 0), Vector3.new(0, 0, -20), 0.1, center, 12, { o }, 2.6)
+		expect.truthy(((p - o) * Vector3.new(1, 0, 1)).Magnitude >= 2.6 - 1e-4, "separation")
+	end)
+
+	-- Already too close (a teleport): moving away is allowed, closer is not.
+	test("stepPosition lets an overlapping fighter move apart", function()
+		local o = Vector3.new(0, 0, -1)
+		local start = Vector3.new(0, 0, 0)
+		local p = B.stepPosition(start, Vector3.new(0, 0, 5), 0.1, center, 12, { o }, 2.6)
+		expect.truthy(((p - o) * Vector3.new(1, 0, 1)).Magnitude > 1, "not closer")
+	end)
+
+	-- Start spots face each other StartGap apart around the midpoint.
+	test("startSpots are gap apart and centred", function()
+		local mid, a, b = B.startSpots(Vector3.new(0, 0, -12), Vector3.new(0, 0, -16), 9)
+		expect.near((mid - Vector3.new(0, 0, -14)).Magnitude, 0, "midpoint")
+		expect.near((a - b).Magnitude, 9, "gap")
+		expect.near(((a + b) / 2 - mid).Magnitude, 0, "centred")
+	end)
+
+	-- Defence --------------------------------------------------------------------------
+
+	local function threat(over)
+		local c = { t = 10, action = "Right", hitAt = 10.6, free = true, stamina = 100 }
+		for k, v in over or {} do
+			c[k] = v
+		end
+		return c
+	end
+
+	-- A parry is planned so its block window (from the input to parryUntil +
+	-- LateTolerance) covers the expected hit.
+	test("defend plans a parry whose window covers the hit", function()
+		local t = traits({ chamberSkill = 0, parrySkill = 1, timingError = 0.1 })
+		for _, roll in { 0, 0.5, 1 } do
+			local plan = B.defend(threat(), t, scripted({ 0.99, 0, roll, roll }), P)
+			expect.truthy(plan, "plan")
+			expect.eq(plan.input, "Parry", "input")
+			local block = P.Actions.Parry.windup + P.Actions.Parry.release + P.Parry.LateTolerance
+			expect.truthy(plan.at <= 10.6 and plan.at + block >= 10.6, "window covers the hit (at " .. plan.at .. ")")
+		end
+	end)
+
+	-- A failed roll means no defence at all.
+	test("defend sometimes does nothing", function()
+		local t = traits({ chamberSkill = 0.1, parrySkill = 0.6 })
+		local plan = B.defend(threat(), t, scripted({ 0.95, 0.95 }), P)
+		expect.eq(plan, nil, "plan")
+	end)
+
+	-- A chamber answers with the same attack, started so that it begins after
+	-- the incoming one and within Chamber.Window of the hit.
+	test("defend chambers with the matching attack in the chamber window", function()
+		local t = traits({ chamberSkill = 1, timingError = 0.05 })
+		local plan = B.defend(threat({ action = "Overhead" }), t, scripted({ 0, 0.5, 0.5 }), P)
+		expect.eq(plan.kind, "Chamber", "kind")
+		expect.eq(plan.input, "Overhead", "same strike")
+		expect.truthy(10.6 - plan.at <= P.Chamber.Window and plan.at <= 10.6, "begins within the window")
+		-- the matching attack really chambers by the rules
+		expect.truthy(R.chambers("Overhead", plan.input, P), "rules agree")
+	end)
+
+	-- No chamber while busy: a chamber needs a fresh attack.
+	test("defend does not chamber while busy", function()
+		local t = traits({ chamberSkill = 1, parrySkill = 1 })
+		local plan = B.defend(threat({ free = false }), t, scripted({ 0, 0.5, 0.5 }), P)
+		expect.eq(plan.kind, "Parry", "kind")
+	end)
+
+	-- A plan is never scheduled in the past.
+	test("defend never plans before now", function()
+		local t = traits({ chamberSkill = 0, parrySkill = 1 })
+		local plan = B.defend(threat({ t = 10.55 }), t, scripted({ 0.99, 0, 0, 0 }), P)
+		expect.truthy(plan.at >= 10.55, "at " .. plan.at)
+	end)
+
+	-- hitEta lands inside the incoming attack's release.
+	test("hitEta is inside the release window", function()
+		for action, cfg in P.Actions do
+			if cfg.kind ~= "Parry" then
+				local eta = B.hitEta(action, 5, P)
+				expect.truthy(eta > 5 and eta < 5 + cfg.release, action)
+			end
+		end
+	end)
+
+	-- A plan answering an attack that has since changed (feint, morph) still
+	-- goes ahead until the bot notices the change, then is dropped.
+	test("keepPlan: baited until the change is noticed", function()
+		expect.truthy(B.keepPlan("1:Right:0", "1:Right:0", 0, 0.2, 5), "same attack")
+		expect.truthy(B.keepPlan("1:Right:0", nil, 5.0, 0.2, 5.1), "feinted, not noticed yet")
+		expect.falsy(B.keepPlan("1:Right:0", nil, 5.0, 0.2, 5.25), "feint noticed")
+		expect.falsy(B.keepPlan("1:Right:0", "1:Stab:0.1", 5.0, 0.2, 5.3), "morph noticed")
+	end)
+
+	-- Offence ---------------------------------------------------------------------------
+
+	-- A riposte has no follow-up trick (the rules would refuse a feint or morph).
+	test("chooseAttack: no tricks on a riposte", function()
+		local t = traits({ feint = 1, morph = 0, combo = 0 })
+		local action, follow = B.chooseAttack(t, scripted({ 0.9, 0.9, 0 }), true, 100, P)
+		expect.truthy(P.Actions[action] and P.Actions[action].kind ~= "Parry", "an attack")
+		expect.eq(follow, nil, "follow")
+	end)
+
+	-- Feints are planned inside the feint window (before windup - Feint.Cutoff).
+	test("chooseAttack: a feint falls inside the feint window", function()
+		local t = traits({ stab = 0, feint = 1, morph = 0, combo = 0 })
+		local action, follow = B.chooseAttack(t, scripted({ 0.9, 0.9, 0, 1 }, { 1 }), false, 100, P)
+		expect.eq(follow.input, "Feint", "follow")
+		local cfg = P.Actions[action]
+		expect.truthy(cfg.windup * follow.frac < cfg.windup - P.Feint.Cutoff, "inside the window")
+		-- and the rules accept it there
+		local s = R.new(0, P)
+		R.input(s, action, 0, 1, P)
+		expect.eq(R.classify(s, "Feint", cfg.windup * follow.frac, P), "Feint", "rules")
+	end)
+
+	-- A morph switches attack type, inside the morph window.
+	test("chooseAttack: a morph switches kind inside the morph window", function()
+		local t = traits({ stab = 0, feint = 0, morph = 1, combo = 0 })
+		local action, follow = B.chooseAttack(t, scripted({ 0.9, 0.9, 0, 1 }, { 2 }), false, 100, P)
+		expect.truthy(follow and follow.frac, "morph planned")
+		expect.truthy(P.Actions[follow.input].kind ~= P.Actions[action].kind, "other kind")
+		local s = R.new(0, P)
+		R.input(s, action, 0, 1, P)
+		expect.eq(R.classify(s, follow.input, P.Actions[action].windup * follow.frac, P), "Morph", "rules")
+	end)
+
+	-- Without the stamina for it, no feint is planned.
+	test("chooseAttack: no feint without the stamina", function()
+		local t = traits({ feint = 1, morph = 0, combo = 0 })
+		local _, follow = B.chooseAttack(t, scripted({ 0.9, 0.9, 0 }), false, P.Stamina.MissCost.Strike + 5, P)
+		expect.eq(follow, nil, "follow")
+	end)
+
+	-- A combo follow-up is an attack.
+	test("chooseAttack: a combo chains an attack", function()
+		local t = traits({ feint = 0, morph = 0, combo = 1 })
+		local _, follow = B.chooseAttack(t, scripted({ 0.9, 0.9, 0.5, 0.9, 0.9 }), false, 100, P)
+		expect.truthy(follow and follow.combo, "combo")
+		expect.truthy(P.Actions[follow.input] and P.Actions[follow.input].kind ~= "Parry", "attack")
+	end)
+
+	-- Every attack the bot picks is a real attack, and stabs appear at about the stab share.
+	test("chooseAttack picks real attacks with about the stab share", function()
+		local t = traits({ stab = 0.3 })
+		local rng = Random.new(7)
+		local stabs = 0
+		for _ = 1, 2000 do
+			local action = B.chooseAttack(t, rng, false, 100, P)
+			local cfg = P.Actions[action]
+			expect.truthy(cfg and cfg.kind ~= "Parry", "attack " .. tostring(action))
+			if action == "Stab" then
+				stabs += 1
+			end
+		end
+		expect.near(stabs / 2000, 0.3, "stab share", 0.04)
+	end)
+
+	-- The idle gap stays around the tempo.
+	test("attackGap is within half to one and a half tempo", function()
+		local t = traits({ tempo = 1 })
+		expect.near(B.attackGap(t, scripted({ 0 })), 0.5, "min")
+		expect.near(B.attackGap(t, scripted({ 1 })), 1.5, "max")
+	end)
+
+	-- Score text format of the contract.
+	test("scoreText is 'A n : m B'", function()
+		expect.eq(B.scoreText("Dummy2", 3, 1, "Dummy3"), "Dummy2 3 : 1 Dummy3")
+	end)
+
+	local report = table.concat(lines, "\n") .. string.format("\n[SUMMARY] %d passed, %d failed", passed, failed)
+	return { passed = passed, failed = failed, report = report }
+end
+
+return Tests
