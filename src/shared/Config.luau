@@ -137,7 +137,17 @@ Config.Dismember = {
 	Spin = 14, -- rad/s tumble
 	Lifetime = 12, -- seconds a severed limb stays on the ground
 	BleedTime = 6, -- seconds the wound keeps bleeding
-	DummyRestore = 2.5, -- seconds until a dummy grows the limb back
+}
+
+-- A kill drops the body as a ragdoll (BladesRagdoll). A dummy lies down, out
+-- of the fight, then stands up whole (limbs, armour, health, stamina) in one
+-- step; a player's body lies there until the respawn.
+Config.Ragdoll = {
+	DownTime = 3.0, -- seconds a killed dummy lies down before it stands up
+	DuelPause = 2.5, -- bot duel: seconds from a kill to the next round (the loser lies down for it)
+	Push = 8, -- studs/s away from the blow
+	Lift = 3, -- studs/s upward
+	Topple = 3, -- rad/s tipping the body over away from the blow
 }
 
 Config.Flinch = {

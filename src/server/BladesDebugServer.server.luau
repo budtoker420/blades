@@ -24,6 +24,7 @@ local Config = require(Blades:WaitForChild("Config")) :: any
 local SwingMath = require(Blades:WaitForChild("SwingMath")) :: any
 local DebugBus = require(Blades:WaitForChild("DebugBus"))
 local Armor = require(ServerScriptService:WaitForChild("BladesArmor"))
+local Ragdoll = require(ServerScriptService:WaitForChild("BladesRagdoll"))
 
 local swordAsset = ReplicatedStorage:WaitForChild("Assets"):WaitForChild("Longsword")
 local BLADE_BASE = swordAsset:GetAttribute("BladeBase") :: number
@@ -212,6 +213,7 @@ local function isDummy(model: any): boolean
 end
 
 local function heal(dummy: Model)
+	Ragdoll.up(dummy) -- a dummy lying down stands up whole
 	local hum = dummy:FindFirstChildOfClass("Humanoid")
 	if hum then
 		hum.Health = hum.MaxHealth

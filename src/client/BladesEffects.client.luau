@@ -94,7 +94,7 @@ local TONE_NEAR, TONE_FAR, TONE_CUT = 30, 150, -14
 
 -- The body's armour (or cloth) answers a hit this long after the blade lands.
 local REACT_DELAY = 0.05
--- A killed (non-dummy) body is heard landing this long after the blow.
+-- A killed body is heard landing this long after the blow.
 local BODY_FALL_DELAY = 0.6
 -- A cancelled windup is not a feint when its fighter was hurt this recently.
 local FEINT_HURT_GRACE = 0.25
@@ -1364,10 +1364,10 @@ local function playHit(attacker: any, target: any, at: Vector3, kill: boolean, n
 	end
 end
 
--- The body of a real kill landing (dummies reset instead of falling): what
--- falls depends on the armour worn at the moment of the kill.
+-- The body of a kill landing (players and dummies both drop as a ragdoll):
+-- what falls depends on the armour worn at the moment of the kill.
 local function playBodyFall(target: any, at: Vector3)
-	if not isModel(target) or target:GetAttribute("IsDummy") then
+	if not isModel(target) then
 		return
 	end
 	local mat = materialSounds(target)
@@ -1640,8 +1640,8 @@ local AIRBORNE: { [Enum.HumanoidStateType]: boolean } = {
 
 local function onGround(model: Model): boolean
 	local hum = model:FindFirstChildOfClass("Humanoid")
-	if not hum or hum.Health <= 0 then
-		return false
+	if not hum or hum.Health <= 0 or model:GetAttribute("Down") then
+		return false -- dead, or a ragdoll on the ground (BladesRagdoll): no footsteps
 	end
 	return not AIRBORNE[hum:GetState()]
 end

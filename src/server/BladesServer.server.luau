@@ -27,6 +27,7 @@ local BotBrain = require(Blades.BotBrain)
 local DebugBus = require(Blades:WaitForChild("DebugBus")) -- no-op hooks unless BladesDebugServer is on
 local Dismember = require(script.Parent:WaitForChild("BladesDismember"))
 local Armor = require(script.Parent:WaitForChild("BladesArmor"))
+local Ragdoll = require(script.Parent:WaitForChild("BladesRagdoll"))
 local Remotes = Blades:WaitForChild("Remotes")
 local ActionRemote = Remotes.Action :: RemoteEvent
 local HitRemote = Remotes.Hit :: RemoteEvent
@@ -191,6 +192,9 @@ local duelNote: (attacker: Model, target: Model, kind: string, flag: boolean) ->
 local function applyHit(attacker: Model, target: Model, part: BasePart, player: Player?)
 	local info = infoOf(attacker)
 	local s = info.rules
+	if Ragdoll.isDown(target) then
+		return -- a body on the ground: the blade passes through, a plain miss
+	end
 	local hum = alive(target)
 	if not hum then
 		return reject(player, "target dead")
@@ -248,16 +252,21 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 		Dismember.sever(target, zone, cfg.kind, from, Config)
 	end
 	if target:GetAttribute("IsDummy") and lethal then
-		hum.Health = hum.MaxHealth -- dummies reset instead of dying
+		-- a dummy does not die: it drops as a ragdoll, idle and out of the
+		-- fight, and stands up whole after Config.Ragdoll.DownTime (a duel
+		-- holds it down until the round resets it: duelNote, resetBot)
+		tinfo.rules = Rules.new(t, Config)
+		tinfo.plans = {}
+		tinfo.nextAttack = t + Config.Ragdoll.DownTime + 1
+		publish(target, tinfo)
+		Ragdoll.down(target, aRoot.Position, Config, Config.Ragdoll.DownTime)
 		FeedbackRemote:FireAllClients("Kill", attacker, target, damage, part.Position)
 		duelNote(attacker, target, "Kill", outcome.flinched)
-		task.delay(Config.Dismember.DummyRestore, function()
-			if target.Parent then
-				Dismember.restore(target)
-			end
-		end)
 	else
 		hum:TakeDamage(damage)
+		if hum.Health <= 0 then
+			Ragdoll.down(target, aRoot.Position, Config) -- lies there until the respawn
+		end
 		FeedbackRemote:FireAllClients(if lethal then "Kill" else "Hit", attacker, target, damage, part.Position)
 		duelNote(attacker, target, if lethal then "Kill" else "Hit", outcome.flinched)
 	end
@@ -401,6 +410,12 @@ local function onCharacter(character: Model)
 			if infos[character] == info and Rules.onMoveState(info.rules, old.Name, new.Name, now(), Config) then
 				publish(character, info)
 			end
+		end)
+		-- any death drops the body as a ragdoll (a blade kill already did,
+		-- with its push); the respawn takes it away
+		hum.BreakJointsOnDeath = false
+		hum.Died:Connect(function()
+			Ragdoll.down(character, nil, Config)
 		end)
 	end
 	character.Destroying:Connect(function()
@@ -655,7 +670,7 @@ type Duel = {
 	level: string?, -- Config.Dummy.Levels entry the bots fight at (nil: plain personalities)
 }
 
-local DUEL_PAUSE = 1.6 -- seconds from a kill to the next round
+local DUEL_PAUSE = Config.Ragdoll.DuelPause -- seconds from a kill to the next round (the loser lies down for it)
 local duel: Duel? = nil
 
 local groundParams = RaycastParams.new()
@@ -771,6 +786,7 @@ end
 -- Back to the round's start spot with full health and stamina.
 local function resetBot(model: Model, info: Info, t: number)
 	local bot = info.bot :: Bot
+	Ragdoll.up(model) -- a round's loser stands up whole here, then is placed
 	local root = model:FindFirstChild("HumanoidRootPart") :: BasePart?
 	if root then
 		placeRoot(model, root, bot.spot)
@@ -913,6 +929,7 @@ local function endDuel()
 		if info and bot then
 			info.bot = nil
 			if model.Parent then
+				Ragdoll.up(model)
 				model:PivotTo(bot.original)
 				markTeleport(model, t)
 				clearCombat(model, info, t)
@@ -1001,6 +1018,9 @@ duelNote = function(attacker: Model, target: Model, kind: string, flag: boolean)
 			end
 		end
 		return
+	end
+	if kind == "Kill" then
+		Ragdoll.hold(target) -- the loser stays down until the round resets it (resetBot)
 	end
 	if ab then
 		ab.stats.hits += 1
@@ -1447,6 +1467,15 @@ RunService.Heartbeat:Connect(function(dt)
 	local t = now()
 	for _, model in CollectionService:GetTagged("Combatant") do
 		if not model:IsA("Model") or not alive(model) then
+			continue
+		end
+		if Ragdoll.isDown(model) then
+			-- on the ground, out of the fight; a duel bot still runs the round
+			-- pause (duelThink's "Pause" phase), whose reset stands it up
+			local i, d, r = infos[model], duel, model:FindFirstChild("HumanoidRootPart")
+			if i and i.bot and d and d.phase == "Pause" and r and r:IsA("BasePart") then
+				duelThink(model, i, r, t, dt)
+			end
 			continue
 		end
 		local info = infoOf(model)

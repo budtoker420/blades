@@ -594,8 +594,8 @@ local function registerHit(swing: Swing, result: RaycastResult)
 		return
 	end
 	local hum = target:FindFirstChildOfClass("Humanoid")
-	if not hum or hum.Health <= 0 then
-		return
+	if not hum or hum.Health <= 0 or target:GetAttribute("Down") then
+		return -- dead, or a body on the ground (BladesRagdoll): the blade passes through
 	end
 	swing.hit[target] = true
 	fighter.hitAny = true -- a connecting swing costs no miss stamina
@@ -868,9 +868,10 @@ RunService.PreSimulation:Connect(function(dt)
 		held[model] = nil
 		local root = model:FindFirstChild("HumanoidRootPart")
 		local hum = model:FindFirstChildOfClass("Humanoid")
-		if model == player.Character or not root or not root:IsA("BasePart") or (hum and hum.Health <= 0) then
-			-- dead, streamed out or ours: start afresh when it is back, so a
-			-- respawn or stream-in never blends from a stale pose
+		if model == player.Character or not root or not root:IsA("BasePart") or (hum and hum.Health <= 0) or model:GetAttribute("Down") then
+			-- dead, down (a ragdoll: no sword, no pose), streamed out or ours:
+			-- start afresh when it is back, so a respawn, stand-up or stream-in
+			-- never blends from a stale pose
 			memories[model] = nil
 			pitches[model] = nil
 			motions[model] = nil
