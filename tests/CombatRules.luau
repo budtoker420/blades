@@ -148,7 +148,7 @@ function Tests.run()
 		local r = R.input(s, "Feint", t, 1, P)
 		expect.eq(r.kind, "Feint")
 		expect.eq(s.action, nil, "action")
-		expect.near(stam(s, t), P.Stamina.Max - P.Stamina.FeintCost, "stamina")
+		expect.near(stam(s, t), P.Stamina.Max - P.Stamina.AttackCost.Strike - P.Stamina.FeintCost, "stamina")
 		expect.near(s.lockUntil, t + P.Feint.Lockout, "lockout")
 		expect.eq(R.classify(s, "Right", t + P.Feint.Lockout * 0.5, P), "Queued", "attack during lockout")
 		expect.eq(R.classify(s, "Right", t + P.Feint.Lockout + 0.01, P), "Start", "attack after lockout")
@@ -168,7 +168,7 @@ function Tests.run()
 		local t = T0 + A.Right.windup - P.Feint.Cutoff * 0.5
 		expect.eq(R.input(s, "Feint", t, 1, P).kind, "Ignored")
 		expect.eq(s.action, "Right")
-		expect.near(stam(s, t), P.Stamina.Max, "no cost")
+		expect.near(stam(s, t), P.Stamina.Max - P.Stamina.AttackCost.Strike, "no feint cost")
 	end)
 
 	-- No feinting in release.
@@ -193,7 +193,7 @@ function Tests.run()
 		expect.eq(r.kind, "FeintParry")
 		expect.eq(s.action, "Parry")
 		expect.near(s.began, t, "parry start")
-		expect.near(stam(s, t), P.Stamina.Max - P.Stamina.FeintCost, "feint cost")
+		expect.near(stam(s, t), P.Stamina.Max - P.Stamina.AttackCost.Strike - P.Stamina.FeintCost, "feint cost")
 	end)
 
 	-- The server, judging a feint that left the client just before the cutoff,
@@ -230,7 +230,7 @@ function Tests.run()
 		expect.eq(s.action, "Stab")
 		expect.eq(s.seq, 1, "seq kept")
 		expect.near(t - s.start, p * P.Morph.Keep * A.Stab.windup, "time into the stab windup")
-		expect.near(stam(s, t), P.Stamina.Max - P.Stamina.MorphCost, "stamina")
+		expect.near(stam(s, t), P.Stamina.Max - P.Stamina.AttackCost.Strike - P.Stamina.MorphCost, "stamina")
 	end)
 
 	test("morph stab to strike uses the strike named", function()
@@ -285,7 +285,8 @@ function Tests.run()
 		local rEnd = T0 + A.Right.windup + A.Right.release
 		R.input(s, "Stab", rEnd - 0.05, 2, P)
 		R.tick(s, rEnd + 1, P)
-		expect.near(stam(s, rEnd + 0.01), P.Stamina.Max, "no miss cost")
+		-- both attacks were thrown (the chained stab has begun by now), neither missed
+		expect.near(s.stamina, P.Stamina.Max - P.Stamina.AttackCost.Strike - P.Stamina.AttackCost.Stab, "no miss cost")
 		expect.eq(s.chain >= 1, true, "chained")
 	end)
 
@@ -327,7 +328,7 @@ function Tests.run()
 		local s = swinging("Right", T0)
 		local rEnd = T0 + A.Right.windup + A.Right.release
 		R.tick(s, rEnd + 0.01, P)
-		expect.near(stam(s, rEnd + 0.01), P.Stamina.Max - P.Stamina.MissCost.Strike)
+		expect.near(stam(s, rEnd + 0.01), P.Stamina.Max - P.Stamina.AttackCost.Strike - P.Stamina.MissCost.Strike)
 	end)
 
 	test("second miss in one combo costs double", function()
@@ -339,7 +340,7 @@ function Tests.run()
 		R.tick(s, rEnd2 - 0.2, P)
 		R.tick(s, rEnd2 + 0.01, P)
 		local m = P.Stamina.MissCost.Strike
-		expect.near(stam(s, rEnd2 + 0.01), P.Stamina.Max - m - m * P.Stamina.MissStreakMult)
+		expect.near(stam(s, rEnd2 + 0.01), P.Stamina.Max - 2 * P.Stamina.AttackCost.Strike - m - m * P.Stamina.MissStreakMult)
 	end)
 
 	test("a fresh attack resets the miss streak", function()
@@ -360,10 +361,12 @@ function Tests.run()
 		local att = swinging("Right", T0)
 		local rEnd = T0 + A.Right.windup + A.Right.release
 		R.tick(att, rEnd + 0.05, P)
-		expect.near(stam(att, rEnd + 0.05), P.Stamina.Max - P.Stamina.MissCost.Strike, "charged")
+		local thrown = P.Stamina.Max - P.Stamina.AttackCost.Strike
+		expect.near(stam(att, rEnd + 0.05), thrown - P.Stamina.MissCost.Strike, "charged")
 		local out = R.resolveHit(att, fresh(), rEnd + 0.1, false, P)
 		expect.eq(out.kind, "Hit")
-		expect.near(stam(att, rEnd + 0.1), P.Stamina.Max, "refunded")
+		-- the miss cost comes back, and the hit pays HitGain on top
+		expect.near(stam(att, rEnd + 0.1), math.min(P.Stamina.Max, thrown + P.Stamina.HitGain), "refunded")
 	end)
 
 	test("stamina waits RegenDelay, then regenerates at RegenRate up to Max", function()
@@ -372,6 +375,70 @@ function Tests.run()
 		expect.near(stam(s, T0 + P.Stamina.RegenDelay - 0.01), P.Stamina.Max - 30, "during delay")
 		expect.near(stam(s, T0 + P.Stamina.RegenDelay + 1), P.Stamina.Max - 30 + P.Stamina.RegenRate, "1 s of regen")
 		expect.near(stam(s, T0 + 60), P.Stamina.Max, "capped")
+	end)
+
+	-- Stamina economy ---------------------------------------------------------------------------
+
+	test("throwing an attack costs AttackCost at once, a parry nothing", function()
+		local s = swinging("Right", T0)
+		expect.near(stam(s, T0), P.Stamina.Max - P.Stamina.AttackCost.Strike, "strike")
+		s = swinging("Stab", T0)
+		expect.near(stam(s, T0), P.Stamina.Max - P.Stamina.AttackCost.Stab, "stab")
+		local d = fresh()
+		R.input(d, "ParryLeft", T0, 1, P)
+		expect.near(stam(d, T0), P.Stamina.Max, "raising a guard is free")
+	end)
+
+	test("a riposte costs nothing to throw", function()
+		local t = T0 + A.Right.windup + 0.1
+		local att, def = swinging("Right", T0), fresh()
+		R.input(def, "ParryLeft", t - 0.1, 1, P)
+		expect.eq(R.resolveHit(att, def, t, true, P).kind, "Parried", "parried")
+		local after = stam(def, t)
+		expect.eq(R.input(def, "Overhead", t + 0.01, 2, P).kind, "Start", "riposte")
+		expect.truthy(def.riposte, "is a riposte")
+		expect.near(stam(def, t + 0.01), after, "no AttackCost")
+	end)
+
+	test("landing a hit pays HitGain back, capped at Max, and does not restart the regen delay", function()
+		local att = swinging("Right", T0)
+		R.spend(att, T0, 30, P)
+		local t = T0 + A.Right.windup + 0.1
+		local before, regenAt = stam(att, t), att.regenAt
+		expect.eq(R.resolveHit(att, fresh(), t, false, P).kind, "Hit", "hit")
+		expect.near(stam(att, t), before + P.Stamina.HitGain, "gain")
+		expect.eq(att.regenAt, regenAt, "regen delay untouched")
+		att = swinging("Right", T0)
+		R.resolveHit(att, fresh(), t, false, P)
+		expect.near(stam(att, t), P.Stamina.Max, "capped")
+	end)
+
+	-- The budget the numbers are meant to give (Config.Stamina's comment).
+	test("stamina runs out in a fight: the budget holds", function()
+		local S = P.Stamina
+		local parry = S.Drain.Strike - S.ParryNegation
+		local parries = math.ceil(S.Max / parry)
+		expect.truthy(parries >= 6 and parries <= 9, "a pure defender lasts 6 to 9 strikes (" .. parries .. ")")
+		expect.truthy(S.AttackCost.Strike * 2 <= parry, "attacking is at most half as dear as parrying")
+		expect.truthy(S.AttackCost.Strike + S.MissCost.Strike >= parry, "a miss costs at least a parry")
+		expect.truthy(S.HitGain > S.AttackCost.Strike, "a landed hit more than pays for itself")
+		expect.truthy(S.ChamberCost > parry, "a chamber is dearer than a parry")
+		expect.truthy(S.RegenRate * S.RegenDelay < parry * 1.5, "a short breather does not undo a parry and a half")
+		-- driven through the rules: parry strike after strike with no rest
+		local def, t, blocked = fresh(), T0, 0
+		for i = 1, 20 do
+			local att = swinging("Right", t)
+			local hitAt = t + A.Right.windup + 0.1
+			R.tick(def, hitAt - 0.15, P)
+			R.input(def, "ParryLeft", hitAt - 0.1, i, P)
+			local out = R.resolveHit(att, def, hitAt, true, P)
+			if out.disarmed or out.kind ~= "Parried" then
+				break
+			end
+			blocked += 1
+			t = hitAt + 0.75 -- past the parry's recovery, well inside the regen delay
+		end
+		expect.eq(blocked, parries - 1, "disarmed on strike number " .. parries)
 	end)
 
 	-- Named combos (Config.Combos) -----------------------------------------------------------
@@ -994,7 +1061,7 @@ function Tests.run()
 		expect.eq(out.kind, "Chambered")
 		expect.truthy(att.stopped, "attacker stopped")
 		expect.eq(def.action, "Right", "chamberer goes on")
-		expect.near(stam(def, hitAt), P.Stamina.Max - drain, "chamber drain")
+		expect.near(stam(def, hitAt), P.Stamina.Max - P.Stamina.AttackCost.Strike - P.Stamina.ChamberCost, "own attack + chamber cost")
 	end)
 
 	test("stab chambers stab", function()

@@ -154,16 +154,27 @@ Config.Flinch = {
 	Lockout = 0.30, -- no attack this long after being flinched (parry allowed)
 }
 
+-- Stamina is meant to run out: a fight is also a fight over who tires first.
+-- Nothing regenerates while a fighter keeps acting (every spend restarts
+-- RegenDelay), so the numbers below are what an exchange costs outright.
+-- Rough budget from full: a defender who only parries is disarmed by the
+-- eighth strike; an attacker who only swings pays a third of that per
+-- attack, twice over for hitting nothing; landing a hit pays back, and a
+-- riposte is free, so the way out of a stamina hole is to hit back.
+-- Values start from Mordhau's longsword and are tuned by feel.
 Config.Stamina = {
 	Max = 100,
-	RegenDelay = 1.3, -- after any spend (Mordhau patch 10)
-	RegenRate = 15, -- per second (Mordhau's rate was not found; tuned by feel)
-	MissCost = { Strike = 8, Stab = 8 }, -- longsword
+	RegenDelay = 1.6, -- after any spend (Mordhau patch 10: 1.3)
+	RegenRate = 9, -- per second
+	AttackCost = { Strike = 5, Stab = 4 }, -- throwing an attack, landed or not (a riposte is free)
+	HitGain = 10, -- landing a hit gives this back
+	MissCost = { Strike = 9, Stab = 9 }, -- on top of AttackCost, for hitting nothing
 	MissStreakMult = 2, -- consecutive misses in one combo cost double
 	FeintCost = 10,
 	MorphCost = 7,
-	Drain = { Strike = 19, Stab = 19 }, -- what blocking this attack costs...
-	ParryNegation = 13, -- ...minus this (longsword)
+	Drain = { Strike = 24, Stab = 22 }, -- what parrying this attack costs...
+	ParryNegation = 11, -- ...minus this (longsword)
+	ChamberCost = 16, -- chambering an attack costs this instead
 	EasyParryWindow = 0.5, -- a parry this soon after a successful one is free
 	JumpCost = 13,
 	JumpGrace = 0.5, -- no jump is charged this soon after spawning

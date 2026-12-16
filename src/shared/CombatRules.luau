@@ -204,6 +204,11 @@ local function begin(s: State, action: string, now: number, seq: number, P: any,
 	s.missStreak = 0
 	s.queued = nil
 	s.combo = nil
+	-- throwing an attack costs stamina whether or not it lands; a riposte is free
+	local cost = P.Stamina.AttackCost
+	if cfg.kind ~= "Parry" and cost and not riposte then
+		Rules.spend(s, now, cost[cfg.kind] or 0, P)
+	end
 	if cfg.kind == "Parry" then
 		s.parryFrom = now
 		s.parryUntil = now + cfg.windup + cfg.release
@@ -800,7 +805,7 @@ function Rules.resolveHit(att: State, def: State, now: number, covered: boolean,
 		and now - def.began <= P.Chamber.Window
 		and Rules.chambers(att.action :: string, def.action :: string, P)
 	then
-		return block("Chambered", drain + extra)
+		return block("Chambered", (P.Stamina.ChamberCost or drain) + extra)
 	end
 
 	-- hit: interrupts a windup (not a riposte's) or an unfinished parry
@@ -816,6 +821,12 @@ function Rules.resolveHit(att: State, def: State, now: number, covered: boolean,
 		att.missStreak = 0
 	end
 	att.hitAny = true
+	-- landing a hit pays back (without touching the regen delay)
+	local gain = P.Stamina.HitGain or 0
+	if gain > 0 then
+		att.stamina = math.min(P.Stamina.Max, Rules.staminaAt(att, now, P) + gain)
+		att.staminaAt = now
+	end
 	Rules.onHurt(def, now, P)
 	local flinched = false
 	if dcfg and not def.riposte then
