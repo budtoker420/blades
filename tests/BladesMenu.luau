@@ -367,7 +367,7 @@ function Tests.run()
 	test("the viewmodel keeps its size and place on screen from 60 to 130 degrees", function()
 		local ref = O.ViewmodelFov
 		expect.near(O.depthScale(ref), 1, "no change at the reference")
-		local worstAxis, worstHand, worstSeam, seamsSeen, unscaled = 0, 0, 0, 0, {}
+		local worstAxis, worstHand, worstSeam, seamsSeen, unscaled, edge = 0, 0, 0, 0, {}, {}
 		local UP, LOOK = Vector3.new(0, 1, 0), Vector3.new(0, 0, -1)
 		for _, fov in { 60, 70, 80, 85, 100, 130 } do
 			local k = O.depthScale(fov)
@@ -382,12 +382,28 @@ function Tests.run()
 					end
 				end
 				for _, pose in poses do
-					-- the weapon: grip and tip
+					-- the weapon: grip and tip exact; the blade's edges (0.12 studs
+					-- off its axis) only near, as the model is scaled evenly
 					local at, scale = O.squash(pose, k, LOOK)
 					for _, along in { 0, g.tip } do
 						local want = project(pose * Vector3.new(0, 0, -along), ref)
 						local got = project(at * Vector3.new(0, 0, -along * scale), fov)
 						worstAxis = math.max(worstAxis, (want - got).Magnitude)
+					end
+					for _, along in { g.base, (g.base + g.tip) / 2, g.tip } do
+						for _, side in { -0.12, 0.12 } do
+							local lp = Vector3.new(side, 0, -along)
+							local p = pose * lp
+							local seen = project(p, ref)
+							if p.Z < -0.3 and math.abs(seen.X) <= 16 / 9 and math.abs(seen.Y) <= 1 then
+								local e = (project(at * (lp * scale), fov) - seen).Magnitude
+								edge[fov] = edge[fov] or { worst = 0, sum = 0, n = 0, raw = 0 }
+								edge[fov].worst = math.max(edge[fov].worst, e)
+								edge[fov].sum += e
+								edge[fov].raw += (project(p, fov) - seen).Magnitude -- drawn as it is, uncompensated
+								edge[fov].n += 1
+							end
+						end
 					end
 					-- the arms: both ends of every piece, and the fist on the grip
 					local rig = M.viewmodelRig(pose, nil, 0)
@@ -444,6 +460,11 @@ function Tests.run()
 		end
 		expect.truthy(worstAxis < 1e-3, string.format("ends of the blade and arms land on the same pixel (worst %.2g screen heights)", worstAxis))
 		expect.truthy(worstHand < 1e-3, string.format("the fist stays on the grip (worst %.4f screen heights)", worstHand))
+		for _, fov in { 60, 70, 100, 130 } do
+			local e = edge[fov]
+			expect.truthy(e and e.sum < 0.25 * e.raw, string.format("blade edges at %d: %.4f off on average, a quarter or less of the %.4f uncompensated", fov, e and e.sum / e.n or -1, e and e.raw / e.n or -1))
+			table.insert(notes, string.format("blade edges at %d: mean %.4f, worst %.3f half screen heights off (uncompensated mean %.4f; %d points on screen)", fov, e.sum / e.n, e.worst, e.raw / e.n, e.n))
+		end
 		table.insert(notes, string.format("viewmodel at 60..130: axis ends off by %.1g, fist off the grip by %.1g, elbow seam moves by up to %.3f over %d elbows on screen (half screen heights); without it the weapon would be drawn at x%.2f (60), x%.2f (70), x%.2f (100), x%.2f (130) its size", worstAxis, worstHand, worstSeam, seamsSeen, unscaled[60], unscaled[70], unscaled[100], unscaled[130]))
 		-- the weapon model scales about its grip (Model:ScaleTo), as squash needs
 		for _, name in P.WeaponOrder do
