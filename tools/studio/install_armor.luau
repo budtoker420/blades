@@ -1,13 +1,18 @@
--- Run in Edit mode after importing assets/armor/plate.glb and leather.glb
--- (File > Import 3D, into Workspace, any position or scale). Rebuilds
--- ReplicatedStorage.Blades.Armor.<Set>.<Limb> from the imported MeshParts:
--- each limb is a Model whose pivot is the limb's centre, so BladesArmor can
--- pivot it onto the limb and weld. Safe to run again. The imported models in
+-- Run in Edit mode after importing assets/armor/plate.glb, leather.glb and
+-- hunter.glb (File > Import 3D, into Workspace, any position or scale).
+-- Rebuilds ReplicatedStorage.Blades.Armor.<Set>.<Limb> from the imported
+-- MeshParts: each limb is a Model whose pivot is the limb's centre, so
+-- BladesArmor can pivot it onto the limb and weld. Safe to run again. A set
+-- with no imported parts in Workspace keeps what is already installed, so one
+-- set can be re-imported on its own; set ONLY below to rebuild just some sets
+-- while the others' imports are still in Workspace. The imported models in
 -- Workspace are left alone; delete them once this reports success.
 -- PIECES is generated from assets/armor/manifest.json (tools/blender/build_armor.py):
 -- after a build, run `python tools/blender/gen_install.py` from the repo root to
--- rewrite it, then re-import both .glb files and run this again.
+-- rewrite it, then re-import the rebuilt .glb files and run this again.
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local ONLY = nil -- e.g. { Hunter = true }: rebuild just these sets
 
 local PIECES = {
 	{ set = "Plate", name = "Plate_Head_Brass", limb = "Head", material = "Metal", color = {176, 138, 62}, offset = {0.0, 0.059, -0.0066}, size = {1.578, 0.7235, 1.5267} },
@@ -69,6 +74,34 @@ local PIECES = {
 	{ set = "Leather", name = "Leather_Torso_Red", limb = "Torso", material = "Fabric", color = {128, 22, 24}, offset = {0.0, -0.1554, -0.0379}, size = {2.1631, 2.5415, 1.5333} },
 	{ set = "Leather", name = "Leather_Torso_Steel", limb = "Torso", material = "Metal", color = {176, 181, 189}, offset = {0.0, -0.1596, -0.0471}, size = {2.1648, 2.1704, 1.5245} },
 	{ set = "Leather", name = "Leather_Torso_Strap", limb = "Torso", material = "Leather", color = {70, 44, 26}, offset = {0.0, -0.63, -0.0}, size = {2.12, 0.26, 1.27} },
+	{ set = "Hunter", name = "Hunter_Head_Cowl", limb = "Head", material = "Fabric", color = {62, 96, 138}, offset = {0.0007, -0.29, 0.0007}, size = {1.4767, 0.58, 1.5385} },
+	{ set = "Hunter", name = "Hunter_Head_CowlShade", limb = "Head", material = "Fabric", color = {40, 66, 100}, offset = {0.0007, -0.1652, 0.0003}, size = {1.4523, 0.3373, 1.5141} },
+	{ set = "Hunter", name = "Hunter_LeftArm_Cowl", limb = "Left Arm", material = "Fabric", color = {62, 96, 138}, offset = {-0.08, 0.7169, -0.0}, size = {1.22, 0.7679, 1.3402} },
+	{ set = "Hunter", name = "Hunter_LeftArm_CowlShade", limb = "Left Arm", material = "Fabric", color = {40, 66, 100}, offset = {-0.0285, 0.7185, -0.0}, size = {1.0573, 0.7841, 1.3683} },
+	{ set = "Hunter", name = "Hunter_LeftArm_Leather", limb = "Left Arm", material = "Leather", color = {30, 27, 28}, offset = {-0.0, -0.6137, -0.0}, size = {1.22, 0.6426, 1.22} },
+	{ set = "Hunter", name = "Hunter_LeftArm_Steel", limb = "Left Arm", material = "Metal", color = {176, 181, 189}, offset = {0.0, -0.6162, -0.0}, size = {1.2578, 0.6274, 1.2578} },
+	{ set = "Hunter", name = "Hunter_LeftLeg_Boot", limb = "Left Leg", material = "Leather", color = {128, 104, 70}, offset = {0.0, -0.6225, -0.115}, size = {1.3, 0.815, 1.53} },
+	{ set = "Hunter", name = "Hunter_LeftLeg_Buckskin", limb = "Left Leg", material = "Leather", color = {164, 120, 72}, offset = {-0.5962, -0.7, -0.0}, size = {0.0425, 0.3386, 0.2459} },
+	{ set = "Hunter", name = "Hunter_LeftLeg_Hose", limb = "Left Leg", material = "Fabric", color = {100, 72, 48}, offset = {-0.0, 0.365, -0.0}, size = {1.11, 1.33, 1.11} },
+	{ set = "Hunter", name = "Hunter_LeftLeg_HoseBand", limb = "Left Leg", material = "Fabric", color = {158, 130, 92}, offset = {-0.0, 0.39, -0.0}, size = {1.138, 1.105, 1.138} },
+	{ set = "Hunter", name = "Hunter_LeftLeg_Strap", limb = "Left Leg", material = "Leather", color = {70, 44, 26}, offset = {0.0, -0.6865, -0.0}, size = {1.2818, 0.5763, 1.2818} },
+	{ set = "Hunter", name = "Hunter_RightArm_Cowl", limb = "Right Arm", material = "Fabric", color = {62, 96, 138}, offset = {0.08, 0.7169, -0.0}, size = {1.22, 0.7679, 1.3402} },
+	{ set = "Hunter", name = "Hunter_RightArm_CowlShade", limb = "Right Arm", material = "Fabric", color = {40, 66, 100}, offset = {0.0285, 0.7185, -0.0}, size = {1.0573, 0.7841, 1.3683} },
+	{ set = "Hunter", name = "Hunter_RightArm_Leather", limb = "Right Arm", material = "Leather", color = {30, 27, 28}, offset = {0.0, -0.6137, -0.0}, size = {1.22, 0.6426, 1.22} },
+	{ set = "Hunter", name = "Hunter_RightArm_Steel", limb = "Right Arm", material = "Metal", color = {176, 181, 189}, offset = {0.0, -0.6162, -0.0}, size = {1.2578, 0.6274, 1.2578} },
+	{ set = "Hunter", name = "Hunter_RightLeg_Boot", limb = "Right Leg", material = "Leather", color = {128, 104, 70}, offset = {0.0, -0.6225, -0.115}, size = {1.3, 0.815, 1.53} },
+	{ set = "Hunter", name = "Hunter_RightLeg_Buckskin", limb = "Right Leg", material = "Leather", color = {164, 120, 72}, offset = {0.5962, -0.7, -0.0}, size = {0.0425, 0.3386, 0.2459} },
+	{ set = "Hunter", name = "Hunter_RightLeg_Hose", limb = "Right Leg", material = "Fabric", color = {100, 72, 48}, offset = {0.0, 0.365, -0.0}, size = {1.11, 1.33, 1.11} },
+	{ set = "Hunter", name = "Hunter_RightLeg_HoseBand", limb = "Right Leg", material = "Fabric", color = {158, 130, 92}, offset = {0.0, 0.39, -0.0}, size = {1.138, 1.105, 1.138} },
+	{ set = "Hunter", name = "Hunter_RightLeg_Strap", limb = "Right Leg", material = "Leather", color = {70, 44, 26}, offset = {0.0, -0.6865, -0.0}, size = {1.2818, 0.5763, 1.2818} },
+	{ set = "Hunter", name = "Hunter_Torso_Buckskin", limb = "Torso", material = "Leather", color = {164, 120, 72}, offset = {0.3856, -0.3832, -0.8786}, size = {1.0289, 2.1136, 0.3829} },
+	{ set = "Hunter", name = "Hunter_Torso_Cowl", limb = "Torso", material = "Fabric", color = {62, 96, 138}, offset = {0.0093, 0.7446, -0.0}, size = {2.0317, 1.0908, 1.66} },
+	{ set = "Hunter", name = "Hunter_Torso_CowlShade", limb = "Torso", material = "Fabric", color = {40, 66, 100}, offset = {-0.0012, 0.7468, -0.0}, size = {2.0495, 1.0936, 1.6824} },
+	{ set = "Hunter", name = "Hunter_Torso_Hide", limb = "Torso", material = "Leather", color = {38, 28, 22}, offset = {0.0, 0.0167, -0.0375}, size = {2.24, 1.5734, 1.405} },
+	{ set = "Hunter", name = "Hunter_Torso_Pelt", limb = "Torso", material = "Fabric", color = {46, 43, 42}, offset = {0.0061, -0.2146, -0.0064}, size = {2.4189, 2.6092, 1.5349} },
+	{ set = "Hunter", name = "Hunter_Torso_PeltLight", limb = "Torso", material = "Fabric", color = {126, 120, 112}, offset = {0.0004, -0.5514, -0.0033}, size = {2.422, 1.7395, 1.5344} },
+	{ set = "Hunter", name = "Hunter_Torso_Steel", limb = "Torso", material = "Metal", color = {176, 181, 189}, offset = {0.1531, -0.3557, -0.1922}, size = {0.9637, 1.6785, 1.8356} },
+	{ set = "Hunter", name = "Hunter_Torso_Strap", limb = "Torso", material = "Leather", color = {70, 44, 26}, offset = {0.0, -0.1565, -0.195}, size = {2.22, 2.0871, 1.8101} },
 }
 
 local LIMB = {
@@ -94,16 +127,18 @@ end
 
 local report, missing = {}, {}
 local root = ReplicatedStorage.Blades:FindFirstChild("Armor")
-if root then
-	root:Destroy()
+if not root then
+	root = Instance.new("Folder")
+	root.Name = "Armor"
+	root.Parent = ReplicatedStorage.Blades
 end
-root = Instance.new("Folder")
-root.Name = "Armor"
 
 local sets = {}
 for _, piece in PIECES do
-	sets[piece.set] = sets[piece.set] or {}
-	table.insert(sets[piece.set], piece)
+	if not ONLY or ONLY[piece.set] then
+		sets[piece.set] = sets[piece.set] or {}
+		table.insert(sets[piece.set], piece)
+	end
 end
 
 for setName, pieces in sets do
@@ -115,7 +150,7 @@ for setName, pieces in sets do
 		end
 	end
 	if not anchor then
-		table.insert(missing, setName .. " (no imported parts found)")
+		table.insert(missing, setName .. " (no imported parts found" .. (if root:FindFirstChild(setName) then "; installed set kept)" else ")"))
 		continue
 	end
 	local want = Vector3.new(table.unpack(anchorPiece.size))
@@ -189,10 +224,13 @@ for setName, pieces in sets do
 	for name, limb in limbs do
 		limb.WorldPivot = CFrame.new(LIMB[name])
 	end
+	local old = root:FindFirstChild(setName)
+	if old then
+		old:Destroy()
+	end
 	folder.Parent = root
 	table.insert(report, string.format("%s: %d/%d parts, import scale x%.3f, half turn %s, worst mismatch %.3f (want < 0.05)", setName, count, #pieces, scale, tostring(flip), worst))
 end
-root.Parent = ReplicatedStorage.Blades
 game:GetService("ChangeHistoryService"):SetWaypoint("Install armour sets")
 if #missing > 0 then
 	table.insert(report, "MISSING: " .. table.concat(missing, ", "))

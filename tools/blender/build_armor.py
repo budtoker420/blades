@@ -1,7 +1,11 @@
-"""Builds the plate and leather armour sets for the R6 avatar and exports them.
+"""Builds the plate, leather and hunter armour sets for the R6 avatar and exports them.
 
 Run headless:
-    blender --background --factory-startup --python tools/blender/build_armor.py -- <out_dir> [--no-render]
+    blender --background --factory-startup --python tools/blender/build_armor.py -- <out_dir> [--no-render] [--only=Hunter]
+
+--only=<Set>[,<Set>] builds just those sets: their .glb files, their entries in
+manifest.json (the other sets' entries are kept) and renders named
+<set>_front.png and so on.
 
 Units are studs (1 Blender unit = 1 stud). The figure stands at rest with the
 Torso centre at the origin, +Z up, facing +Y, its right arm at +X; glTF's
@@ -24,6 +28,7 @@ wrap a body box are held down by `cover` so the box's edges stay inside.
 import json
 import math
 import os
+import random
 import sys
 
 import bmesh
@@ -51,8 +56,17 @@ MATERIALS = {
     "Red": ((128, 22, 24), 0.0, 0.85, "Fabric"),
     "Patch": ((98, 98, 104), 0.0, 0.9, "Fabric"),
     "Fur": ((52, 48, 46), 0.0, 1.0, "Fabric"),
+    "Pelt": ((46, 43, 42), 0.0, 1.0, "Fabric"),
+    "PeltLight": ((126, 120, 112), 0.0, 1.0, "Fabric"),
+    "Cowl": ((62, 96, 138), 0.0, 0.9, "Fabric"),
+    "CowlShade": ((40, 66, 100), 0.0, 0.9, "Fabric"),
+    "Hide": ((38, 28, 22), 0.0, 0.6, "Leather"),
+    "Buckskin": ((164, 120, 72), 0.0, 0.7, "Leather"),
+    "Boot": ((128, 104, 70), 0.0, 0.7, "Leather"),
+    "Hose": ((100, 72, 48), 0.0, 0.9, "Fabric"),
+    "HoseBand": ((158, 130, 92), 0.0, 0.9, "Fabric"),
 }
-FLAT_SHADED = {"Mail", "Fur"}
+FLAT_SHADED = {"Mail", "Fur", "Pelt", "PeltLight"}
 
 X_AXES = Matrix(((0, 0, 1), (1, 0, 0), (0, 1, 0)))  # tube runs along world X; theta 0 = front, 90 = up
 Y_AXES = Matrix(((0, 1, 0), (0, 0, 1), (1, 0, 0)))  # tube runs along world Y; theta 0 = up, 90 = +X
@@ -313,9 +327,13 @@ class Tube:
                 out.append([(0, 0.0), (45, a), (90, 90.0)])
         return out
 
-    def shell(self, tgt, th0=0.0, th1=360.0, nth=28, nz=8, thick=0.0, cap_lo=False, cap_hi=False):
+    def shell(self, tgt, th0=0.0, th1=360.0, nth=28, nz=8, thick=0.0, cap_lo=False, cap_hi=False, zr=None):
+        """zr=(z0, z1) builds only that stretch of the tube."""
         closed = th1 - th0 >= 359.999
         count = nth if closed else nth + 1
+        zs = self.rings(nz)
+        if zr:
+            zs = [zr[0]] + [z for z in zs if zr[0] + 0.012 < z < zr[1] - 0.012] + [zr[1]]
         if closed and self.cover and not self.ell and nth % 8 == 0:
             # put vertices on every corner arc (start, middle, end), ring by
             # ring, so no chord cuts across a corner the cover keeps outside
@@ -329,7 +347,7 @@ class Tube:
                 return 90.0
 
             rows = []
-            for z in self.rings(nz):
+            for z in zs:
                 kn = self.corner_knots(z, step)
                 ths = []
                 for i in range(count):
@@ -347,7 +365,7 @@ class Tube:
                     ths.append(th)
                 rows.append([self.pt(th0 + th, z) for th in ths])
         else:
-            rows = [[self.pt(th0 + (th1 - th0) * i / nth, z) for i in range(count)] for z in self.rings(nz)]
+            rows = [[self.pt(th0 + (th1 - th0) * i / nth, z) for i in range(count)] for z in zs]
         add_grid(tgt, rows, closed, thick, cap_lo, cap_hi)
 
     def band(self, tgt, z, width, height, th0=0.0, th1=360.0, step=8.0, **kw):
@@ -774,9 +792,215 @@ def leather_leg():
     fur.shell((L, "Fur"), nth=28, nz=6, thick=0.06)
 
 
+# =========================================================================
+# HUNTER: a second leather set, same protection, after the reference (bare
+# head and arms, a blue cowl over the shoulders and up round the chin, a
+# long shaggy pelt vest laced down the front, wide belt with a double-ring
+# buckle, baldric and satchel, studded bracers, wrapped hose, tall boots)
+# =========================================================================
+def vest_stations(g=0.0):
+    return [
+        S(-1.50, 1.17 + g, 0.745 + g, 0.725 + g, r=0.28),
+        S(-1.25, 1.145 + g, 0.715 + g, 0.695 + g, r=0.26),
+        S(-1.00, 1.12 + g, 0.68 + g, 0.665 + g, r=0.24),
+        S(-0.80, 1.06 + g, 0.615 + g, 0.60 + g, r=0.22),
+        S(-0.50, 1.06 + g, 0.615 + g, 0.60 + g, r=0.22),
+        S(-0.20, 1.06 + g, 0.635 + g, 0.61 + g, r=0.24),
+        S(0.40, 1.06 + g, 0.65 + g, 0.62 + g, r=0.26, bulge=0.02),
+        S(0.90, 1.06 + g, 0.63 + g, 0.61 + g, r=0.2),
+        S(1.00, 1.055 + g, 0.60 + g, 0.60 + g, r=0.12),
+        S(1.05, 1.02 + g, 0.57 + g, 0.57 + g, r=0.12),
+        S(1.09, 0.72 + g, 0.50 + g, r=0.24),
+    ]
+
+
+def pelt_amp(z):
+    """How shaggy the pelt is at height z: flat under the belt and the cowl."""
+    a = 1.0
+    if -0.86 < z < -0.44:
+        a = 0.15
+    elif -0.96 < z <= -0.86:
+        a = 0.15 + 0.85 * (-0.86 - z) / 0.10
+    elif -0.44 <= z < -0.34:
+        a = 0.15 + 0.85 * (z + 0.44) / 0.10
+    if z > 0.15:
+        a = min(a, max(0.2, 1.0 - (z - 0.15) / 0.2 * 0.8))
+    return a
+
+
+def pelt_warp(v, th):
+    """Rows of tufts, each standing out furthest at its lower end; ragged hem."""
+    a = math.radians(th)
+    t = ((-v.z + 0.045 * math.sin(a * 9)) / 0.17) % 1.0
+    d = 0.045 * t - 0.012 + 0.012 * math.sin(a * 17 + v.z * 29) + 0.008 * math.sin(a * 31 - v.z * 53)
+    d *= pelt_amp(v.z)
+    r = math.hypot(v.x, v.y) or 1.0
+    v.x += v.x / r * d
+    v.y += v.y / r * d
+    if v.z < -1.38:
+        v.z += 0.08 * abs(math.sin(a * 14)) * min(1.0, (-1.38 - v.z) / 0.1)
+    return v
+
+
+def hunter_head():
+    L = "Head"
+
+    def wound(v, th):  # the wrap sits higher over the chin than at the nape
+        if v.z > 1.0 and v.y < 0:
+            v.z -= (v.z - 1.0) * 0.45 * min(1.0, -v.y / 0.5)
+        return v
+    wrap = Tube([S(0.92, 0.66, 0.68), S(1.05, 0.71, 0.74), S(1.20, 0.72, 0.75), S(1.36, 0.71, 0.74), S(1.50, 0.675, 0.70)],
+                ell=True, warp=wound)
+    wrap.shell((L, "Cowl"), nth=28, nz=8, thick=0.04)
+    for z in (1.33, 1.41):
+        wrap.band((L, "CowlShade"), z, 0.025, 0.012)
+    wrap.band((L, "Cowl"), 1.37, 0.07, 0.028, taper=0.5)  # a roll of cloth between the creases
+    wrap.band((L, "CowlShade"), 1.485, 0.04, 0.014)
+
+
+def hunter_torso():
+    L = "Torso"
+    vest = Tube(vest_stations(), warp=pelt_warp, cover=(1.0, 0.5, 0.05, -1.0, 1.0))
+    vest.shell((L, "Pelt"), nth=48, nz=40, cap_hi=True, zr=(-1.0, 1.09))  # closed at the neck: under the head and cowl
+    vest.shell((L, "Pelt"), nth=48, nz=40, thick=0.04, zr=(-1.5, -1.0))  # the skirt, hanging free of the legs
+    Tube([S(-1.032, 1.02, 0.56, r=0.16), S(-1.02, 1.02, 0.56, r=0.16)], linear=True,
+         cover=(1.0, 0.5, 0.012, -1.1, -0.9)).shell((L, "Pelt"), nth=32, nz=1, cap_lo=True)  # lid under the torso
+    # floor from the torso out to the skirt: no looking up between them at the bare waist
+    Tube([S(-1.02, 1.0, 0.52, r=0.05), S(-1.0, 1.10, 0.67, 0.655, r=0.24)], linear=True).shell((L, "Pelt"), nth=32, nz=1, thick=0.02)
+    over = Tube(vest_stations(0.04))  # smooth, just clear of the pelt: what lies over it follows this
+
+    # lighter tufts through the pelt, kept off the lacing, the belt and the satchel
+    rnd = random.Random(11)
+    made = 0
+    while made < 130:
+        th, z = rnd.uniform(0, 360), rnd.uniform(-1.26, 0.34)
+        if -0.84 < z < -0.30 or (abs(th - 90) < 19 and z > -0.5) or (abs(th - 52) < 26 and z < -0.7):
+            continue
+        ln = rnd.uniform(0.13, 0.20)
+        vest.line((L, "PeltLight"), [(th, z), (th + rnd.uniform(-3, 3), z - ln)], rnd.uniform(0.06, 0.09), 0.03,
+                  sink=0.02, taper=0.4, heights=lambda t: 0.35 + 0.65 * t)
+        made += 1
+
+    # laced front: a dark leather panel from the belt up under the cowl
+    over.line((L, "Hide"), [(90, -0.50), (90, 0.80)], 0.36, 0.03, sink=0.03)
+    for side in (-1, 1):
+        over.line((L, "Strap"), [(90 + side * 14, -0.50), (90 + side * 14, 0.80)], 0.045, 0.04, sink=0.02)
+    zs = span(-0.44, 0.66, 8)
+    for z0, z1 in zip(zs, zs[1:]):
+        for side in (-1, 1):
+            over.line((L, "Buckskin"), [(90 - side * 10, z0), (90 + side * 10, z1)], 0.026, 0.046, sink=-0.03, taper=0.6)
+
+    # baldric: left shoulder to right hip, front and back, tucked under the belt
+    for hy, flip in ((0.67, 1), (0.65, -1)):
+        path = [(math.degrees(math.atan2(flip * hy, x)) % 360, z) for x, z in zip(span(-0.62, 0.52, 8), span(0.84, -0.50, 8))]
+        over.line((L, "Strap"), path, 0.14, 0.05, sink=-0.01, taper=0.85)
+        for k in (2, 3, 4, 5):
+            p, n = over.frame(*path[k])
+            dome((L, "Steel"), p + n * 0.045, n, 0.026)
+
+    belt = Tube([S(-0.78, 1.11, 0.67, 0.655, r=0.24), S(-0.52, 1.11, 0.67, 0.655, r=0.24)], linear=True)
+    belt.shell((L, "Strap"), nth=36, nz=1, thick=0.035)
+    for z in (-0.755, -0.545):
+        belt.band((L, "Hide"), z, 0.03, 0.01)
+    # double-ring buckle
+    front = Vector((0, 1, 0))
+    for cx in (-0.10, 0.10):
+        ring = [(Vector((cx + 0.10 * math.cos(2 * math.pi * k / 14), 0.67, -0.65 + 0.15 * math.sin(2 * math.pi * k / 14))), front)
+                for k in range(14)]
+        strip((L, "Steel"), ring, 0.05, 0.045, sink=0.005, taper=0.6, closed=True)
+    strip((L, "Steel"), [(Vector((-0.2, 0.67, -0.65)), front), (Vector((0.03, 0.67, -0.65)), front)], 0.03, 0.06, sink=0.0, taper=0.6)
+
+    # satchel on the right hip, hung from the belt
+    o = (0.60, 0.925, 0)
+    bag = Tube([S(-1.44, 0.25, 0.10, r=0.08), S(-1.36, 0.29, 0.125, r=0.1), S(-0.96, 0.28, 0.125, r=0.1), S(-0.87, 0.25, 0.10, r=0.08)], o)
+    bag.shell((L, "Buckskin"), nth=20, nz=6, cap_lo=True, cap_hi=True)
+    flap = Tube([S(-1.16, 0.30, 0.145, r=0.1), S(-0.98, 0.295, 0.14, r=0.1), S(-0.86, 0.26, 0.115, r=0.09)], o)
+    flap.shell((L, "Buckskin"), -4, 184, nth=14, nz=4, thick=0.02, cap_hi=True)
+    flap.band((L, "Strap"), -1.145, 0.045, 0.012, -3, 183)
+    flap.line((L, "Strap"), [(90, -1.20), (90, -0.95)], 0.07, 0.016, sink=0.03)
+    p, n = flap.frame(90, -1.16)
+    dome((L, "Steel"), p + n * 0.012, n, 0.035, sides=8)
+    for x in (0.44, 0.76):
+        strip((L, "Strap"), [(Vector((x, 0.675, -0.56)), front), (Vector((x, 0.72, -0.74)), front), (Vector((x, 0.80, -0.93)), front)],
+              0.07, 0.03, sink=0.0, taper=0.85)
+
+    # cowl: the middle of the mantle (the shoulders' share rides on the arms),
+    # rolled up round the neck outside the head's wrap
+    def drape(v, th):
+        if v.z < 0.95:
+            f = min(1.0, (0.95 - v.z) / 0.75)
+            k = 1.0 + 0.022 * f * math.sin(math.radians(th) * 7 + 1.3)  # folds, deeper toward the hem
+            v.x *= k
+            v.y *= k
+            if v.y > 0:  # hem hangs lowest left of centre, rising to the shoulders
+                lift = 0.42 * min(1.0, abs(v.x + 0.22) / 1.1) ** 1.4
+            else:
+                lift = 0.36 * min(1.0, abs(v.x)) ** 2
+            v.z += f * f * lift
+        return v
+    mantle = Tube([
+        S(0.20, 0.985, 0.80, 0.76, r=0.16), S(0.80, 0.985, 0.785, 0.75, r=0.16), S(1.00, 0.985, 0.76, 0.73, r=0.2),
+        S(1.09, 0.95, 0.77, 0.75, r=0.5), S(1.17, 0.88, 0.80, 0.80, r=0.8), S(1.24, 0.85, 0.83, 0.83, r=0.85),
+        S(1.29, 0.82, 0.82, 0.82, r=0.82),
+    ], warp=drape)
+    mantle.shell((L, "Cowl"), nth=40, nz=12, thick=0.045)
+    mantle.band((L, "CowlShade"), 0.225, 0.05, 0.014)
+    mantle.band((L, "CowlShade"), 1.275, 0.035, 0.014)
+    mantle.band((L, "CowlShade"), 1.11, 0.03, 0.012)
+    for th, d in ((60, 6), (78, -4), (104, 5), (124, -6), (236, 5), (262, -4), (284, 4), (306, -5)):
+        mantle.line((L, "CowlShade"), [(th, 1.04), (th + d, 0.36)], 0.03, 0.012)
+
+
+def hunter_arm():
+    L = "Right Arm"
+    o = (1.5, 0, 0)
+    # the cowl's shoulder: a cap over the arm's top that turns with the arm
+    cap = Tube([S(0.97, 0.665, 0.60, r=0.3), S(1.55, 0.67, 0.60, r=0.3), S(1.95, 0.66, 0.59, r=0.3), S(2.08, 0.62, 0.54, r=0.3),
+                S(2.15, 0.50, 0.40, r=0.28), S(2.19, 0.30, 0.22, r=0.2)], (0, 0, 0.5), X_AXES)
+    cap.shell((L, "Cowl"), -14, 194, nth=24, nz=10, thick=0.04, cap_hi=True)
+    for th in (-12.5, 192.5):
+        cap.line((L, "CowlShade"), [(th, 1.0), (th, 2.05)], 0.05, 0.014)
+    cap.band((L, "CowlShade"), 1.5, 0.025, 0.01, 20, 160)  # one soft fold over the top
+
+    bracer = Tube([S(-0.93, 0.575), S(-0.45, 0.585, r=0.22), S(-0.30, 0.61, r=0.24)], o)
+    bracer.shell((L, "Leather"), nth=24, nz=6, thick=0.035)
+    # lining at both ends, from the arm out to the leather: no looking inside
+    Tube([S(-0.305, 0.512, r=0.03), S(-0.295, 0.60, r=0.22)], o, linear=True, cover=LIMB_COVER).shell((L, "Leather"), nth=24, nz=1)
+    Tube([S(-0.935, 0.57, r=0.2), S(-0.925, 0.512, r=0.03)], o, linear=True, cover=LIMB_COVER).shell((L, "Leather"), nth=24, nz=1)
+    bracer.band((L, "Steel"), -0.90, 0.06, 0.02)
+    bracer.band((L, "Steel"), -0.335, 0.06, 0.02)
+    for z, off in ((-0.47, 0), (-0.62, 22.5), (-0.77, 0)):
+        bracer.rivets((L, "Steel"), z, [off + a for a in span(0, 315, 8)], r=0.034, h=0.045)
+
+
+def hunter_leg():
+    L = "Right Leg"
+    o = (0.5, 0, 0)
+    hose = Tube([S(-2.30, 0.555, r=0.14), S(-0.97, 0.555, r=0.14)], o, linear=True, cover=LIMB_COVER)
+    hose.shell((L, "Hose"), nth=24, nz=1, cap_hi=True)  # starts just inside the torso: no rim at the hip
+    for z in span(-1.10, -2.12, 7):  # the lighter turns of the wrapping
+        hose.band((L, "HoseBand"), z, 0.085, 0.014, step=15.0, taper=0.9)
+
+    boot = Tube([S(-3.03, 0.59, r=0.2), S(-2.9, 0.595, r=0.2), S(-2.6, 0.585, r=0.2), S(-2.30, 0.60, r=0.22)], o)
+    boot.shell((L, "Boot"), nth=24, nz=5, cap_lo=True)  # soled, 0.03 under the foot
+    cuff = Tube([S(-2.44, 0.625, r=0.24), S(-2.22, 0.65, r=0.26)], o, linear=True)  # turned-down top
+    cuff.shell((L, "Boot"), nth=24, nz=1, thick=0.03)
+    Tube([S(-2.225, 0.557, r=0.14), S(-2.215, 0.64, r=0.25)], o, linear=True, cover=LIMB_COVER).shell((L, "Boot"), nth=24, nz=1)
+    cuff.band((L, "Strap"), -2.42, 0.04, 0.012)
+    toe = Tube([S(0.38, 0.170, 0.575, r=0.15, cx=-2.830), S(0.66, 0.165, 0.555, r=0.15, cx=-2.835),
+                S(0.80, 0.135, 0.46, r=0.13, cx=-2.865), S(0.88, 0.075, 0.30, r=0.07, cx=-2.925)], o, Y_AXES)
+    toe.shell((L, "Boot"), nth=20, nz=7, cap_hi=True)
+    boot.band((L, "Strap"), -2.95, 0.05, 0.014, sink=0.008)  # sole welt
+    boot.line((L, "Strap"), [(90, -2.84), (90, -2.46)], 0.03, 0.012)  # front seam
+    for z in (-2.56, -2.70, -2.84):  # ties down the outer side
+        boot.plate((L, "Strap"), 0, z, 0.20, 0.05, 0.018)
+        boot.rivets((L, "Buckskin"), z, [-9, 9], r=0.03)
+
+
 SETS = {
     "Plate": (plate_head, plate_torso, plate_arm, plate_leg),
     "Leather": (leather_head, leather_torso, leather_arm, leather_leg),
+    "Hunter": (hunter_head, hunter_torso, hunter_arm, hunter_leg),
 }
 
 
@@ -954,10 +1178,17 @@ def main():
     out_dir = os.path.abspath(paths[0]) if paths else os.path.abspath("assets/armor")
     os.makedirs(os.path.join(out_dir, "renders"), exist_ok=True)
 
+    only = [a.split("=", 1)[1].split(",") for a in flags if a.startswith("--only=")]
+    names = only[0] if only else list(SETS)
+    manifest_path = os.path.join(out_dir, "manifest.json")
+
     bpy.ops.wm.read_factory_settings(use_empty=True)
     mats = make_materials()
     sets, manifest = {}, {"units": "studs", "limbs": list(LIMBS), "sets": {}}
-    for set_name in SETS:
+    if only and os.path.exists(manifest_path):
+        with open(manifest_path, encoding="utf-8") as fh:
+            manifest["sets"] = json.load(fh)["sets"]
+    for set_name in names:
         objs, entries = build_set(set_name, mats)
         sets[set_name] = objs
         manifest["sets"][set_name] = entries
@@ -971,7 +1202,8 @@ def main():
         bpy.context.view_layer.objects.active = objs[0]
         bpy.ops.export_scene.gltf(filepath=os.path.join(out_dir, set_name.lower() + ".glb"),
                                   export_format="GLB", use_selection=True, export_apply=True)
-    with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+    manifest["sets"] = {k: manifest["sets"][k] for k in SETS if k in manifest["sets"]}
+    with open(manifest_path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=1)
 
     if "--no-render" not in flags:
@@ -987,8 +1219,18 @@ def main():
                 ("side.png", (0, 0, -0.3), (1, 0.12, 0.15), 9.6, (1800, 1200)),
                 ("upper.png", (0, 0, 0.9), (0.3, 1, 0.25), 7.4, (1800, 900)),
             ]
+        if only:  # close portraits of just these sets
+            tag = "_".join(n.lower() for n in names) + "_"
+            wide = 4.2 * (len(names) - 1)
+            small = "--preview" in flags
+            res = (int((560 if small else 1100) * (1 + wide / 5.0)), 700 if small else 1400)
+            shots = [(tag + n, (0, 0, -0.35), d, 6.1 * max(1.0, res[0] / res[1]), res) for n, d in (
+                ("front.png", (0.45, 1, 0.3)), ("back.png", (-0.5, -1, 0.3)), ("side.png", (1, 0.12, 0.15)))]
+            if small:
+                shots = shots[:2]
         render_views(out_dir, sets, shots)
-    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(out_dir, "armor.blend"))
+    blend = "armor.blend" if not only else "_".join(n.lower() for n in names) + ".blend"
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(out_dir, blend))
     print("DONE")
 
 

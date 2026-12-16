@@ -225,6 +225,10 @@ def classify(bvh, samples, poses, dirs):
 
 def intended(set_name, limb, p):
     """Openings the design leaves on purpose (rest-pose body point p)."""
+    if set_name == "Hunter":
+        # bare head (the wrap only reaches the chin) and bare arms (cowl on
+        # the shoulder, bracer on the forearm, skin between and on the hand)
+        return limb == "Head" or limb.endswith("Arm")
     if set_name != "Leather":
         return False  # plate: no skin anywhere
     if limb.endswith("Arm"):
