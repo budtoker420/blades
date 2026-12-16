@@ -322,6 +322,37 @@ Config.Loadout = {
 	Cooldown = 0.2, -- seconds between a player's loadout requests
 }
 
+-- Team battle: two teams of bots fight it out, and players may join either
+-- side. Started, joined and stopped from the in-game menu (Remotes.Battle);
+-- run by BladesServer. Contract:
+--   Remotes.Battle (RemoteEvent), client -> server:
+--     ("Start", teamSize) / ("Stop") / ("Join", teamName) / ("Leave")
+--   server -> one client: ("Notice", text) when a request was refused or did something
+--   TrainingGround attributes: BattleRunning (bool), BattleSize (bots per team
+--     before players join), BattleScore<Team> (kills, e.g. BattleScoreRed)
+--   Player attribute BattleTeam: the team they joined (nil: not in the battle)
+--   combatant model attribute BattleTeam: the side a battle bot or a joined
+--     player's character fights for. Teammates' blades pass through each other.
+-- A player who joins takes the place of one of that team's bots, so the
+-- sides stay even.
+Config.Battle = {
+	Teams = { "Red", "Blue" },
+	Colors = { Red = Color3.fromRGB(205, 62, 55), Blue = Color3.fromRGB(58, 112, 214) },
+	TeamSize = 4, -- bots per team by default
+	MinTeamSize = 1,
+	MaxTeamSize = 8,
+	Level = "Normal", -- Config.Dummy.Levels: how well battle bots fight
+	Template = "Dummy2", -- the training dummy battle bots are cloned from
+	Weapons = { "Longsword", "Greatsword", "Battleaxe", "Messer" }, -- dealt out at random
+	Armor = { "None", "Leather", "Hunter", "Plate" },
+	Ahead = 22, -- studs in front of the player who starts it: the field's centre
+	Gap = 30, -- studs between the two team lines at the start
+	Spacing = 5, -- studs between neighbours in a line
+	Radius = 55, -- bots keep within this of the field's centre
+	RespawnDelay = 5, -- seconds a killed bot lies down before it comes back at its team's line
+	Cooldown = 1, -- seconds between a player's battle requests
+}
+
 -- Weapons -----------------------------------------------------------------------------
 -- Everything above describes the longsword. Each other weapon lists only what
 -- differs: a table here is merged over the table of the same name above

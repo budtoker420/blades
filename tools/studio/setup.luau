@@ -80,6 +80,7 @@ for name, className in {
 	Look = "UnreliableRemoteEvent",
 	Loadout = "RemoteEvent",
 	Settings = "RemoteEvent",
+	Battle = "RemoteEvent", -- team battle requests (Config.Battle)
 } do
 	local r = Instance.new(className)
 	r.Name = name
