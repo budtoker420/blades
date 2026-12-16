@@ -25,6 +25,7 @@ local Sweep = require(Blades.Sweep)
 local Weapons = require(Blades.Weapons)
 local Rules = require(Blades.CombatRules)
 local BotBrain = require(Blades.BotBrain)
+local BattleTactics = require(Blades.BattleTactics)
 local DebugBus = require(Blades:WaitForChild("DebugBus")) -- no-op hooks unless BladesDebugServer is on
 local Dismember = require(script.Parent:WaitForChild("BladesDismember"))
 local Armor = require(script.Parent:WaitForChild("BladesArmor"))
@@ -1247,7 +1248,9 @@ end
 
 -- One Heartbeat of a bot fighting bot.opp: see, decide, act, turn and move,
 -- keeping within `radius` of `center` (the duel's arena, or the battlefield).
-local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt: number, center: Vector3, radius: number)
+-- tac: its team's orders in a battle (BattleTactics): where to walk while the
+-- line comes up, how far off to stand, where round its foe, how bold to be.
+local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt: number, center: Vector3, radius: number, tac: BattleTactics.Tac?)
 	local bot = info.bot :: Bot
 	local opp = bot.opp
 	local oinfo = infos[opp]
@@ -1275,6 +1278,11 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 	end
 	local stepRange, circleScale, speedScale = BotBrain.footwork(mind, t)
 	local mayAttack, gapScale = BotBrain.attackWindow(mind, dist, traits.range)
+	if tac then
+		-- still walking up in line, or waiting as a reserve: no attacks of its own
+		mayAttack = mayAttack and not tac.hold
+		gapScale *= tac.gapScale
+	end
 
 	local wasRegen = bot.regen
 	bot.regen = BotBrain.regenMode(bot.regen, stamina, traits)
@@ -1465,6 +1473,7 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		and not bot.regen
 		and stamina > 40
 		and dist <= traits.range + 1.2
+		and not (tac and tac.hold)
 		and not hasDefence(bot)
 	then
 		bot.baitAt = mind.since
@@ -1566,6 +1575,9 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 	bot.rangeNow += (measure + stepRange - bot.rangeNow) * ease
 	bot.circleNow += (traits.circleSpeed * circleScale - bot.circleNow) * ease
 	local circle = if bot.regen then traits.circleSpeed * bot.circleSign else bot.circleNow
+	if tac and tac.circle and not bot.regen then
+		circle = tac.circle -- round to its slot beside a teammate on the same foe
+	end
 	-- walk speed follows a player's movement rules where CombatRules has them
 	-- (moveStep: attack phases, parried / hit slows, backpedal, lunge);
 	-- otherwise steer slows the bot down by its own phase
@@ -1589,12 +1601,14 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		and (their.kind == "Strike" or their.kind == "Stab")
 		and not os_.stopped
 		and (theirPhase == "Windup" or theirPhase == "Release")
+	-- a reserve or an outnumbered bot stands further off (not while its own blow is on its way)
+	local extra = if tac and not swinging then tac.rangeAdd else 0
 	local vel = BotBrain.steer({
 		pos = root.Position,
 		opp = oRoot.Position,
 		center = center,
 		radius = radius,
-		range = if swinging
+		range = extra + if swinging
 			then math.min(bot.rangeNow, traits.range - 0.3)
 			elseif bot.regen
 			then math.max(BotBrain.SafeRange, oinfo.geom.reach + 2) -- out of their reach, whatever they carry
@@ -1611,6 +1625,12 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		followIn = if theySwing then BotBrain.FollowInSwing else nil,
 		phase = if moveStep then nil else (Rules.phaseOf(s, t, P)),
 	})
+	if tac then
+		if tac.goal then
+			vel = BotBrain.seek(root.Position, tac.goal, walk * traits.moveScale) -- its place in the line
+		end
+		vel += tac.push -- teammates' room, enemies at its flank, falling back
+	end
 	local lunge = 1
 	if moveStep then
 		local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
@@ -1730,7 +1750,7 @@ end
 -- each other (applyHit). One battle at a time, and never with a duel: starting
 -- either ends the other.
 
-type BattleBot = { team: string, slot: number, downAt: number? }
+type BattleBot = { team: string, slot: number, downAt: number?, mode: string } -- mode: "Advance" (in line) / "Engage"
 type BattlePlayer = { team: string, slot: number }
 type Battle = {
 	center: Vector3,
@@ -1742,7 +1762,12 @@ type Battle = {
 	scores: { [string]: number },
 	retargetAt: { [Model]: number },
 	serial: number, -- numbers the bots' names (a name seeds a bot's personality)
+	startedAt: number,
+	lines: { [string]: BattleTactics.Line }, -- each team's start line
+	fronts: { [string]: number }, -- how far each line has come
+	tacs: { [Model]: BattleTactics.Tac }, -- this frame's orders (BattleTactics.plan)
 }
+local TACTICS = BATTLE.Tactics
 local BATTLE_RETARGET = 0.25 -- seconds between a battle bot's looks round for a better target
 
 local function publishBattle()
@@ -1827,7 +1852,8 @@ local function spawnBattleBot(b: Battle, team: string, slot: number, t: number):
 	local info = infoOf(model)
 	info.bot = newBot(model, info, model, spot, BATTLE.Level, t) -- no foe yet: it looks round on its first step
 	resetBot(model, info, t)
-	b.bots[model] = { team = team, slot = slot }
+	-- at the start it walks up with its line; one that comes later joins the fight
+	b.bots[model] = { team = team, slot = slot, mode = if t - b.startedAt < 1 then "Advance" else "Engage" }
 	b.retargetAt[model] = 0
 	return model
 end
@@ -2020,9 +2046,16 @@ local function startBattle(size: number, by: Player?)
 		scores = {},
 		retargetAt = {},
 		serial = 0,
+		startedAt = now(),
+		lines = {},
+		fronts = {},
+		tacs = {},
 	}
-	for _, team in BATTLE.Teams do
+	for i, team in BATTLE.Teams do
 		b.scores[team] = 0
+		local sign = if i == 1 then -1 else 1
+		b.lines[team] = { start = b.center + b.facing * (sign * BATTLE.Gap / 2), facing = b.facing * -sign, size = size }
+		b.fronts[team] = 0
 	end
 	battle = b
 	-- a restart keeps everyone on the side they were on
@@ -2103,6 +2136,9 @@ local function chooseTarget(b: Battle, model: Model, team: string, root: BasePar
 				end
 			end
 		end
+		if attackers >= TACTICS.MaxPerTarget then
+			attackers += TACTICS.ReservePenalty -- full: better find another, unless nobody else is near
+		end
 		-- swinging at this bot, and close enough to land it
 		local threat = false
 		local oi = infos[other]
@@ -2163,12 +2199,37 @@ local function battleThink(model: Model, info: Info, root: BasePart, t: number, 
 		sendMove(model, bot, Vector3.zero, t)
 		return
 	end
-	fightStep(model, info, root, t, dt, b.center, BATTLE.Radius)
+	fightStep(model, info, root, t, dt, b.center, BATTLE.Radius, b.tacs[model])
 end
 
--- Once a Heartbeat: fallen bots come back at their line, and anyone gone
--- leaves the battle.
-local function battleStep(t: number)
+-- Everyone standing in the battle, as BattleTactics sees the field.
+local function battleSnapshot(b: Battle): BattleTactics.Snapshot
+	local fighters: { BattleTactics.Fighter } = {}
+	for _, model in CollectionService:GetTagged("Combatant") do
+		local team = model:GetAttribute("BattleTeam")
+		if typeof(team) ~= "string" or not b.lines[team] or not model:IsA("Model") or not fightable(model) then
+			continue
+		end
+		local root = model:FindFirstChild("HumanoidRootPart") :: BasePart
+		local entry = b.bots[model]
+		local info = infos[model]
+		local bot = if entry and info then info.bot else nil
+		table.insert(fighters, {
+			key = model,
+			team = team,
+			pos = root.Position,
+			bot = bot ~= nil,
+			target = if bot and bot.opp ~= model then bot.opp else nil,
+			mode = if entry then entry.mode else nil,
+			slot = if entry then entry.slot else nil,
+		})
+	end
+	return { fighters = fighters, lines = b.lines, fronts = b.fronts, walk = Config.Movement.WalkSpeed }
+end
+
+-- Once a Heartbeat: fallen bots come back at their line, anyone gone leaves
+-- the battle, and the teams' orders for this frame are drawn up.
+local function battleStep(t: number, dt: number)
 	local b = battle
 	if not b then
 		return
@@ -2192,6 +2253,7 @@ local function battleStep(t: number)
 				resetBot(model, info, t) -- stands it up whole, there, at full health
 				switchTarget(info.bot, model)
 				b.retargetAt[model] = 0
+				entry.mode = "Engage" -- back into the fight, not into a line
 			end
 		end
 	end
@@ -2201,6 +2263,17 @@ local function battleStep(t: number)
 			balanceBattle(b, t)
 		end
 	end
+	-- the lines come on; a bot breaks out of its line when the enemy is close
+	local snap = battleSnapshot(b)
+	BattleTactics.advance(snap, BotBrain.stepDt(dt), TACTICS)
+	for _, f in snap.fighters do
+		local entry = b.bots[f.key]
+		if entry and entry.mode == "Advance" and BattleTactics.engages(f, snap, TACTICS) then
+			entry.mode = "Engage"
+			f.mode = "Engage"
+		end
+	end
+	b.tacs = BattleTactics.plan(snap, TACTICS, BATTLE.Spacing)
 end
 
 local battleAsked: { [Player]: number } = {}
@@ -2349,7 +2422,7 @@ end
 
 RunService.Heartbeat:Connect(function(dt)
 	local t = now()
-	battleStep(t)
+	battleStep(t, dt)
 	for _, model in CollectionService:GetTagged("Combatant") do
 		if not model:IsA("Model") or not alive(model) then
 			continue

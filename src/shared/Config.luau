@@ -347,8 +347,8 @@ Config.Battle = {
 	-- what each team wears (Config.Armor sets), so the sides read apart; a
 	-- joined player too, their own choice going back on when they leave
 	Armor = { Red = "Leather", Blue = "Hunter" },
-	Ahead = 22, -- studs in front of the player who starts it: the field's centre
-	Gap = 30, -- studs between the two team lines at the start
+	Ahead = 30, -- studs in front of the player who starts it: the field's centre
+	Gap = 50, -- studs between the two team lines at the start (room to march up in line)
 	Spacing = 5, -- studs between neighbours in a line
 	Radius = 55, -- bots keep within this of the field's centre
 	RespawnDelay = 5, -- seconds a killed bot lies down before it comes back at its team's line
@@ -357,7 +357,7 @@ Config.Battle = {
 	-- Speeds are shares of the walk speed; distances studs; angles degrees.
 	Tactics = {
 		-- the lines walk up together and break off only when the enemy is close
-		AdvanceSpeed = 0.55, -- the line's pace
+		AdvanceSpeed = 0.45, -- the line's pace
 		LineSlack = 2.5, -- how far a bot may get ahead of its line's slowest
 		EngageRange = 12, -- an enemy this close breaks a bot out of the line
 		-- several on one enemy spread round it instead of queueing
