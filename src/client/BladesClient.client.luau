@@ -3,6 +3,7 @@
 -- local hit detection, and drawing everyone else's sword and arms.
 
 local CollectionService = game:GetService("CollectionService")
+local GuiService = game:GetService("GuiService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -49,7 +50,16 @@ assetsFolder.ChildAdded:Connect(assetsChanged)
 assetsFolder.ChildRemoved:Connect(assetsChanged)
 
 player.CameraMode = Enum.CameraMode.LockFirstPerson
-camera.FieldOfView = 85
+
+-- The player's options (PlayerOptions; set in BladesMenu, kept by the
+-- server): direction sensitivity scales how much mouse movement picks a
+-- strike or guard, the field of view is the camera's, held every frame.
+local PlayerOptions = require(script.Parent:WaitForChild("PlayerOptions"))
+local options: { [string]: number } = {}
+for name, range in PlayerOptions.ranges(Config) do
+	options[name] = range.Default
+end
+camera.FieldOfView = options.FieldOfView
 
 -- Viewmodel -------------------------------------------------------------------
 local viewmodel = Instance.new("Model")
@@ -92,6 +102,7 @@ local ARMS = SwingMath.Arms
 local rightFore, leftFore = makeArm("Right", "Arm", ARMS.Width), makeArm("Left", "Arm", ARMS.Width)
 local rightUpper, leftUpper = makeArm("Right", "Upper Arm", ARMS.UpperWidth), makeArm("Left", "Upper Arm", ARMS.UpperWidth)
 local lastRig: any = nil -- last frame's arms, so a fist never spins round
+local VM_LOOK = Vector3.new(0, 0, -1) -- the weapon's, from the grip to the tip
 
 local function colourArms(character: Model)
 	local r = character:WaitForChild("Right Arm", 5)
@@ -132,6 +143,16 @@ trail.Color = ColorSequence.new(Color3.fromRGB(235, 238, 245))
 trail.Transparency = NumberSequence.new(0.55, 1)
 trail.Enabled = false
 local vmKey = "" -- weapon and assets version the viewmodel was built for
+local vmBaseScale = 1 -- the model's own scale as installed
+local vmScale = 1 -- the share of it drawn now (field of view, PlayerOptions.squash)
+
+-- Draws the viewmodel's weapon at `s` times its installed size.
+local function scaleViewmodelWeapon(s: number)
+	if math.abs(s - vmScale) > 0.002 then
+		vmSword:ScaleTo(vmBaseScale * s)
+		vmScale = s
+	end
+end
 
 local function buildViewmodelWeapon()
 	local key = `{myWeapon}:{assetsVersion}`
@@ -144,6 +165,7 @@ local function buildViewmodelWeapon()
 	a0.Parent, a1.Parent = nil, nil
 	vmSword:Destroy()
 	vmSword = WeaponView.clone(myWeapon)
+	vmBaseScale, vmScale = vmSword:GetScale(), 1
 	for _, d in vmSword:GetDescendants() do
 		if d:IsA("BasePart") then
 			d.CastShadow = false
@@ -195,6 +217,109 @@ for _, def in (Config.Combos and Config.Combos.List) or {} do
 	table.insert(combos, { name = def.name, sequence = def.sequence })
 end
 hud:setCombos(combos)
+
+-- In-game menu (BladesMenu): weapon and armour for you and the training
+-- dummies, and the options. While it is open the mouse is free (a Modal
+-- button, and MouseBehavior Default after the camera every frame), the view
+-- holds still (capTurn), combat input is sunk by the menu's own input context
+-- and refused by press() as well, and the cursor shows (BladesCursor below).
+local BladesMenu = require(script.Parent:WaitForChild("BladesMenu"))
+local function menuFighters(): { BladesMenu.Fighter }
+	local list: { BladesMenu.Fighter } = { { key = "You", label = "You", model = player.Character, own = true } }
+	local loadout = (Config :: any).Loadout
+	if type(loadout) == "table" and loadout.Dummies == false then
+		return list
+	end
+	local dummies = {}
+	for _, model in CollectionService:GetTagged("Combatant") do
+		if model:IsA("Model") and model:GetAttribute("IsDummy") == true and model ~= player.Character then
+			table.insert(dummies, model)
+		end
+	end
+	table.sort(dummies, function(a, b)
+		return a.Name < b.Name
+	end)
+	for _, model in dummies do
+		table.insert(list, { key = model, label = model.Name, model = model, own = false })
+	end
+	return list
+end
+local menu = BladesMenu.new({
+	parent = hudGui("BladesMenu", Enum.ScreenInsets.CoreUISafeInsets, 20),
+	config = Config,
+	weapons = Weapons,
+	options = PlayerOptions,
+	fighters = menuFighters,
+	contextParent = ReplicatedStorage:WaitForChild("Inputs"),
+	combatContext = context,
+	avoid = function()
+		return { hud.vitals, hud.status, hud.noticeLabel, hud.weaponLabel }
+	end,
+	onOptions = function(values)
+		for name, value in values do
+			options[name] = value
+		end
+	end,
+	onOpen = function(open)
+		if open and hud:helpVisible() then
+			hud:toggleHelp() -- the menu is the reference now
+		end
+	end,
+	touchControls = function(enabled: boolean): boolean?
+		local was: boolean? = nil
+		pcall(function()
+			was = GuiService.TouchControlsEnabled
+			GuiService.TouchControlsEnabled = enabled
+		end)
+		return was
+	end,
+})
+-- the server's side (BladesLoadout); without it the menu still opens and says so
+task.spawn(function()
+	local r = Remotes:WaitForChild("Loadout", 20)
+	if r and r:IsA("RemoteEvent") then
+		menu:setLoadoutSender(function(kind: string, target: Model?, value: string)
+			r:FireServer(kind, target, value)
+		end)
+	end
+end)
+task.spawn(function()
+	local r = Remotes:WaitForChild("Settings", 20)
+	if r and r:IsA("RemoteEvent") then
+		menu:setSettingsSaver(function(values)
+			r:FireServer("Save", values)
+		end)
+	end
+end)
+-- options kept from an earlier visit arrive as Player attributes
+for _, name in PlayerOptions.Names do
+	local function adopt()
+		menu:adopt(name, player:GetAttribute(name))
+	end
+	player:GetAttributeChangedSignal(name):Connect(adopt)
+	adopt()
+end
+
+-- The cursor: hidden in play (the guard compass is the crosshair), shown
+-- whenever something needs a pointer (PlayerOptions.cursorWanted). Read
+-- again every frame, last, after the camera and the debug panel have set the
+-- mouse, so no sequence of opening, closing, dying or losing focus can leave
+-- it hidden.
+RunService:BindToRenderStep("BladesCursor", Enum.RenderPriority.Last.Value, function()
+	local coreMenu = false
+	pcall(function()
+		coreMenu = GuiService.MenuIsOpen
+	end)
+	local want = PlayerOptions.cursorWanted({
+		preferred = UserInputService.PreferredInput,
+		menuOpen = menu.open,
+		coreMenuOpen = coreMenu,
+		mouseBehavior = UserInputService.MouseBehavior,
+	})
+	if UserInputService.MouseIconEnabled ~= want then
+		UserInputService.MouseIconEnabled = want
+	end
+end)
 
 -- Key labels for the controls panel, read from the input bindings of the
 -- device the player is using (UserInputService.PreferredInput).
@@ -257,6 +382,7 @@ local function applyInputMode()
 		Help = if pad then "View" else keyLabel(helpAction, false),
 	})
 	hud:setInputMode(mode)
+	menu:setInputMode(mode) -- after the HUD: the panel stays clear of the bars where they are now
 end
 UserInputService:GetPropertyChangedSignal("PreferredInput"):Connect(applyInputMode)
 applyInputMode()
@@ -375,6 +501,9 @@ end
 -- Feeds one input to the local rules and tells the server what it became
 -- (the server checks that claim with a little slack for the trip).
 local function press(input: string)
+	if menu.open then
+		return -- (the menu's sink should have kept it from arriving at all)
+	end
 	local character = player.Character
 	local hum = character and character:FindFirstChildOfClass("Humanoid")
 	if not hum or hum.Health <= 0 then
@@ -501,8 +630,11 @@ end
 -- writing it back holds: the excess turn is dropped, the character faces the
 -- clamped view, and gamepad look goes through the same path. The kick added
 -- last frame is taken out first so it never accumulates.
+-- While the menu is open the view is held where it was when it opened (the
+-- same write-back, with no turn allowed), whatever moves the mouse or stick.
 local capYaw: number? = nil
 local capPitch = 0
+local heldView: Vector2? = nil
 local function capTurn(dt: number)
 	local cf = camera.CFrame * appliedKick:Inverse()
 	local hadKick = appliedKick ~= CFrame.identity
@@ -512,7 +644,15 @@ local function capTurn(dt: number)
 	local focus = camera.Focus.Position
 	local dist = (cf.Position - focus).Magnitude
 	local firstPerson = camera.CameraType == Enum.CameraType.Custom and dist < 2
-	local limit = if firstPerson and capYaw then Rules.turnCap(fighter, clock(), P) else nil
+	local holding = menu.open and firstPerson
+	if holding then
+		heldView = heldView or Vector2.new(yaw, pitch)
+		local held = heldView :: Vector2
+		yaw, pitch = held.X, held.Y
+	else
+		heldView = nil
+	end
+	local limit = if firstPerson and capYaw and not holding then Rules.turnCap(fighter, clock(), P) else nil
 	if limit and capYaw then
 		local maxYaw, maxPitch = math.rad(limit.X) * dt, math.rad(limit.Y) * dt
 		local dYaw = (yaw - capYaw + math.pi) % (2 * math.pi) - math.pi
@@ -520,39 +660,26 @@ local function capTurn(dt: number)
 		pitch = capPitch + math.clamp(pitch - capPitch, -maxPitch, maxPitch)
 	end
 	capYaw, capPitch = if firstPerson then yaw else nil, pitch
-	if limit or hadKick then
+	if limit or hadKick or holding then
 		local rot = CFrame.Angles(0, yaw, 0) * CFrame.Angles(pitch, 0, 0)
 		local pos = if firstPerson then focus - rot.LookVector * dist else cf.Position
 		camera.CFrame = CFrame.new(pos) * rot
 	end
 end
 
+-- The strike follows the mouse: the blade travels the way the mouse moved.
+-- Direction sensitivity scales the movement before the dead zone
+-- (PlayerOptions.strike); at 1 it is the pick it always was.
 local function strikeFromMouse(): string
-	local d = directionAccum
-	if d.Magnitude < 4 then
-		return "Right"
-	end
-	if math.abs(d.X) >= math.abs(d.Y) then
-		return d.X < 0 and "Right" or "Left" -- the blade travels the way the mouse moved
-	end
-	return d.Y > 0 and "Overhead" or "Under"
+	return PlayerOptions.strike(directionAccum, options.DirectionSensitivity)
 end
 
 -- The guard follows the mouse: flick left to guard the left side, up to
 -- guard high. (A strike is named for where it starts, so the flick that
 -- guards a side is the same one that would throw a strike from the other.)
 function guardFromMouse(): string
-	if not P.Parry.Directional then
-		return "Parry"
-	end
-	local d = directionAccum
-	if d.Magnitude < 4 then
-		return P.Parry.DefaultGuard
-	end
-	if math.abs(d.X) >= math.abs(d.Y) then
-		return d.X < 0 and "ParryLeft" or "ParryRight"
-	end
-	return d.Y < 0 and "ParryHigh" or "ParryLow"
+	local directional = if P.Parry.Directional then true else false
+	return PlayerOptions.guard(directionAccum, options.DirectionSensitivity, directional, P.Parry.DefaultGuard)
 end
 
 attackAction.Pressed:Connect(function()
@@ -678,9 +805,18 @@ local function registerHit(swing: Swing, result: RaycastResult)
 end
 
 RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value + 1, function(dt)
+	-- the field of view the player chose, held against anything that resets
+	-- it (a respawn, a new camera subject); the debug panel's spectator
+	-- camera (Scriptable) keeps its own and hands this one back after
+	local fov = options.FieldOfView
+	if camera.CameraType ~= Enum.CameraType.Scriptable and math.abs(camera.FieldOfView - fov) > 1e-3 then
+		camera.FieldOfView = fov
+	end
+
+	-- the mouse picks a side; with the menu open, its movement is the menu's
 	local d = directionAction:GetState()
 	if typeof(d) == "Vector2" then
-		directionAccum = directionAccum * math.exp(-dt / 0.12) + d
+		directionAccum = PlayerOptions.accumulate(directionAccum, if menu.open then Vector2.zero else d, dt)
 	end
 
 	if vmKey ~= `{myWeapon}:{assetsVersion}` then
@@ -700,6 +836,10 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 		feintBack = nil
 	end
 	capTurn(dt)
+	if menu.open then
+		-- after the camera, which locks it to the centre in first person
+		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+	end
 
 	-- camera kick and impact shake; the default camera resets it every frame
 	local kick = swing and phase == "Release" and KICK[swing.action]
@@ -772,31 +912,47 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 		hitDir = (tip - lastDrawnTip).Unit
 	end
 	wasHitStop, lastDrawnTip = hitStop, tip
-	local view = eye
-		* motion:step(dt, eye, {
-			speed = Vector2.new(vel.X, vel.Z).Magnitude,
-			grounded = hum ~= nil and hum.FloorMaterial ~= Enum.Material.Air,
-			fall = -vel.Y,
-			swinging = swing ~= nil,
-			hit = hitDir,
-		})
+	local sway = motion:step(dt, eye, {
+		speed = Vector2.new(vel.X, vel.Z).Magnitude,
+		grounded = hum ~= nil and hum.FloorMaterial ~= Enum.Material.Air,
+		fall = -vel.Y,
+		swinging = swing ~= nil,
+		hit = hitDir,
+	})
+	local rig = SwingMath.viewmodelRig(shown, lastRig, dt)
+	lastRig = rig
 	-- dead or down (BladesRagdoll): the weapon has left our hands (the server
 	-- drops it, BladesWeaponDrop), so the viewmodel's weapon and arms are put
 	-- out of sight until the respawn or the stand-up
 	local gone = character ~= nil and hum ~= nil and (hum.Health <= 0 or character:GetAttribute("Down") == true)
 	if gone then
-		view = CFrame.new(0, -500, 0)
+		local away = CFrame.new(0, -500, 0)
+		scaleViewmodelWeapon(1)
+		vmSword:PivotTo(away * shown)
+		placeArm(rightFore, away * rig.rightFore, rig.foreLength)
+		placeArm(leftFore, away * rig.leftFore, rig.foreLength)
+		placeArm(rightUpper, away * rig.rightUpper, rig.rightUpperLength)
+		placeArm(leftUpper, away * rig.leftUpper, rig.leftUpperLength)
+	else
+		-- drawn as if the view were PlayerOptions.ViewmodelFov wide, whatever
+		-- the field of view: camera depth squashed (PlayerOptions.squash), so
+		-- the arms and weapon keep their size and place on screen. The hit
+		-- sweep above never sees this.
+		local k = PlayerOptions.depthScale(camera.FieldOfView)
+		local swordAt, swordScale = PlayerOptions.squash(sway * shown, k, VM_LOOK)
+		scaleViewmodelWeapon(swordScale)
+		vmSword:PivotTo(eye * swordAt)
+		-- (the fists stay on the grip, the elbows joined: PlayerOptions.squashArms)
+		local arms = PlayerOptions.squashArms(rig, sway, shown, k, ARMS.RightHand, ARMS.LeftHand)
+		placeArm(rightFore, eye * arms.rightFore.cf, arms.rightFore.length)
+		placeArm(leftFore, eye * arms.leftFore.cf, arms.leftFore.length)
+		placeArm(rightUpper, eye * arms.rightUpper.cf, arms.rightUpper.length)
+		placeArm(leftUpper, eye * arms.leftUpper.cf, arms.leftUpper.length)
 	end
-	vmSword:PivotTo(view * shown)
-	local rig = SwingMath.viewmodelRig(shown, lastRig, dt)
-	lastRig = rig
-	placeArm(rightFore, view * rig.rightFore, rig.foreLength)
-	placeArm(leftFore, view * rig.leftFore, rig.foreLength)
-	placeArm(rightUpper, view * rig.rightUpper, rig.rightUpperLength)
-	placeArm(leftUpper, view * rig.leftUpper, rig.leftUpperLength)
 	trail.Enabled = not gone and phase == "Release" and cfg ~= nil and cfg.kind ~= "Parry"
 
 	hud:update(hudState(), dt)
+	menu:update(dt)
 end)
 
 task.spawn(function()
