@@ -35,6 +35,8 @@ export type State = {
 	endedAt: number, -- when the last action ended or was cancelled
 	riposte: boolean, -- current attack is a riposte
 	chain: number, -- 0 for a fresh attack, +1 per combo
+	history: { string }, -- the attacks of the current chain, oldest first (named combos)
+	landed: { boolean }, -- per history entry: that attack connected
 	hitAny: boolean, -- current swing connected
 	stopped: boolean, -- current swing was parried or chambered
 	released: boolean, -- release-end bookkeeping done for the current swing
@@ -59,7 +61,8 @@ export type State = {
 
 export type Result = { kind: string, action: string?, reason: string? }
 -- wrongGuard: a parry was up and aimed, but its guard does not stop this attack
-export type Outcome = { kind: string, flinched: boolean, disarmed: boolean, drain: number, wrongGuard: boolean? }
+-- finisher: the hit was an empowered combo finisher (the combo's name)
+export type Outcome = { kind: string, flinched: boolean, disarmed: boolean, drain: number, wrongGuard: boolean?, finisher: string? }
 
 local NEVER = -1e9
 
@@ -72,6 +75,8 @@ function Rules.new(now: number, P: any): State
 		endedAt = NEVER,
 		riposte = false,
 		chain = 0,
+		history = {},
+		landed = {},
 		hitAny = false,
 		stopped = false,
 		released = false,
@@ -191,6 +196,8 @@ local function begin(s: State, action: string, now: number, seq: number, P: any,
 	s.began = now
 	s.riposte = riposte
 	s.chain = 0
+	s.history = if cfg.kind == "Parry" then {} else { action }
+	s.landed = {}
 	s.hitAny = false
 	s.stopped = false
 	s.released = false
@@ -267,6 +274,77 @@ local function canBegin(s: State, kind: string, now: number, P: any, tolerance: 
 		end
 	end
 	return t >= freeAt(s, P)
+end
+
+-- Named combos (Config.Combos) ----------------------------------------------------
+
+-- The longest listed sequence that this chain of attacks ends with, or nil.
+function Rules.comboMatch(history: { string }, P: any): any
+	local list = P.Combos and P.Combos.List
+	local best = nil
+	if list then
+		local h = #history
+		for _, def in list do
+			local seq = def.sequence
+			local n = #seq
+			if n >= 2 and n <= h and (not best or n > #best.sequence) then
+				local same = true
+				for i = 1, n do
+					if history[h - n + i] ~= seq[i] then
+						same = false
+						break
+					end
+				end
+				if same then
+					best = def
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- The combo the current attack finishes, and whether it is empowered: enough
+-- of the sequence's earlier attacks landed (Combos.NeedHits). nil, false
+-- when the attack finishes nothing.
+function Rules.finisher(s: State, P: any): (any, boolean)
+	if Rules.kindOf(s.action, P) == nil or Rules.kindOf(s.action, P) == "Parry" then
+		return nil, false
+	end
+	local def = Rules.comboMatch(s.history, P)
+	if not def then
+		return nil, false
+	end
+	local h, hits = #s.history, 0
+	for i = h - #def.sequence + 1, h - 1 do
+		if s.landed[i] then
+			hits += 1
+		end
+	end
+	return def, hits >= (P.Combos.NeedHits or 0)
+end
+
+-- Damage multiplier of the current attack from its combo (1 unless it is an
+-- empowered finisher).
+function Rules.finisherDamage(s: State, P: any): number
+	local def, hot = Rules.finisher(s, P)
+	return if def and hot and def.Damage then def.Damage else 1
+end
+
+-- Extra stamina it costs to parry or chamber the current attack (0 unless it
+-- is an empowered finisher).
+function Rules.finisherDrain(s: State, P: any): number
+	local def, hot = Rules.finisher(s, P)
+	return if def and hot and def.Drain then def.Drain else 0
+end
+
+-- Release end to the next release start when `nextAction` is chained now: a
+-- finisher's Speed shortens it. Depends on the sequence only, never on hits.
+local function comboTime(s: State, nextAction: string, P: any): number
+	local history = table.clone(s.history)
+	table.insert(history, nextAction)
+	local def = Rules.comboMatch(history, P)
+	return P.Combo.Time[P.Actions[nextAction].kind] * (if def and def.Speed then def.Speed else 1)
 end
 
 -- Inputs -----------------------------------------------------------------------
@@ -413,6 +491,7 @@ function Rules.input(s: State, input: string, now: number, seq: number, P: any, 
 		s.action = input
 		s.start = now - keep * icfg.windup
 		s.began = now
+		s.history[math.max(#s.history, 1)] = input -- the chain now holds the morphed attack
 		return { kind = "Morph", action = input }
 	end
 
@@ -424,7 +503,7 @@ function Rules.input(s: State, input: string, now: number, seq: number, P: any, 
 			-- the release has already been settled: chain straight away
 			local cfg = P.Actions[s.action :: string]
 			local releaseEnd = s.start + cfg.windup + cfg.release
-			local start = releaseEnd + P.Combo.Time[icfg.kind] - icfg.windup
+			local start = releaseEnd + comboTime(s, input, P) - icfg.windup
 			s.combo = { action = input, seq = seq, start = start, began = math.max(now, start) }
 			Rules.tick(s, now, P)
 		else
@@ -472,7 +551,7 @@ function Rules.tick(s: State, now: number, P: any): { string }
 				local q = s.queued
 				if q and q.combo then
 					local ncfg = P.Actions[q.input]
-					local start = releaseEnd + P.Combo.Time[ncfg.kind] - ncfg.windup
+					local start = releaseEnd + comboTime(s, q.input, P) - ncfg.windup
 					s.combo = { action = q.input, seq = q.seq, start = start, began = math.max(releaseEnd, start) }
 					s.queued = nil
 				end
@@ -480,11 +559,19 @@ function Rules.tick(s: State, now: number, P: any): { string }
 			local c = s.combo
 			if c and now >= c.began then
 				local chain, streak = s.chain + 1, s.missStreak
+				local history, landed = s.history, s.landed
+				landed[#history] = s.hitAny
 				begin(s, c.action, c.began, c.seq, P)
 				s.start = c.start
 				s.riposte = false
 				s.chain = chain
 				s.missStreak = streak
+				table.insert(history, c.action)
+				while #history > 8 do
+					table.remove(history, 1)
+					table.remove(landed, 1)
+				end
+				s.history, s.landed = history, landed
 				table.insert(events, "Combo")
 				continue
 			end
@@ -673,6 +760,7 @@ function Rules.resolveHit(att: State, def: State, now: number, covered: boolean,
 		return { kind = "None", flinched = false, disarmed = false, drain = 0 }
 	end
 	local drain = math.max(0, (P.Stamina.Drain[acfg.kind] or 0) - P.Stamina.ParryNegation)
+	local extra = Rules.finisherDrain(att, P) -- an empowered finisher is heavier to stop
 	local armed = now >= def.disarmedUntil
 
 	local function block(kind: string, cost: number): Outcome
@@ -692,7 +780,7 @@ function Rules.resolveHit(att: State, def: State, now: number, covered: boolean,
 	local blocking = covered and armed and now >= def.parryFrom and now <= def.parryUntil + P.Parry.LateTolerance
 	local wrongGuard = blocking and not Rules.parryStops(def.parryGuard, att.action, P)
 	if blocking and not wrongGuard then
-		local out = block("Parried", if def.parryEasy then 0 else drain)
+		local out = block("Parried", (if def.parryEasy then 0 else drain) + extra)
 		if not out.disarmed then
 			Rules.onParrySuccess(def, now, P)
 		end
@@ -712,7 +800,7 @@ function Rules.resolveHit(att: State, def: State, now: number, covered: boolean,
 		and now - def.began <= P.Chamber.Window
 		and Rules.chambers(att.action :: string, def.action :: string, P)
 	then
-		return block("Chambered", drain)
+		return block("Chambered", drain + extra)
 	end
 
 	-- hit: interrupts a windup (not a riposte's) or an unfinished parry
@@ -737,7 +825,15 @@ function Rules.resolveHit(att: State, def: State, now: number, covered: boolean,
 			flinched = true
 		end
 	end
-	return { kind = "Hit", flinched = flinched, disarmed = false, drain = 0, wrongGuard = wrongGuard or nil }
+	local fdef, hot = Rules.finisher(att, P)
+	return {
+		kind = "Hit",
+		flinched = flinched,
+		disarmed = false,
+		drain = 0,
+		wrongGuard = wrongGuard or nil,
+		finisher = if fdef and hot then fdef.name else nil,
+	}
 end
 
 -- Camera turn limit for the current phase, deg/s { X, Y }, or nil.

@@ -421,6 +421,42 @@ function BotBrain.chooseAttack(traits: Traits, rng: Rng, riposte: boolean, stami
 	return action, nil
 end
 
+-- The attack that carries a chain on toward a named combo (Config.Combos):
+-- the next step of the sequence whose opening the chain's latest attacks
+-- match furthest, picked among equals by the rng. nil when none fits.
+function BotBrain.comboNext(history: { string }, rng: Rng, P: any): string?
+	local list = P.Combos and P.Combos.List
+	local best, bestLen = {}, 0
+	if list then
+		local h = #history
+		for _, def in list do
+			local seq = def.sequence
+			for k = math.min(#seq - 1, h), 1, -1 do
+				local same = true
+				for i = 1, k do
+					if history[h - k + i] ~= seq[i] then
+						same = false
+						break
+					end
+				end
+				if same then
+					if k > bestLen then
+						best, bestLen = {}, k
+					end
+					if k == bestLen then
+						table.insert(best, seq[k + 1])
+					end
+					break
+				end
+			end
+		end
+	end
+	if #best == 0 then
+		return nil
+	end
+	return best[math.min(#best, math.floor(rng:NextNumber() * #best) + 1)]
+end
+
 -- Idle gap before the next attack, around the bot's tempo.
 function BotBrain.attackGap(traits: Traits, rng: Rng): number
 	return traits.tempo * lerp(0.5, 1.5, rng:NextNumber())

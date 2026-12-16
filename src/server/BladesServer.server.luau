@@ -62,6 +62,7 @@ type Bot = {
 	regen: boolean, -- backing off to regenerate stamina
 	parryAt: number, -- last successful parry already answered
 	stoppedSeq: number, -- last own swing seen parried / chambered
+	chainSeq: number, -- last chained swing a combo follow-up was decided for
 	backoffUntil: number, -- stepping out after being parried
 	aimPhase: number,
 	circleSign: number,
@@ -155,6 +156,9 @@ local function publish(model: Model, info: Info)
 	setIfChanged(model, pub, "BladeStaminaAt", s.staminaAt)
 	setIfChanged(model, pub, "BladeRegenAt", s.regenAt)
 	setIfChanged(model, pub, "BladeDisarmedUntil", s.disarmedUntil)
+	-- the named combo the current attack finishes ("" when none), for tells
+	local finisher = Rules.finisher(s, Config)
+	setIfChanged(model, pub, "BladeFinisher", if finisher then finisher.name else "")
 end
 
 local function reject(player: Player?, reason: string)
@@ -229,6 +233,8 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 	local mult = Config.ZoneMultiplier[zone] or Config.LimbMultiplier
 	-- the target's armour takes its share (Config.Armor), so it can save a life and a limb
 	mult *= Rules.armorDamage(target:GetAttribute("Armor"), cfg.kind, Config)
+	-- an empowered combo finisher (Config.Combos) hits harder
+	mult *= Rules.finisherDamage(s, Config)
 	local damage = math.floor(cfg.damage * mult + 0.5)
 	local lethal = damage >= hum.Health
 	if lethal then
@@ -253,6 +259,10 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 	end
 	if outcome.flinched then
 		FeedbackRemote:FireAllClients("Flinched", attacker, target, 0, part.Position)
+	end
+	if outcome.finisher then
+		-- ("Finisher", attacker, target, damage, position, combo name)
+		FeedbackRemote:FireAllClients("Finisher", attacker, target, damage, part.Position, outcome.finisher)
 	end
 	if outcome.wrongGuard then
 		-- the parry was in time and aimed, but held on the wrong side
@@ -748,6 +758,7 @@ local function resetBot(model: Model, info: Info, t: number)
 	bot.regen = false
 	bot.parryAt = info.rules.parrySuccessAt
 	bot.stoppedSeq = -1
+	bot.chainSeq = -1
 	bot.backoffUntil = 0
 	bot.walkSmooth = 1
 end
@@ -837,6 +848,7 @@ local function beginDuel(a: Model, b: Model, player: Player?)
 			regen = false,
 			parryAt = 0,
 			stoppedSeq = -1,
+			chainSeq = -1,
 			backoffUntil = 0,
 			aimPhase = rng:NextNumber() * 2 * math.pi,
 			circleSign = traits.circleDir,
@@ -1150,6 +1162,17 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		end
 	end
 
+	-- in a chain: carry on toward a named combo when one fits (once per swing)
+	if s.action and s.chain >= 1 and not s.stopped and s.seq ~= bot.chainSeq and Rules.phaseOf(s, t, Config) == "Release" then
+		bot.chainSeq = s.seq
+		local nextAttack = BotBrain.comboNext(s.history, rng :: any, Config)
+		if nextAttack and not s.queued and not s.combo and stamina > 25 and rng:NextNumber() < D.ComboFollow then
+			if act(model, info, nextAttack, t).kind == "Combo" then
+				bot.stats.combos += 1
+			end
+		end
+	end
+
 	-- attack when idle, rested, in range and not about to defend
 	if s.action then
 		bot.idleFrom = nil
@@ -1170,6 +1193,10 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		if r.kind == "Start" then
 			bot.stats.attacks += 1
 			if follow then
+				if follow.combo and rng:NextNumber() < D.ComboFollow then
+					-- open a named combo rather than any second attack
+					follow.input = BotBrain.comboNext({ action }, rng :: any, Config) or follow.input
+				end
 				local cfg = Config.Actions[action]
 				local at = if follow.combo
 					then s.start + cfg.windup + cfg.release * 0.5

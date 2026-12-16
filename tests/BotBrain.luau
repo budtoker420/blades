@@ -494,6 +494,32 @@ function Tests.run()
 		end
 	end)
 
+	-- comboNext continues the named combo the chain's latest attacks open.
+	-- Expected steps are read off the design: Cleaver = Right, Left, Overhead;
+	-- Executioner = Stab, Right, Left, Overhead; Skewer = Overhead, Under, Stab.
+	test("comboNext names the next step of the combo the chain is opening", function()
+		local rng = scripted({ 0 })
+		expect.eq(B.comboNext({ "Right", "Left" }, rng, P), "Overhead", "Cleaver's finisher")
+		expect.eq(B.comboNext({ "Stab", "Right", "Left" }, rng, P), "Overhead", "Executioner's finisher")
+		expect.eq(B.comboNext({ "Overhead", "Under" }, rng, P), "Stab", "Skewer's finisher")
+		expect.eq(B.comboNext({ "Stab" }, rng, P), "Right", "Executioner's second")
+		expect.eq(B.comboNext({}, rng, P), nil, "nothing thrown yet")
+		expect.eq(B.comboNext({ "Right", "Left", "Overhead" }, rng, P), "Under", "a finished Cleaver can open Skewer")
+		-- every step of every combo is reachable, and following it to the end matches
+		for _, def in P.Combos.List do
+			local chain = { def.sequence[1] }
+			for i = 2, #def.sequence do
+				local options = {}
+				for _, pick in { 0, 0.34, 0.67, 0.999 } do
+					options[B.comboNext(chain, scripted({ pick }), P) or ""] = true
+				end
+				expect.truthy(options[def.sequence[i]], def.name .. " step " .. i .. " is offered")
+				table.insert(chain, def.sequence[i])
+			end
+			expect.eq(R.comboMatch(chain, P), def, def.name .. " completes")
+		end
+	end)
+
 	-- A failed roll means no defence at all.
 	test("defend sometimes does nothing", function()
 		local t = traits({ chamberSkill = 0.1, parrySkill = 0.6 })

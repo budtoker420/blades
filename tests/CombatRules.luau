@@ -374,6 +374,166 @@ function Tests.run()
 		expect.near(stam(s, T0 + 60), P.Stamina.Max, "capped")
 	end)
 
+	-- Named combos (Config.Combos) -----------------------------------------------------------
+
+	-- Throws seq as one chain (each next attack input late in the release
+	-- before it); landed[i] = true marks attack i as having connected.
+	local function chained(seq, landed)
+		local s = swinging(seq[1], T0)
+		for i = 2, #seq do
+			local cfg = A[s.action]
+			local rEnd = s.start + cfg.windup + cfg.release
+			if landed and landed[i - 1] then
+				s.hitAny = true
+			end
+			expect.eq(R.input(s, seq[i], rEnd - 0.05, i, P).kind, "Combo", "step " .. i .. " chains")
+			R.tick(s, rEnd + 0.001, P)
+			expect.truthy(s.combo, "step " .. i .. " scheduled")
+			R.tick(s, s.combo.began + 0.001, P)
+			expect.eq(s.action, seq[i], "step " .. i .. " action")
+		end
+		return s
+	end
+
+	test("combo list is well formed", function()
+		local C = P.Combos
+		expect.truthy(typeof(C.NeedHits) == "number" and C.NeedHits >= 0, "NeedHits")
+		expect.truthy(#C.List >= 3, "several combos")
+		local names = {}
+		for _, def in C.List do
+			expect.truthy(typeof(def.name) == "string" and not names[def.name], "unique name " .. tostring(def.name))
+			names[def.name] = true
+			expect.truthy(#def.sequence >= 2, def.name .. " has two or more attacks")
+			expect.truthy(C.NeedHits <= #def.sequence - 1, def.name .. " can meet NeedHits")
+			for _, action in def.sequence do
+				expect.truthy(A[action] and A[action].kind ~= "Parry", def.name .. ": " .. tostring(action) .. " is an attack")
+			end
+			expect.truthy(def.Damage == nil or def.Damage >= 1, def.name .. " Damage >= 1")
+			expect.truthy(def.Speed == nil or (def.Speed > 0 and def.Speed <= 1), def.name .. " Speed in (0, 1]")
+			expect.truthy(def.Drain == nil or def.Drain >= 0, def.name .. " Drain >= 0")
+			expect.truthy(def.Damage or def.Speed or def.Drain, def.name .. " does something")
+		end
+	end)
+
+	test("comboMatch finds a sequence at the end of the chain, the longest one", function()
+		for _, def in P.Combos.List do
+			local seq = def.sequence
+			expect.eq(R.comboMatch(seq, P), def, def.name .. " exact")
+			local partial = table.clone(seq)
+			table.remove(partial)
+			local m = R.comboMatch(partial, P)
+			expect.truthy(m == nil or #m.sequence < #seq, def.name .. " not matched before its finisher")
+		end
+		expect.eq(R.comboMatch({}, P), nil, "empty")
+		expect.eq(R.comboMatch({ "Right" }, P), nil, "a single attack")
+		-- Executioner ends with Cleaver's three attacks: the longer one wins
+		expect.eq(R.comboMatch({ "Stab", "Right", "Left", "Overhead" }, P).name, "Executioner", "longest")
+		expect.eq(R.comboMatch({ "Under", "Right", "Left", "Overhead" }, P).name, "Cleaver", "suffix")
+		expect.eq(R.comboMatch({ "Right", "Left", "Overhead", "Stab" }, P), nil, "sequence not at the end")
+	end)
+
+	test("a single attack and an unlisted chain finish nothing", function()
+		local s = swinging("Overhead", T0)
+		expect.eq((R.finisher(s, P)), nil, "fresh attack")
+		expect.eq(R.finisherDamage(s, P), 1, "damage")
+		expect.eq(R.finisherDrain(s, P), 0, "drain")
+		s = chained({ "Right", "Right", "Right" }, { true, true })
+		expect.eq((R.finisher(s, P)), nil, "unlisted chain")
+		expect.eq(R.finisherDamage(s, P), 1, "damage")
+	end)
+
+	-- Cleaver = Right, Left, Overhead: Damage 1.35, no Speed, no Drain.
+	test("a chained sequence makes its last attack the finisher; a landed hit empowers it", function()
+		local s = chained({ "Right", "Left", "Overhead" }, { true })
+		local def, hot = R.finisher(s, P)
+		expect.eq(def and def.name, "Cleaver", "finisher")
+		expect.truthy(hot, "empowered by the first hit")
+		expect.near(R.finisherDamage(s, P), 1.35, "damage")
+		expect.eq(R.finisherDrain(s, P), 0, "Cleaver has no drain")
+		s = chained({ "Right", "Left", "Overhead" }, { false, true })
+		expect.truthy(select(2, R.finisher(s, P)), "empowered by the second hit")
+	end)
+
+	test("with no earlier hit the finisher is named but not empowered", function()
+		expect.eq(P.Combos.NeedHits, 1, "NeedHits")
+		local s = chained({ "Right", "Left", "Overhead" }, nil)
+		local def, hot = R.finisher(s, P)
+		expect.eq(def and def.name, "Cleaver", "still the finisher")
+		expect.falsy(hot, "not empowered")
+		expect.eq(R.finisherDamage(s, P), 1, "no damage bonus")
+		-- the finisher's own hit does not count toward itself
+		s.hitAny = true
+		expect.falsy(select(2, R.finisher(s, P)), "own hit does not empower")
+	end)
+
+	-- Skewer = Overhead, Under, Stab with Speed 0.75: the stab's release starts
+	-- 0.75 x Combo.Time.Stab after the Under's release ends, hits or no hits.
+	test("a finisher's Speed brings it out sooner, with or without hits", function()
+		for _, landed in { false, true } do
+			local s = chained({ "Overhead", "Under" }, if landed then { true } else nil)
+			local rEnd = s.start + A.Under.windup + A.Under.release
+			R.input(s, "Stab", rEnd - 0.05, 3, P)
+			R.tick(s, rEnd + 0.001, P)
+			-- so soon that it begins the moment the Under's release ends
+			expect.eq(s.action, "Stab", "stab")
+			expect.near(s.start + A.Stab.windup, rEnd + P.Combo.Time.Stab * 0.75, "finisher release start")
+		end
+		-- an ordinary chained stab keeps the full combo time
+		local s = chained({ "Right", "Left" }, nil)
+		local rEnd = s.start + A.Left.windup + A.Left.release
+		R.input(s, "Stab", rEnd - 0.05, 3, P)
+		R.tick(s, rEnd + 0.001, P)
+		R.tick(s, s.combo.began + 0.001, P)
+		expect.near(s.start + A.Stab.windup, rEnd + P.Combo.Time.Stab, "plain combo release start")
+	end)
+
+	-- Undertow = Left, Right, Under with Drain 15: parrying the empowered
+	-- finisher costs Drain - Negation + 15; unempowered, the usual cost.
+	test("an empowered finisher costs more stamina to parry, and reports its name on a hit", function()
+		for _, landed in { true, false } do
+			local att = chained({ "Left", "Right", "Under" }, if landed then { true } else nil)
+			local t = att.start + A.Under.windup + 0.1
+			local def = fresh()
+			R.input(def, "ParryLow", t - 0.1, 1, P)
+			local out = R.resolveHit(att, def, t, true, P)
+			expect.eq(out.kind, "Parried", "parried")
+			expect.near(stam(def, t), P.Stamina.Max - drain - (if landed then 15 else 0), "defender stamina")
+		end
+		local att = chained({ "Left", "Right", "Under" }, { true })
+		local out = R.resolveHit(att, fresh(), att.start + A.Under.windup + 0.1, false, P)
+		expect.eq(out.kind, "Hit", "hit")
+		expect.eq(out.finisher, "Undertow", "named")
+		att = chained({ "Left", "Right", "Under" }, nil)
+		out = R.resolveHit(att, fresh(), att.start + A.Under.windup + 0.1, false, P)
+		expect.eq(out.finisher, nil, "not named when not empowered")
+	end)
+
+	-- A morph changes the chain's last attack: out of a finisher, or into one.
+	test("morphing swaps the chain's last attack: it can lose or gain the finisher", function()
+		local s = chained({ "Right", "Left", "Overhead" }, { true })
+		expect.eq(R.input(s, "Stab", s.began + 0.05, s.seq, P).kind, "Morph", "morph out")
+		expect.eq((R.finisher(s, P)), nil, "Right, Left, Stab finishes nothing")
+		s = chained({ "Overhead", "Under", "Right" }, { true })
+		expect.eq((R.finisher(s, P)), nil, "not yet")
+		expect.eq(R.input(s, "Stab", s.began + 0.05, s.seq, P).kind, "Morph", "morph in")
+		local def, hot = R.finisher(s, P)
+		expect.eq(def and def.name, "Skewer", "morphed into Skewer")
+		expect.truthy(hot, "empowered")
+	end)
+
+	test("the chain starts over with a fresh attack, and a parry clears it", function()
+		local s = chained({ "Right", "Left", "Overhead" }, { true })
+		R.tick(s, s.start + R.duration("Overhead", P) + 0.01, P)
+		expect.eq(s.action, nil, "ended")
+		expect.eq((R.finisher(s, P)), nil, "idle")
+		R.input(s, "Overhead", s.endedAt + 0.5, 9, P)
+		expect.eq((R.finisher(s, P)), nil, "fresh Overhead is no finisher")
+		expect.eq(#s.history, 1, "history restarted")
+		local d = fresh()
+		R.input(d, "ParryLeft", T0, 1, P)
+		expect.eq(#d.history, 0, "a parry holds no chain")
+	end)
+
 	-- Parry ------------------------------------------------------------------------------------
 
 	local function duel(attAction, defAction, defAt)

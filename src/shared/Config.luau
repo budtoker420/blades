@@ -65,6 +65,25 @@ Config.Combo = {
 	LateInput = 0.10, -- a combo may still be input this far into recovery
 }
 
+-- Named combos: chained attacks (Config.Combo) thrown in a listed order. The
+-- last attack of a sequence is its finisher. Speed scales the finisher's
+-- Combo.Time (it comes out sooner) and needs nothing but the sequence, so
+-- client and server always agree on the timing. Damage multiplies what the
+-- finisher does and Drain is extra stamina it costs to parry or chamber;
+-- both need NeedHits of the sequence's earlier attacks to have landed.
+-- A chain that ends with a longer sequence counts as the longer one. Every
+-- number is a proposal, tuned by feel.
+Config.Combos = {
+	NeedHits = 1,
+	List = {
+		{ name = "Cleaver", sequence = { "Right", "Left", "Overhead" }, Damage = 1.35 },
+		{ name = "Undertow", sequence = { "Left", "Right", "Under" }, Damage = 1.15, Drain = 15 },
+		{ name = "Skewer", sequence = { "Overhead", "Under", "Stab" }, Speed = 0.75, Damage = 1.15 },
+		{ name = "Reaper", sequence = { "Under", "Overhead", "Left" }, Speed = 0.8, Drain = 12 },
+		{ name = "Executioner", sequence = { "Stab", "Right", "Left", "Overhead" }, Damage = 1.6, Drain = 10 },
+	},
+}
+
 Config.Riposte = {
 	Window = 0.60, -- an attack this soon after a successful parry is a riposte
 	WindupScale = 0.75, -- riposte windup relative to a normal one
@@ -206,6 +225,7 @@ Config.Dummy = {
 	ChamberChance = 0.25,
 	ReactJitter = 0.06, -- random error on defensive timing
 	GuardRead = 0.85, -- chance a parrying bot or dummy picks a guard that stops the attack
+	ComboFollow = 0.7, -- chance a chaining bot continues a named combo (Config.Combos) when one fits
 	TurnRate = 120, -- degrees per second when FaceTarget is on
 	SightRange = 14,
 }
