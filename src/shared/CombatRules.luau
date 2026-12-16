@@ -758,23 +758,26 @@ function Rules.parryCovers(defLook: Vector3, defEye: Vector3, attackerPos: Vecto
 end
 
 -- Settles the attacker's blade reaching the defender. covered = parryCovers
--- for this hit. Mutates both states.
-function Rules.resolveHit(att: State, def: State, now: number, covered: boolean, P: any): Outcome
+-- for this hit. Mutates both states. P is the attacker's parameters, PD the
+-- defender's (their weapons may differ; PD defaults to P): what a parry
+-- costs is the attacker's Drain less the defender's ParryNegation.
+function Rules.resolveHit(att: State, def: State, now: number, covered: boolean, P: any, PD: any?): Outcome
+	local D = PD or P
 	local acfg = att.action and P.Actions[att.action]
 	if not acfg or acfg.kind == "Parry" or att.stopped then
 		return { kind = "None", flinched = false, disarmed = false, drain = 0 }
 	end
-	local drain = math.max(0, (P.Stamina.Drain[acfg.kind] or 0) - P.Stamina.ParryNegation)
+	local drain = math.max(0, (P.Stamina.Drain[acfg.kind] or 0) - D.Stamina.ParryNegation)
 	local extra = Rules.finisherDrain(att, P) -- an empowered finisher is heavier to stop
 	local armed = now >= def.disarmedUntil
 
 	local function block(kind: string, cost: number): Outcome
 		local out = { kind = kind, flinched = false, disarmed = false, drain = cost }
-		if cost > 0 and Rules.staminaAt(def, now, P) - cost <= 0 then
-			disarm(def, now, P) -- the block holds, but the weapon is lost
+		if cost > 0 and Rules.staminaAt(def, now, D) - cost <= 0 then
+			disarm(def, now, D) -- the block holds, but the weapon is lost
 			out.disarmed = true
 		else
-			Rules.spend(def, now, cost, P)
+			Rules.spend(def, now, cost, D)
 		end
 		Rules.onStopped(att, now, P)
 		return out
@@ -782,18 +785,18 @@ function Rules.resolveHit(att: State, def: State, now: number, covered: boolean,
 
 	-- parry: the block window is open (also through a riposte), covers it, and
 	-- the guard held is one that stops this attack
-	local blocking = covered and armed and now >= def.parryFrom and now <= def.parryUntil + P.Parry.LateTolerance
-	local wrongGuard = blocking and not Rules.parryStops(def.parryGuard, att.action, P)
+	local blocking = covered and armed and now >= def.parryFrom and now <= def.parryUntil + D.Parry.LateTolerance
+	local wrongGuard = blocking and not Rules.parryStops(def.parryGuard, att.action, D)
 	if blocking and not wrongGuard then
 		local out = block("Parried", (if def.parryEasy then 0 else drain) + extra)
 		if not out.disarmed then
-			Rules.onParrySuccess(def, now, P)
+			Rules.onParrySuccess(def, now, D)
 		end
 		return out
 	end
 
 	-- chamber: attacking into the attack with the matching one, just in time
-	local dcfg = def.action and P.Actions[def.action]
+	local dcfg = def.action and D.Actions[def.action]
 	if
 		covered
 		and armed
@@ -802,10 +805,10 @@ function Rules.resolveHit(att: State, def: State, now: number, covered: boolean,
 		and not def.riposte
 		and not def.stopped
 		and def.began >= att.began
-		and now - def.began <= P.Chamber.Window
+		and now - def.began <= D.Chamber.Window
 		and Rules.chambers(att.action :: string, def.action :: string, P)
 	then
-		return block("Chambered", (P.Stamina.ChamberCost or drain) + extra)
+		return block("Chambered", (D.Stamina.ChamberCost or drain) + extra)
 	end
 
 	-- hit: interrupts a windup (not a riposte's) or an unfinished parry
@@ -827,12 +830,12 @@ function Rules.resolveHit(att: State, def: State, now: number, covered: boolean,
 		att.stamina = math.min(P.Stamina.Max, Rules.staminaAt(att, now, P) + gain)
 		att.staminaAt = now
 	end
-	Rules.onHurt(def, now, P)
+	Rules.onHurt(def, now, D)
 	local flinched = false
 	if dcfg and not def.riposte then
-		local phase = Rules.phaseOf(def, now, P)
+		local phase = Rules.phaseOf(def, now, D)
 		if phase == "Windup" or (dcfg.kind == "Parry" and phase == "Release") then
-			Rules.onFlinched(def, now, P)
+			Rules.onFlinched(def, now, D)
 			flinched = true
 		end
 	end
@@ -890,10 +893,16 @@ end
 
 -- Multiplier of the damage the wearer takes from an attack of `kind`
 -- ("Strike" / "Stab"); 1 without armour or for a kind the set does not list.
+-- P is the attacker's: its weapon's ArmorPierce is the share of the armour's
+-- protection that is ignored (0 none, 1 all of it).
 function Rules.armorDamage(armor: any, kind: string, P: any): number
 	local set = armorSet(armor, P)
 	local m = set and set.Damage and set.Damage[kind]
-	return if type(m) == "number" then m else 1
+	if type(m) ~= "number" then
+		return 1
+	end
+	local pierce = if type(P.ArmorPierce) == "number" then math.clamp(P.ArmorPierce, 0, 1) else 0
+	return 1 - (1 - m) * (1 - pierce)
 end
 
 -- Multiplier of the wearer's walk speed (moveScale applies it); 1 without armour.

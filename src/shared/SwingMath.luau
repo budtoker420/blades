@@ -484,13 +484,26 @@ local function buildTrack(spec: Spec, cfg: any): Track
 	return track
 end
 
-local TRACKS: { [string]: Track } = {}
-for name, spec in SPECS do
-	local cfg = Config.Actions[name]
-	if cfg then
-		TRACKS[name] = buildTrack(spec, cfg)
+-- Tracks are the same paths for every weapon, timed by that weapon's
+-- actions (Config.forWeapon): a heavier weapon swings the same arc slower.
+local TRACK_SETS: { [string]: { [string]: Track } } = {}
+local function tracksFor(weapon: string?): ({ [string]: Track }, any)
+	local P = Config.forWeapon(weapon)
+	local key = P.Weapon or "default"
+	local set = TRACK_SETS[key]
+	if not set then
+		set = {}
+		for name, spec in SPECS do
+			local cfg = P.Actions[name]
+			if cfg then
+				set[name] = buildTrack(spec, cfg)
+			end
+		end
+		TRACK_SETS[key] = set
 	end
+	return set, P
 end
+local TRACKS = tracksFor(nil)
 
 local function evaluate(track: Track, t: number): CFrame
 	local pos, dir, edge = shapeAt(track, paramAt(track, lengthAt(track, t)))
@@ -508,8 +521,9 @@ local function evaluate(track: Track, t: number): CFrame
 	return sword(pos, dir, edge)
 end
 
-function SwingMath.duration(action: string): number
-	local cfg = Config.Actions[action]
+-- `weapon` (here and below): the weapon whose timing applies; nil = the default.
+function SwingMath.duration(action: string, weapon: string?): number
+	local cfg = Config.forWeapon(weapon).Actions[action]
 	if not cfg then
 		return 0
 	end
@@ -518,9 +532,10 @@ end
 
 -- Returns the eye-space sword pose, the phase name and progress through it.
 -- Phases: "Idle", "Windup", "Release", "Recovery".
-function SwingMath.poseAt(action: string, t: number): (CFrame, string, number)
-	local cfg = Config.Actions[action]
-	local track = TRACKS[action]
+function SwingMath.poseAt(action: string, t: number, weapon: string?): (CFrame, string, number)
+	local tracks, P = tracksFor(weapon)
+	local cfg = P.Actions[action]
+	local track = tracks[action]
 	if not cfg or not track or t < 0 or t >= cfg.windup + cfg.release + cfg.recovery then
 		return IDLE, "Idle", 0
 	end
@@ -554,9 +569,10 @@ end
 -- windup, and how far the return to rest has got (0 at the cut, 1 at rest).
 -- At since = 0 it is exactly poseAt(action, cut); from RecoverTime on it is
 -- the rest pose.
-function SwingMath.feintPose(action: string, cut: number, since: number): (CFrame, number)
-	local cfg = Config.Actions[action]
-	local track = TRACKS[action]
+function SwingMath.feintPose(action: string, cut: number, since: number, weapon: string?): (CFrame, number)
+	local tracks, P = tracksFor(weapon)
+	local cfg = P.Actions[action]
+	local track = tracks[action]
 	local total = SwingMath.feintRecoverTime()
 	if not cfg or not track or since >= total or total <= 0 then
 		return IDLE, 1

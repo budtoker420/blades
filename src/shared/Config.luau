@@ -269,4 +269,118 @@ Config.Dummy = {
 	SightRange = 14,
 }
 
+-- Weapons -----------------------------------------------------------------------------
+-- Everything above describes the longsword. Each other weapon lists only what
+-- differs: a table here is merged over the table of the same name above
+-- (Actions per action, Stamina, Combo, TurnCap, Movement ...), so a weapon
+-- is read as "the longsword, except". Config.forWeapon(name) gives the
+-- merged parameters; the rules are always handed those of the fighter they
+-- act for (CombatRules takes the attacker's and the defender's separately).
+--   Asset        the model in ReplicatedStorage.Assets
+--   Blade        where it hits, studs from the grip along the weapon: Base to
+--                Tip, and Edge off the axis (an axe's edge stands off its
+--                haft). The model's own attributes win once it is imported.
+--   ArmorPierce  share of the target's armour this weapon ignores (0 to 1)
+-- Greatsword: longer and heavier than the longsword. Slower to start and to
+-- recover, hits harder, costs more to swing and more to parry, parries well.
+-- Battleaxe: the armour breaker. Short hitting part far out on a long haft,
+-- the slowest windup, the hardest strike and the dearest to parry; its thrust
+-- is a weak poke with the head, and it is a poor weapon to parry with.
+-- Numbers start from Mordhau's ratios to its longsword and are tuned by feel.
+Config.DefaultWeapon = "Longsword"
+Config.WeaponOrder = { "Longsword", "Greatsword", "Battleaxe" }
+Config.Weapons = {
+	Longsword = {
+		Asset = "Longsword",
+		Blade = { Base = 0.346, Tip = 2.941, Edge = 0 },
+		ArmorPierce = 0,
+	},
+	Greatsword = {
+		Asset = "Greatsword",
+		Blade = { Base = 0.75, Tip = 3.55, Edge = 0 },
+		ArmorPierce = 0.1,
+		Actions = {
+			Right = { windup = 0.56, release = 0.45, recovery = 0.70, damage = 50 },
+			Left = { windup = 0.56, release = 0.45, recovery = 0.70, damage = 50 },
+			Overhead = { windup = 0.58, release = 0.43, recovery = 0.75, damage = 56 },
+			Under = { windup = 0.54, release = 0.43, recovery = 0.68, damage = 44 },
+			Stab = { windup = 0.60, release = 0.30, recovery = 0.68, damage = 38 },
+		},
+		Combo = { Time = { Strike = 0.74, Stab = 0.82 } },
+		Stamina = {
+			AttackCost = { Strike = 7, Stab = 5 },
+			MissCost = { Strike = 11, Stab = 10 },
+			Drain = { Strike = 29, Stab = 26 },
+			ParryNegation = 13,
+		},
+	},
+	Battleaxe = {
+		Asset = "Battleaxe",
+		Blade = { Base = 2.35, Tip = 3.05, Edge = 0.48 },
+		ArmorPierce = 0.6,
+		Actions = {
+			Right = { windup = 0.58, release = 0.40, recovery = 0.74, damage = 56 },
+			Left = { windup = 0.58, release = 0.40, recovery = 0.74, damage = 56 },
+			Overhead = { windup = 0.60, release = 0.38, recovery = 0.78, damage = 62 },
+			Under = { windup = 0.56, release = 0.38, recovery = 0.72, damage = 48 },
+			Stab = { windup = 0.52, release = 0.26, recovery = 0.62, damage = 20 },
+		},
+		Combo = { Time = { Strike = 0.78, Stab = 0.74 } },
+		Stamina = {
+			AttackCost = { Strike = 8, Stab = 4 },
+			MissCost = { Strike = 12, Stab = 8 },
+			Drain = { Strike = 33, Stab = 18 },
+			ParryNegation = 8,
+		},
+	},
+}
+
+local function merged(base: any, over: any): any
+	local out = table.clone(base)
+	for key, value in over do
+		local b = base[key]
+		out[key] = if type(value) == "table" and type(b) == "table" then merged(b, value) else value
+	end
+	return out
+end
+
+Config.Weapon = Config.DefaultWeapon -- the weapon these parameters are for
+
+local forWeapon: { [string]: any } = {}
+
+-- Parameters for a weapon: this table bent by Config.Weapons[name]. The
+-- default weapon, an unknown name or nil: this table itself. Do not write to
+-- what it returns.
+function Config.forWeapon(name: any): any
+	local def = if type(name) == "string" then Config.Weapons[name] else nil
+	if not def or name == Config.DefaultWeapon then
+		return Config
+	end
+	local P = forWeapon[name]
+	if not P then
+		P = {}
+		for key, value in def do
+			local base = (Config :: any)[key]
+			P[key] = if type(value) == "table" and type(base) == "table" then merged(base, value) else value
+		end
+		P.Weapon = name
+		if P.Actions then
+			-- every guard is this weapon's parry in time
+			for guard in Config.Parry.Guards do
+				P.Actions[guard] = table.clone(P.Actions.Parry)
+			end
+		end
+		setmetatable(P, { __index = Config })
+		forWeapon[name] = P
+	end
+	return P
+end
+
+-- default-weapon scalars, so P.ArmorPierce / P.Blade / P.Asset read on any P
+for key, value in Config.Weapons[Config.DefaultWeapon] do
+	if (Config :: any)[key] == nil then
+		(Config :: any)[key] = value
+	end
+end
+
 return Config

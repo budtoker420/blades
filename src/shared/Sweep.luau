@@ -7,12 +7,15 @@ local Sweep = {}
 Sweep.__index = Sweep
 
 export type Sweep = typeof(setmetatable(
-	{} :: { params: RaycastParams, base: number, tip: number, samples: number, prev: { Vector3 }? },
+	{} :: { params: RaycastParams, base: number, tip: number, samples: number, edge: number, prev: { Vector3 }? },
 	Sweep
 ))
 
-function Sweep.new(params: RaycastParams, base: number, tip: number, samples: number): Sweep
-	return setmetatable({ params = params, base = base, tip = tip, samples = samples, prev = nil }, Sweep)
+-- base .. tip: the hitting part, studs from the pivot along the weapon.
+-- edge: how far the cutting edge stands off that axis along the pivot's
+-- UpVector (0 for a sword; an axe's edge runs beside its haft).
+function Sweep.new(params: RaycastParams, base: number, tip: number, samples: number, edge: number?): Sweep
+	return setmetatable({ params = params, base = base, tip = tip, samples = samples, edge = edge or 0, prev = nil }, Sweep)
 end
 
 function Sweep.reset(self: Sweep)
@@ -25,7 +28,7 @@ function Sweep.step(self: Sweep, swordCFrame: CFrame, out: { RaycastResult })
 	local cur = table.create(n)
 	for i = 1, n do
 		local along = self.base + (self.tip - self.base) * ((i - 1) / (n - 1))
-		cur[i] = swordCFrame * Vector3.new(0, 0, -along)
+		cur[i] = swordCFrame * Vector3.new(0, self.edge, -along)
 	end
 
 	local line = workspace:Raycast(cur[1], cur[n] - cur[1], self.params)

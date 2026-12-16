@@ -377,6 +377,127 @@ function Tests.run()
 		expect.near(stam(s, T0 + 60), P.Stamina.Max, "capped")
 	end)
 
+	-- Weapons (Config.Weapons, Config.forWeapon) -------------------------------------------------
+
+	local ATTACK_NAMES = { "Right", "Left", "Overhead", "Under", "Stab" }
+
+	test("every weapon gives complete parameters; the default weapon is Config itself", function()
+		expect.eq(P.forWeapon(P.DefaultWeapon), P, "default weapon")
+		expect.eq(P.forWeapon(nil), P, "nil")
+		expect.eq(P.forWeapon("NoSuchWeapon"), P, "unknown name")
+		expect.eq(P.Weapon, P.DefaultWeapon, "Config names its weapon")
+		expect.truthy(#P.WeaponOrder >= 3, "three or more weapons")
+		for _, name in P.WeaponOrder do
+			local def = P.Weapons[name]
+			expect.truthy(def, name .. " is defined")
+			local W = P.forWeapon(name)
+			expect.eq(W.Weapon, name, name .. " names itself")
+			expect.eq(P.forWeapon(name), W, name .. " is cached")
+			for action, base in A do
+				local cfg = W.Actions[action]
+				expect.truthy(cfg, name .. " has " .. action)
+				expect.eq(cfg.kind, base.kind, name .. " " .. action .. " kind")
+				expect.truthy(cfg.windup > 0 and cfg.release > 0 and cfg.recovery > 0, name .. " " .. action .. " timings")
+			end
+			for guard in P.Parry.Guards do
+				for _, key in { "windup", "release", "recovery" } do
+					expect.eq(W.Actions[guard][key], W.Actions.Parry[key], name .. " " .. guard .. " " .. key)
+				end
+			end
+			-- what a weapon does not list is the longsword's
+			expect.eq(W.Parry, P.Parry, name .. " shares Parry")
+			expect.eq(W.Combos, P.Combos, name .. " shares Combos")
+			expect.eq(W.Stamina.Max, P.Stamina.Max, name .. " Stamina.Max")
+			expect.eq(W.Stamina.FeintCost, P.Stamina.FeintCost, name .. " FeintCost")
+			expect.truthy(W.Blade.Tip > W.Blade.Base and W.Blade.Base >= 0, name .. " blade")
+			expect.truthy(W.ArmorPierce >= 0 and W.ArmorPierce <= 1, name .. " ArmorPierce")
+		end
+		-- the longsword's own tables were not written to
+		expect.eq(A.Right.windup, P.Actions.Right.windup, "base untouched")
+	end)
+
+	-- The characters the weapons are meant to have (Config.Weapons' comment).
+	test("greatsword is the longsword made heavier; battleaxe is the armour breaker", function()
+		local G, X = P.forWeapon("Greatsword"), P.forWeapon("Battleaxe")
+		for _, a in { "Right", "Left", "Overhead", "Under" } do
+			expect.truthy(G.Actions[a].windup > A[a].windup, "greatsword " .. a .. " winds up slower")
+			expect.truthy(G.Actions[a].recovery > A[a].recovery, "greatsword " .. a .. " recovers slower")
+			expect.truthy(G.Actions[a].damage > A[a].damage, "greatsword " .. a .. " hits harder")
+			expect.truthy(X.Actions[a].windup > G.Actions[a].windup, "battleaxe " .. a .. " winds up slowest")
+			expect.truthy(X.Actions[a].damage > G.Actions[a].damage, "battleaxe " .. a .. " hits hardest")
+		end
+		expect.truthy(G.Actions.Stab.damage > A.Stab.damage, "greatsword thrust is stronger")
+		expect.truthy(X.Actions.Stab.damage < A.Stab.damage, "battleaxe thrust is a weak poke")
+		expect.truthy(G.Blade.Tip > P.Blade.Tip, "greatsword reaches further")
+		expect.truthy(X.Blade.Edge > 0 and P.Blade.Edge == 0, "only the axe's edge stands off its haft")
+		expect.truthy(X.Blade.Tip - X.Blade.Base < (P.Blade.Tip - P.Blade.Base) / 2, "the axe hits with a short head")
+		local S, GS, XS = P.Stamina, G.Stamina, X.Stamina
+		expect.truthy(XS.Drain.Strike > GS.Drain.Strike and GS.Drain.Strike > S.Drain.Strike, "dearer to parry: axe > greatsword > longsword")
+		expect.truthy(GS.ParryNegation > S.ParryNegation and S.ParryNegation > XS.ParryNegation, "parries best: greatsword > longsword > axe")
+		expect.truthy(XS.AttackCost.Strike > GS.AttackCost.Strike and GS.AttackCost.Strike > S.AttackCost.Strike, "dearer to swing")
+		expect.truthy(X.ArmorPierce > G.ArmorPierce and G.ArmorPierce >= P.ArmorPierce, "the axe ignores the most armour")
+		expect.truthy(G.Combo.Time.Strike > P.Combo.Time.Strike, "greatsword chains slower")
+	end)
+
+	test("a fighter acts on its own weapon's timings and costs", function()
+		local G = P.forWeapon("Greatsword")
+		local s = R.new(T0, G)
+		expect.eq(R.input(s, "Right", T0, 1, G).kind, "Start", "start")
+		expect.near(R.staminaAt(s, T0, G), G.Stamina.Max - G.Stamina.AttackCost.Strike, "greatsword swing cost")
+		local between = T0 + (A.Right.windup + G.Actions.Right.windup) / 2
+		expect.eq((R.phaseOf(s, between, G)), "Windup", "still winding up where a longsword would be released")
+		local l = swinging("Right", T0)
+		expect.eq((R.phaseOf(l, between, P)), "Release", "the longsword is")
+		expect.near(R.duration("Right", G), G.Actions.Right.windup + G.Actions.Right.release + G.Actions.Right.recovery, "duration")
+	end)
+
+	-- What a parry costs: the attacker's Drain less the defender's ParryNegation.
+	test("resolveHit takes the attacker's and the defender's weapons separately", function()
+		local X = P.forWeapon("Battleaxe")
+		-- axe strike into a longsword guard
+		local att = R.new(T0, X)
+		R.input(att, "Right", T0, 1, X)
+		local t = T0 + X.Actions.Right.windup + 0.1
+		local def = fresh()
+		R.input(def, "ParryLeft", t - 0.1, 1, P)
+		local out = R.resolveHit(att, def, t, true, X, P)
+		expect.eq(out.kind, "Parried", "axe parried")
+		expect.near(stam(def, t), P.Stamina.Max - (X.Stamina.Drain.Strike - P.Stamina.ParryNegation), "longsword pays the axe's drain less its own negation")
+		expect.near(att.lockUntil, t + X.ParriedStun, "attacker stunned")
+		-- longsword strike into an axe guard
+		att = swinging("Right", T0)
+		t = T0 + A.Right.windup + 0.1
+		def = R.new(T0, X)
+		R.input(def, "ParryLeft", t - 0.1, 1, X)
+		out = R.resolveHit(att, def, t, true, P, X)
+		expect.eq(out.kind, "Parried", "longsword parried")
+		expect.near(R.staminaAt(def, t, X), X.Stamina.Max - (P.Stamina.Drain.Strike - X.Stamina.ParryNegation), "axe pays the longsword's drain less its own negation")
+		-- a hit lands by the attacker's rules and flinches by the defender's
+		att = R.new(T0, X)
+		R.input(att, "Right", T0, 1, X)
+		def = fresh()
+		R.input(def, "Overhead", T0 + 0.3, 1, P)
+		out = R.resolveHit(att, def, T0 + X.Actions.Right.windup + 0.05, false, X, P)
+		expect.eq(out.kind, "Hit", "hit")
+		expect.truthy(out.flinched, "longsword windup flinched")
+		expect.near(R.staminaAt(att, T0 + X.Actions.Right.windup + 0.05, X), X.Stamina.Max - X.Stamina.AttackCost.Strike + math.min(X.Stamina.AttackCost.Strike, X.Stamina.HitGain), "HitGain, capped at Max")
+	end)
+
+	-- ArmorPierce: the share of the armour's protection the weapon ignores.
+	test("armour protects less against a weapon that pierces it", function()
+		local X = P.forWeapon("Battleaxe")
+		for set, cfg in P.Armor do
+			for kind, m in cfg.Damage do
+				expect.near(R.armorDamage(set, kind, P), 1 - (1 - m) * (1 - P.ArmorPierce), "longsword vs " .. set .. " " .. kind)
+				expect.near(R.armorDamage(set, kind, X), 1 - (1 - m) * (1 - X.ArmorPierce), "battleaxe vs " .. set .. " " .. kind)
+				expect.truthy(R.armorDamage(set, kind, X) > R.armorDamage(set, kind, P), "the axe gets more through " .. set)
+				expect.truthy(R.armorDamage(set, kind, X) <= 1, "never more than bare")
+			end
+		end
+		expect.eq(R.armorDamage(nil, "Strike", X), 1, "no armour")
+		expect.eq(P.ArmorPierce, 0, "the longsword pierces nothing: armour numbers mean what they say")
+	end)
+
 	-- Stamina economy ---------------------------------------------------------------------------
 
 	test("throwing an attack costs AttackCost at once, a parry nothing", function()

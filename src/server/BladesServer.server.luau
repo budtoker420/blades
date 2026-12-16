@@ -22,6 +22,7 @@ local Blades = ReplicatedStorage:WaitForChild("Blades")
 local Config = require(Blades.Config)
 local SwingMath = require(Blades.SwingMath)
 local Sweep = require(Blades.Sweep)
+local Weapons = require(Blades.Weapons)
 local Rules = require(Blades.CombatRules)
 local BotBrain = require(Blades.BotBrain)
 local DebugBus = require(Blades:WaitForChild("DebugBus")) -- no-op hooks unless BladesDebugServer is on
@@ -34,11 +35,9 @@ local HitRemote = Remotes.Hit :: RemoteEvent
 local FeedbackRemote = Remotes.Feedback :: RemoteEvent
 local LookRemote = Remotes.Look :: UnreliableRemoteEvent
 
-local swordAsset = ReplicatedStorage:WaitForChild("Assets"):WaitForChild("Longsword")
-local BLADE_BASE = swordAsset:GetAttribute("BladeBase") :: number
-local BLADE_TIP = swordAsset:GetAttribute("BladeTip") :: number
-local MAX_REACH = SwingMath.maxReach(BLADE_TIP)
-local THREAT_ALONG = BLADE_BASE + (BLADE_TIP - BLADE_BASE) * 0.6 -- blade point used for parry aim
+-- Weapons differ (Config.Weapons): every fighter's Info carries its weapon,
+-- that weapon's parameters (P) and where it hits (geom), and the rules are
+-- always handed the parameters of the fighter they act for.
 
 local CLAIMS = { Start = true, Queued = true, Combo = true, Morph = true, Feint = true, FeintParry = true }
 
@@ -82,6 +81,9 @@ type Info = {
 	rules: Rules.State,
 	hit: { [Model]: boolean }, -- targets struck by the current swing
 	hitSeq: number,
+	weapon: string, -- what it carries (Weapons.of)...
+	P: any, -- ...that weapon's parameters (Config.forWeapon)...
+	geom: Weapons.Geometry, -- ...and where it hits
 	sweep: any?,
 	sweepKey: string,
 	lastT: number,
@@ -106,8 +108,12 @@ end
 local function infoOf(model: Model): Info
 	local info = infos[model]
 	if not info then
+		local weapon = Weapons.of(model)
 		info = {
-			rules = Rules.new(now(), Config),
+			weapon = weapon,
+			P = Config.forWeapon(weapon),
+			geom = Weapons.geometry(weapon),
+			rules = Rules.new(now(), Config.forWeapon(weapon)),
 			hit = {},
 			hitSeq = -1,
 			sweep = nil,
@@ -124,6 +130,18 @@ local function infoOf(model: Model): Info
 			bot = nil,
 		}
 		infos[model] = info
+		-- a new weapon: its parameters and reach, and a fresh combat state
+		model:GetAttributeChangedSignal(Weapons.Attribute):Connect(function()
+			local i = infos[model]
+			if i and i.weapon ~= Weapons.of(model) then
+				i.weapon = Weapons.of(model)
+				i.P = Config.forWeapon(i.weapon)
+				i.geom = Weapons.geometry(i.weapon)
+				i.sweep = nil
+				i.rules = Rules.new(now(), i.P)
+				i.plans = {}
+			end
+		end)
 	end
 	return info
 end
@@ -162,7 +180,7 @@ local function publish(model: Model, info: Info)
 	setIfChanged(model, pub, "BladeRegenAt", s.regenAt)
 	setIfChanged(model, pub, "BladeDisarmedUntil", s.disarmedUntil)
 	-- the named combo the current attack finishes ("" when none), for tells
-	local finisher = Rules.finisher(s, Config)
+	local finisher = Rules.finisher(s, info.P)
 	setIfChanged(model, pub, "BladeFinisher", if finisher then finisher.name else "")
 end
 
@@ -211,14 +229,14 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 
 	local t = now()
 	local tinfo = infoOf(target)
-	Rules.tick(tinfo.rules, t, Config)
+	Rules.tick(tinfo.rules, t, tinfo.P)
 	-- parry aim: where the attacker's blade is now, seen from the defender's eye
-	local sword = eyeOf(attacker, aRoot) * SwingMath.poseAt(s.action :: string, t - s.start)
-	local threat = sword.Position + sword.LookVector * THREAT_ALONG
+	local sword = eyeOf(attacker, aRoot) * SwingMath.poseAt(s.action :: string, t - s.start, info.weapon)
+	local threat = sword.Position + sword.LookVector * info.geom.threat + sword.UpVector * info.geom.edge
 	local eye = eyeOf(target, tRoot)
-	local covered = Rules.parryCovers(eye.LookVector, eye.Position, aRoot.Position, threat, Config)
-	local cfg = Config.Actions[s.action :: string]
-	local outcome = Rules.resolveHit(s, tinfo.rules, t, covered, Config)
+	local covered = Rules.parryCovers(eye.LookVector, eye.Position, aRoot.Position, threat, tinfo.P)
+	local cfg = info.P.Actions[s.action :: string]
+	local outcome = Rules.resolveHit(s, tinfo.rules, t, covered, info.P, tinfo.P)
 	publish(attacker, info)
 	publish(target, tinfo)
 
@@ -240,9 +258,9 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 	local zone = part.Name == "HumanoidRootPart" and "Torso" or part.Name
 	local mult = Config.ZoneMultiplier[zone] or Config.LimbMultiplier
 	-- the target's armour takes its share (Config.Armor), so it can save a life and a limb
-	mult *= Rules.armorDamage(target:GetAttribute("Armor"), cfg.kind, Config)
+	mult *= Rules.armorDamage(target:GetAttribute("Armor"), cfg.kind, info.P)
 	-- an empowered combo finisher (Config.Combos) hits harder
-	mult *= Rules.finisherDamage(s, Config)
+	mult *= Rules.finisherDamage(s, info.P)
 	local damage = math.floor(cfg.damage * mult + 0.5)
 	local lethal = damage >= hum.Health
 	if lethal then
@@ -255,7 +273,7 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 		-- a dummy does not die: it drops as a ragdoll, idle and out of the
 		-- fight, and stands up whole after Config.Ragdoll.DownTime (a duel
 		-- holds it down until the round resets it: duelNote, resetBot)
-		tinfo.rules = Rules.new(t, Config)
+		tinfo.rules = Rules.new(t, tinfo.P)
 		tinfo.plans = {}
 		tinfo.nextAttack = t + Config.Ragdoll.DownTime + 1
 		publish(target, tinfo)
@@ -309,7 +327,7 @@ ActionRemote.OnServerEvent:Connect(function(player, seq, input, pitch, claim)
 	end
 	local info = infoOf(model)
 	local s = info.rules
-	local result = Rules.input(s, input, now(), seq, Config, claim, true)
+	local result = Rules.input(s, input, now(), seq, info.P, claim, true)
 	if result.kind == "Ignored" then
 		print(`[Blades] {player.Name}: {input} ({claim or "?"}) ignored: {result.reason}`)
 		-- let the client fall back to what the server has
@@ -340,9 +358,9 @@ HitRemote.OnServerEvent:Connect(function(player, seq, target, partName)
 	local info = infoOf(character :: Model)
 	local s = info.rules
 	local t = now()
-	Rules.tick(s, t, Config)
+	Rules.tick(s, t, info.P)
 	publish(character :: Model, info)
-	local cfg = s.action and Config.Actions[s.action]
+	local cfg = s.action and info.P.Actions[s.action]
 	if not cfg or s.seq ~= seq or cfg.kind == "Parry" then
 		return reject(player, "no matching swing")
 	end
@@ -360,7 +378,7 @@ HitRemote.OnServerEvent:Connect(function(player, seq, target, partName)
 		return reject(player, "bad part")
 	end
 	local offset = part.Position - root.Position
-	if offset.Magnitude > MAX_REACH + v.RangeTolerance then
+	if offset.Magnitude > info.geom.reach + v.RangeTolerance then
 		return reject(player, string.format("out of range (%.1f studs)", offset.Magnitude))
 	end
 	local flat = offset * Vector3.new(1, 0, 1)
@@ -369,7 +387,7 @@ HitRemote.OnServerEvent:Connect(function(player, seq, target, partName)
 	end
 	-- the camera turn cap, seen through the character's facing
 	if info.turnSeq == seq then
-		local limit = Rules.maxTurn(cfg.kind, t - info.turnFrom, Config)
+		local limit = Rules.maxTurn(cfg.kind, t - info.turnFrom, info.P)
 		if info.turn > limit then
 			return reject(player, string.format("turned %.0f deg in %.2f s", info.turn, t - info.turnFrom))
 		end
@@ -389,7 +407,7 @@ local function stepWalk(model: Model, info: Info, root: BasePart, t: number, dt:
 	local v = root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)
 	local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
 	local forward = if v.Magnitude > 0.5 and look.Magnitude > 1e-3 then look.Unit:Dot(v.Unit) else nil
-	local mult, eased = Rules.moveStep(walkSmooth[model] or 1, info.rules, t, dt, Config, forward, model:GetAttribute("Armor"))
+	local mult, eased = Rules.moveStep(walkSmooth[model] or 1, info.rules, t, dt, info.P, forward, model:GetAttribute("Armor"))
 	walkSmooth[model] = eased
 	local speed = math.floor(Config.Movement.WalkSpeed * mult * 10 + 0.5) / 10
 	if math.abs(hum.WalkSpeed - speed) >= 0.1 then
@@ -398,6 +416,12 @@ local function stepWalk(model: Model, info: Info, root: BasePart, t: number, dt:
 end
 
 local function onCharacter(character: Model)
+	-- a player keeps the weapon they chose across respawns (Player attribute)
+	local owner = Players:GetPlayerFromCharacter(character)
+	local chosen = owner and owner:GetAttribute(Weapons.Attribute)
+	if chosen ~= nil then
+		character:SetAttribute(Weapons.Attribute, Weapons.resolve(chosen))
+	end
 	CollectionService:AddTag(character, "Combatant")
 	infos[character] = nil
 	local info = infoOf(character)
@@ -407,7 +431,7 @@ local function onCharacter(character: Model)
 	if hum and hum:IsA("Humanoid") then
 		-- only a real jump costs stamina (never spawning or landing)
 		hum.StateChanged:Connect(function(old, new)
-			if infos[character] == info and Rules.onMoveState(info.rules, old.Name, new.Name, now(), Config) then
+			if infos[character] == info and Rules.onMoveState(info.rules, old.Name, new.Name, now(), info.P) then
 				publish(character, info)
 			end
 		end)
@@ -454,8 +478,8 @@ end
 
 local function act(dummy: Model, info: Info, input: string, t: number): Rules.Result
 	local s = info.rules
-	local seq = if input == "Feint" or Rules.classify(s, input, t, Config) == "Morph" then s.seq else s.seq + 1
-	local result = Rules.input(s, input, t, seq, Config)
+	local seq = if input == "Feint" or Rules.classify(s, input, t, info.P) == "Morph" then s.seq else s.seq + 1
+	local result = Rules.input(s, input, t, seq, info.P)
 	publish(dummy, info)
 	return result
 end
@@ -501,7 +525,7 @@ local function defend(dummy: Model, info: Info, root: BasePart, t: number)
 			continue
 		end
 		local os_ = other.rules
-		local kind = Rules.kindOf(os_.action, Config)
+		local kind = Rules.kindOf(os_.action, other.P)
 		if not kind or kind == "Parry" or os_.stopped then
 			continue
 		end
@@ -509,25 +533,25 @@ local function defend(dummy: Model, info: Info, root: BasePart, t: number)
 		if info.judged[model] == key then
 			continue
 		end
-		local phase = Rules.phaseOf(os_, t, Config)
+		local phase = Rules.phaseOf(os_, t, other.P)
 		local oRoot = model:FindFirstChild("HumanoidRootPart")
 		if phase ~= "Windup" or not oRoot or not oRoot:IsA("BasePart") then
 			continue
 		end
 		local offset = root.Position - oRoot.Position
-		if offset.Magnitude > MAX_REACH + 1.5 then
+		if offset.Magnitude > other.geom.reach + 1.5 then
 			continue
 		end
 		info.judged[model] = key
-		local cfg = Config.Actions[os_.action :: string]
+		local cfg = other.P.Actions[os_.action :: string]
 		local releaseAt = os_.start + cfg.windup
 		local roll = rng:NextNumber()
 		local jitter = (rng:NextNumber() * 2 - 1) * D.ReactJitter
 		if roll < D.ParryChance then
 			-- centred on the expected hit: the block window is short
-			local hitAt = BotBrain.hitEta(os_.action :: string, releaseAt, Config)
-			local guard = BotBrain.chooseGuard(os_.action :: string, rng :: any, Config)
-			table.insert(info.plans, { at = hitAt - BotBrain.parryLead(Config) + jitter, input = guard })
+			local hitAt = BotBrain.hitEta(os_.action :: string, releaseAt, other.P)
+			local guard = BotBrain.chooseGuard(os_.action :: string, rng :: any, info.P)
+			table.insert(info.plans, { at = hitAt - BotBrain.parryLead(info.P) + jitter, input = guard })
 		elseif roll < D.ParryChance + D.ChamberChance and not info.rules.action then
 			table.insert(info.plans, { at = releaseAt - 0.05 + jitter, input = os_.action :: string })
 		end
@@ -556,7 +580,7 @@ local function think(dummy: Model, info: Info, root: BasePart, t: number, dt: nu
 	if dummy:GetAttribute("AutoAttack") and not s.action and t >= info.nextAttack then
 		local range = D.AttackInterval
 		info.nextAttack = t + range[1] + rng:NextNumber() * (range[2] - range[1])
-		if foe and dummy:GetAttribute("FaceTarget") and ((foeRoot :: BasePart).Position - root.Position).Magnitude > MAX_REACH + 4 then
+		if foe and dummy:GetAttribute("FaceTarget") and ((foeRoot :: BasePart).Position - root.Position).Magnitude > info.geom.reach + 4 then
 			return -- nobody close enough to swing at
 		end
 		local action = DebugBus.dummyAction(dummy) or randomAttack()
@@ -564,7 +588,7 @@ local function think(dummy: Model, info: Info, root: BasePart, t: number, dt: nu
 		if s.action ~= action then
 			return
 		end
-		local cfg = Config.Actions[action]
+		local cfg = info.P.Actions[action]
 		local windupLeft = s.start + cfg.windup - t
 		local roll = rng:NextNumber()
 		if roll < D.FeintChance then
@@ -589,7 +613,7 @@ local function sweepDummy(dummy: Model, info: Info, root: BasePart, t: number)
 		local params = RaycastParams.new()
 		params.FilterType = Enum.RaycastFilterType.Exclude
 		params.FilterDescendantsInstances = { dummy, Dismember.folder() } -- severed limbs never stop a blade
-		info.sweep = Sweep.new(params, BLADE_BASE, BLADE_TIP, Config.BladeSamples)
+		info.sweep = Sweep.new(params, info.geom.base, info.geom.tip, Config.BladeSamples, info.geom.edge)
 	end
 	local el = t - s.start
 	local key = `{s.seq}:{action}:{s.start}`
@@ -598,7 +622,7 @@ local function sweepDummy(dummy: Model, info: Info, root: BasePart, t: number)
 		info.sweep:reset()
 		info.lastT = el
 	end
-	local cfg = Config.Actions[action]
+	local cfg = info.P.Actions[action]
 	local r0, r1 = cfg.windup, cfg.windup + cfg.release
 	local results = {}
 	if cfg.kind ~= "Parry" and not s.stopped and el > r0 and info.lastT < r1 then
@@ -606,7 +630,7 @@ local function sweepDummy(dummy: Model, info: Info, root: BasePart, t: number)
 		local t0, t1 = math.max(info.lastT, r0), math.min(el, r1 - 1e-6)
 		local steps = math.clamp(math.ceil((t1 - t0) * Config.SubstepHz), 1, Config.MaxSubsteps)
 		for i = (info.lastT < r0 and 0 or 1), steps do
-			local pose = SwingMath.poseAt(action, t0 + (t1 - t0) * (i / steps))
+			local pose = SwingMath.poseAt(action, t0 + (t1 - t0) * (i / steps), info.weapon)
 			info.sweep:step(eye * pose, results)
 		end
 	end
@@ -715,12 +739,12 @@ end
 
 -- The opponent's attack as the bot can see it: a key per swing (a morph or a
 -- combo is a new key), nil when nothing is coming.
-local function attackKey(s: Rules.State, t: number): string?
-	local kind = Rules.kindOf(s.action, Config)
+local function attackKey(s: Rules.State, t: number, P: any): string?
+	local kind = Rules.kindOf(s.action, P)
 	if not kind or kind == "Parry" or s.stopped then
 		return nil
 	end
-	local phase = Rules.phaseOf(s, t, Config)
+	local phase = Rules.phaseOf(s, t, P)
 	if phase ~= "Windup" and phase ~= "Release" then
 		return nil
 	end
@@ -735,18 +759,18 @@ end
 -- there is none). A guard that has caught nothing holds its fighter to the
 -- end of its recovery; a swing that missed cannot be followed by a parry
 -- until its recovery ends (unless it chains); a disarmed fighter has nothing.
-local function openingKey(s: Rules.State, t: number): string?
+local function openingKey(s: Rules.State, t: number, P: any): string?
 	if t < s.disarmedUntil then
 		return `D{s.disarmedUntil}`
 	end
-	local kind = Rules.kindOf(s.action, Config)
+	local kind = Rules.kindOf(s.action, P)
 	if not kind then
 		return nil
 	end
 	if kind == "Parry" then
 		return if s.parrySuccessAt < s.began then `P{s.seq}:{s.began}` else nil
 	end
-	if Rules.phaseOf(s, t, Config) == "Recovery" and not s.stopped and not s.hitAny and not s.combo then
+	if Rules.phaseOf(s, t, P) == "Recovery" and not s.stopped and not s.hitAny and not s.combo then
 		return `M{s.seq}`
 	end
 	return nil
@@ -775,7 +799,7 @@ end
 
 -- Fresh combat state (full stamina, idle) and no pending plans.
 local function clearCombat(model: Model, info: Info, t: number)
-	info.rules = Rules.new(t, Config)
+	info.rules = Rules.new(t, info.P)
 	info.plans = {}
 	info.judged = {}
 	info.hit = {}
@@ -881,6 +905,9 @@ local function beginDuel(a: Model, b: Model, player: Player?, level: string?, le
 		local model, opp, mine, theirs, root, own = side[1], side[2], side[3], side[4], side[5], side[6]
 		local info = infoOf(model)
 		local traits = BotBrain.skilled(BotBrain.personality(BotBrain.seedOf(model.Name)), own and D.Levels and D.Levels[own])
+		-- fight at the weapon's own measure: a longer weapon stands further off
+		traits = table.clone(traits)
+		traits.range += (info.geom.tip - Weapons.geometry(Config.DefaultWeapon).tip) * 0.85
 		local rng = Random.new()
 		info.bot = {
 			base = traits,
@@ -1132,8 +1159,9 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		d.center = oRoot.Position -- the arena goes where the player goes
 	end
 	local s, os_ = info.rules, oinfo.rules
+	local P, OP = info.P, oinfo.P -- own and the opponent's weapon parameters
 	local traits, rng = bot.traits, bot.rng
-	local stamina = Rules.staminaAt(s, t, Config)
+	local stamina = Rules.staminaAt(s, t, P)
 	local dist = ((oRoot.Position - root.Position) * Vector3.new(1, 0, 1)).Magnitude
 
 	local wasRegen = bot.regen
@@ -1151,29 +1179,29 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	end
 
 	-- see the opponent's attack, after this bot's reaction time
-	local key = attackKey(os_, t)
+	local key = attackKey(os_, t, OP)
 	if key ~= bot.watchKey then
 		bot.watchKey, bot.watchAt = key, t
 		bot.watchReact = traits.reaction + (rng:NextNumber() * 2 - 1) * traits.reactionJitter
 	end
 	if key and key ~= bot.judgedKey and t - bot.watchAt >= bot.watchReact then
 		bot.judgedKey = key
-		if dist <= MAX_REACH + 2 then
+		if dist <= oinfo.geom.reach + 2 then
 			local action = os_.action :: string
-			local releaseAt = os_.start + Config.Actions[action].windup
+			local releaseAt = os_.start + OP.Actions[action].windup
 			local plan = BotBrain.defend({
 				t = t,
 				action = action,
-				hitAt = BotBrain.hitEta(action, releaseAt, Config),
+				hitAt = BotBrain.hitEta(action, releaseAt, OP),
 				free = s.action == nil and t >= s.lockUntil,
 				stamina = stamina,
-			}, traits, rng :: any, Config)
+			}, traits, rng :: any, P)
 			if plan then
 				table.insert(bot.plans, { at = plan.at, input = plan.input, kind = plan.kind, key = key })
 			end
 			-- footwork: also step out of reach until the blade has passed
 			if traits.dodge and rng:NextNumber() < traits.dodge then
-				bot.backoffUntil = math.max(bot.backoffUntil, BotBrain.hitEta(action, releaseAt, Config) + 0.05)
+				bot.backoffUntil = math.max(bot.backoffUntil, BotBrain.hitEta(action, releaseAt, OP) + 0.05)
 				bot.stats.dodges += 1
 			end
 		end
@@ -1189,7 +1217,7 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 
 	-- an opening: the opponent cannot defend for a moment. Judged once each:
 	-- go in at once (after a beat to see it), closing the distance
-	local open = openingKey(os_, t)
+	local open = openingKey(os_, t, OP)
 	if open ~= bot.openKey then
 		bot.openKey = open
 		if open and traits.punish and rng:NextNumber() < traits.punish and not bot.regen then
@@ -1221,7 +1249,7 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 			if not s.action and t >= s.lockUntil and dist <= traits.range + 2 and stamina > 15 then
 				local action = if rng:NextNumber() < 0.6
 					then "Stab"
-					else (BotBrain.chooseAttack(traits, rng :: any, true, stamina, Config, bot.memory))
+					else (BotBrain.chooseAttack(traits, rng :: any, true, stamina, P, bot.memory))
 				local r = act(model, info, action, t)
 				if r.kind == "Start" then
 					bot.stats.attacks += 1
@@ -1234,7 +1262,7 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 			end
 		elseif plan.kind == "Riposte" then
 			if dist <= traits.range + 1.5 then
-				local action = BotBrain.chooseAttack(traits, rng :: any, true, stamina, Config, bot.memory)
+				local action = BotBrain.chooseAttack(traits, rng :: any, true, stamina, P, bot.memory)
 				local r = act(model, info, action, t)
 				if r.kind == "Start" then
 					bot.stats.attacks += 1
@@ -1249,7 +1277,7 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 			if r.kind == "Feint" then
 				bot.stats.feints += 1
 				bot.idleFrom = t
-				bot.nextAttack = t + Config.Feint.Lockout + 0.02 + rng:NextNumber() * 0.25
+				bot.nextAttack = t + P.Feint.Lockout + 0.02 + rng:NextNumber() * 0.25
 			elseif r.kind == "Morph" then
 				bot.stats.morphs += 1
 				BotBrain.remember(bot.memory, plan.input, false)
@@ -1260,9 +1288,9 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	end
 
 	-- in a chain: carry on toward a named combo when one fits (once per swing)
-	if s.action and s.chain >= 1 and not s.stopped and s.seq ~= bot.chainSeq and Rules.phaseOf(s, t, Config) == "Release" then
+	if s.action and s.chain >= 1 and not s.stopped and s.seq ~= bot.chainSeq and Rules.phaseOf(s, t, P) == "Release" then
 		bot.chainSeq = s.seq
-		local nextAttack = BotBrain.comboNext(s.history, rng :: any, Config)
+		local nextAttack = BotBrain.comboNext(s.history, rng :: any, P)
 		if nextAttack and not s.queued and not s.combo and stamina > 25 and rng:NextNumber() < D.ComboFollow then
 			if act(model, info, nextAttack, t).kind == "Combo" then
 				bot.stats.combos += 1
@@ -1279,7 +1307,7 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	end
 	-- a winded opponent gets no rest from a bot that punishes
 	local pressing = (traits.punish or 0) >= 0.5
-		and Rules.staminaAt(os_, t, Config) < Config.Stamina.Max * 0.25
+		and Rules.staminaAt(os_, t, OP) < OP.Stamina.Max * 0.25
 		and bot.idleFrom ~= nil
 		and t >= bot.idleFrom + 0.2
 	if
@@ -1290,7 +1318,7 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		and dist <= traits.range + 0.8
 		and not hasDefence(bot)
 	then
-		local action, follow = BotBrain.chooseAttack(traits, rng :: any, false, stamina, Config, bot.memory)
+		local action, follow = BotBrain.chooseAttack(traits, rng :: any, false, stamina, P, bot.memory)
 		local r = act(model, info, action, t)
 		if r.kind == "Start" then
 			bot.stats.attacks += 1
@@ -1298,9 +1326,9 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 			if follow then
 				if follow.combo and rng:NextNumber() < D.ComboFollow then
 					-- open a named combo rather than any second attack
-					follow.input = BotBrain.comboNext({ action }, rng :: any, Config) or follow.input
+					follow.input = BotBrain.comboNext({ action }, rng :: any, P) or follow.input
 				end
-				local cfg = Config.Actions[action]
+				local cfg = P.Actions[action]
 				local at = if follow.combo
 					then s.start + cfg.windup + cfg.release * 0.5
 					else s.start + cfg.windup * (follow.frac or 0.5)
@@ -1315,7 +1343,7 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	local stepDt = BotBrain.stepDt(dt)
 
 	-- face the opponent (with a wobble), no faster than an attack allows
-	local rate = BotBrain.turnRate(traits.turnRate, Rules.turnCap(s, t, Config))
+	local rate = BotBrain.turnRate(traits.turnRate, Rules.turnCap(s, t, P))
 	local want = BotBrain.yawToward(root.Position, oRoot.Position)
 		+ math.rad(traits.aimError) * math.sin(t * 1.3 + bot.aimPhase)
 	local yaw = BotBrain.turnStep(yawOf(root.CFrame), want, rate, stepDt)
@@ -1342,13 +1370,13 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 			else traits.range,
 		speed = traits.moveSpeed,
 		circle = circle,
-		phase = if moveStep then nil else (Rules.phaseOf(s, t, Config)),
+		phase = if moveStep then nil else (Rules.phaseOf(s, t, P)),
 	})
 	local lunge = 1
 	if moveStep then
 		local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
 		local forward = if vel.Magnitude > 0.1 and look.Magnitude > 1e-3 then look.Unit:Dot(vel.Unit) else nil
-		local mult, eased = moveStep(bot.walkSmooth, s, t, stepDt, Config, forward, model:GetAttribute("Armor"))
+		local mult, eased = moveStep(bot.walkSmooth, s, t, stepDt, P, forward, model:GetAttribute("Armor"))
 		bot.walkSmooth = eased
 		vel *= eased
 		lunge = if eased > 1e-6 then mult / eased else 1
@@ -1489,7 +1517,7 @@ RunService.Heartbeat:Connect(function(dt)
 		end
 		local info = infoOf(model)
 		local s = info.rules
-		Rules.tick(s, t, Config)
+		Rules.tick(s, t, info.P)
 		local root = model:FindFirstChild("HumanoidRootPart") :: BasePart?
 		if model:GetAttribute("IsDummy") then
 			if root then
@@ -1502,7 +1530,7 @@ RunService.Heartbeat:Connect(function(dt)
 			end
 		elseif root then
 			-- yaw travelled since the current attack began, for the turn check
-			local kind = Rules.kindOf(s.action, Config)
+			local kind = Rules.kindOf(s.action, info.P)
 			if kind and kind ~= "Parry" then
 				local yaw = yawOf(root.CFrame)
 				if info.turnSeq ~= s.seq then

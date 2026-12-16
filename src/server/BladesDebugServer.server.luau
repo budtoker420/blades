@@ -224,6 +224,20 @@ DummyRemote.OnServerEvent:Connect(function(player, command, dummy, value)
 	if not isAllowed(player) or typeof(command) ~= "string" then
 		return
 	end
+	if command == "Weapon" then
+		-- ("Weapon", model, name): a dummy or the sender's own character takes
+		-- up a Config.Weapons weapon; a player keeps it across respawns
+		if not (isDummy(dummy) or (dummy ~= nil and dummy == player.Character)) then
+			return
+		end
+		if typeof(value) == "string" and Config.Weapons and Config.Weapons[value] then
+			dummy:SetAttribute("Weapon", value)
+			if dummy == player.Character then
+				player:SetAttribute("Weapon", value)
+			end
+		end
+		return
+	end
 	if command == "Armor" then
 		-- a dummy, or the sender's own character; nothing else
 		if not (isDummy(dummy) or (dummy ~= nil and dummy == player.Character)) then
