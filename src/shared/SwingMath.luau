@@ -680,13 +680,19 @@ SwingMath.Arms = {
 	LeftHand = -0.2,
 	OneHand = 0, -- the right hand's grip point on a one-handed weapon
 	-- The free hand of a one-handed weapon, eye space: where it floats with
-	-- the weapon at rest and the way its fist faces. It goes against the
+	-- the weapon at rest and the way its thumb points (OffDir: up and inward,
+	-- so the palm faces in and down, a loose guard; only its part square to
+	-- the forearm counts). It goes against the
 	-- sword hand: OffCross is added as the sword hand crosses to the left by
 	-- OffCrossAt studs (the free hand draws back to the hip, out of the
 	-- blade's way), OffCoil as the sword hand is drawn back toward the eye by
 	-- OffCoilAt (the free hand reaches forward as the shoulders coil).
-	OffHand = v(-0.58, -0.9, -1.2),
-	OffDir = v(0.3, 0.75, -0.6),
+	OffHand = v(-0.56, -0.8, -1.3),
+	OffDir = v(0.6, 0.55, 0.55),
+	OffPole = v(-0.6, -0.9, 0.15), -- the free arm's elbow hangs down and a little out, loose
+	-- drawn, the free hand trails where it belongs on a soft spring (offHandTrail)
+	OffFreq = 3.2, -- Hz
+	OffDamp = 0.7, -- damping ratio (1 = no overshoot)
 	OffCross = v(-0.4, -0.3, 0.4),
 	OffCrossAt = 1.2,
 	OffCoil = v(0.12, 0.1, -0.3),
@@ -741,6 +747,13 @@ function SwingMath.offHand(pose: CFrame, weapon: string?): CFrame
 	local _, _, stance = tracksFor(weapon)
 	local d = pose.Position - stance.pos
 	local at = A.OffHand + A.OffCross * ramp(-d.X / A.OffCrossAt) + A.OffCoil * ramp(d.Z / A.OffCoilAt)
+	return CFrame.lookAlong(SwingMath.offHandClear(at, pose), A.OffDir.Unit)
+end
+
+-- A place for the free hand made safe for a weapon pose: to the left of the
+-- sword hand and clear of the weapon.
+function SwingMath.offHandClear(at: Vector3, pose: CFrame): Vector3
+	local A = SwingMath.Arms
 	-- never across the sword arm: it stays to the left of the sword hand
 	at = v(math.min(at.X, pose.Position.X - A.OffLeft), at.Y, at.Z)
 	-- out of the weapon's way: straight away from the nearest point of it
@@ -751,7 +764,42 @@ function SwingMath.offHand(pose: CFrame, weapon: string?): CFrame
 	if gap < A.OffClear then
 		at += (if gap > 1e-4 then away / gap else v(-1, 0, 0)) * (A.OffClear - gap)
 	end
-	return CFrame.lookAlong(at, A.OffDir.Unit)
+	return at
+end
+
+-- Drawing only: the free hand as it trails its place (offHand) on a soft
+-- spring, so it swings and settles like a loose arm instead of being bolted
+-- to the pose; it is still kept left of the sword hand and clear of the
+-- weapon. `state` is kept by the caller between frames ({} to start, or
+-- after a respawn or a weapon change). Stepped in fixed steps: the same at
+-- any frame rate.
+export type OffHandState = { at: Vector3?, vel: Vector3? }
+function SwingMath.offHandTrail(state: OffHandState, pose: CFrame, weapon: string?, dt: number): Vector3
+	local A = SwingMath.Arms
+	local target = SwingMath.offHand(pose, weapon).Position
+	local at, vel = state.at, state.vel or Vector3.zero
+	if not at or dt <= 0 or dt > 0.25 or (at - target).Magnitude > 3 then
+		at, vel = target, Vector3.zero
+	else
+		local w = 2 * math.pi * A.OffFreq
+		local left = dt
+		while left > 1e-6 do
+			local h = math.min(1 / 240, left)
+			left -= h
+			vel += ((target - at) * (w * w) - vel * (2 * A.OffDamp * w)) * h
+			at += vel * h
+		end
+		local safe = SwingMath.offHandClear(at, pose)
+		if safe ~= at then
+			-- pushed out of the way: it does not keep moving into the weapon
+			local push = safe - at
+			local n = push.Unit
+			vel -= n * math.min(vel:Dot(n), 0)
+			at = safe
+		end
+	end
+	state.at, state.vel = at, vel
+	return at
 end
 
 -- R6 arm orientation for a segment: +Y runs from `from` to `to`, the part
@@ -773,7 +821,8 @@ local function solveArm(
 	pole: Vector3,
 	side: number,
 	last: Vector3?,
-	dt: number?
+	dt: number?,
+	free: boolean? -- a free hand: nothing in it to square the wrist to
 )
 	local A = SwingMath.Arms
 	local reach = A.Upper + A.Fore
@@ -792,10 +841,12 @@ local function solveArm(
 	local elbow = shoulder + axis * (A.Upper * cosA) + bend * (A.Upper * math.sqrt(1 - cosA * cosA))
 	-- the wrist squares the forearm a little to the grip
 	local fore = (elbow - hand).Unit
-	local along = fore:Dot(look)
-	fore = fore - look * along * (A.Wrist + A.WristLock * math.clamp((math.abs(along) - 0.5) / 0.4, 0, 1))
-	fore = fore.Magnitude > 1e-4 and fore.Unit or Vector3.yAxis
-	elbow = hand + fore * A.Fore
+	if not free then
+		local along = fore:Dot(look)
+		fore = fore - look * along * (A.Wrist + A.WristLock * math.clamp((math.abs(along) - 0.5) / 0.4, 0, 1))
+		fore = fore.Magnitude > 1e-4 and fore.Unit or Vector3.yAxis
+		elbow = hand + fore * A.Fore
+	end
 	-- forearm part: fist on the grip, blade out of the front of the fist.
 	-- When the blade sweeps across the line of the forearm that front turns
 	-- half round in an instant, so given last frame's front the fist turns
@@ -839,8 +890,9 @@ end
 -- Eye-space CFrames for every arm segment for a given eye-space sword pose.
 -- Pass last frame's rig and the frame time to keep the fists from flipping
 -- round when the blade crosses the line of a forearm. `weapon`: the weapon
--- held (nil = the default); a one-handed one leaves the left arm free.
-function SwingMath.viewmodelRig(pose: CFrame, last: ArmRig?, dt: number?, weapon: string?): ArmRig
+-- held (nil = the default); a one-handed one leaves the left arm free, its
+-- hand at `freeAt` if given (offHandTrail), else where offHand has it.
+function SwingMath.viewmodelRig(pose: CFrame, last: ArmRig?, dt: number?, weapon: string?, freeAt: Vector3?): ArmRig
 	local A = SwingMath.Arms
 	local rs, ls = shoulders(pose)
 	local right, left = SwingMath.grip(weapon)
@@ -851,10 +903,11 @@ function SwingMath.viewmodelRig(pose: CFrame, last: ArmRig?, dt: number?, weapon
 		lh = pose.Position + look * left
 	else
 		local off = SwingMath.offHand(pose, weapon)
-		lh, leftLook = off.Position, off.LookVector
+		lh, leftLook = freeAt or off.Position, off.LookVector
 	end
 	local rf, ru, rl, len = solveArm(rh, look, rs, A.RightPole, 1, last and last.rightFore.LookVector, dt)
-	local lf, lu, ll = solveArm(lh, leftLook, ls, A.LeftPole, -1, last and last.leftFore.LookVector, dt)
+	local lf, lu, ll =
+		solveArm(lh, leftLook, ls, if left then A.LeftPole else A.OffPole, -1, last and last.leftFore.LookVector, dt, left == nil)
 	return {
 		rightHand = rh,
 		leftHand = lh,

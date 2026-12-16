@@ -67,56 +67,23 @@ local viewmodel = Instance.new("Model")
 viewmodel.Name = "Viewmodel"
 viewmodel.Parent = camera
 
--- Robloxian 2.0 R6 arms, each in two pieces: the package's arm mesh (asset
--- 27112039 right, 27112052 left) as the forearm and fist, and the same mesh
--- turned round as the upper arm, its fist hidden at the shoulder. The elbows
--- are solved by SwingMath.viewmodelRig.
-local ARM_MESHES = { Right = "rbxassetid://27111864", Left = "rbxassetid://27111419" }
-type ArmPiece = { part: Part, mesh: SpecialMesh, width: number }
-local function makeArm(side: string, name: string, width: number): ArmPiece
-	local arm = Instance.new("Part")
-	arm.Name = side .. " " .. name
-	arm.Size = Vector3.new(width, 1, width)
-	arm.Anchored = true
-	arm.CanCollide = false
-	arm.CanQuery = false
-	arm.CanTouch = false
-	arm.CastShadow = false
-	arm.Material = Enum.Material.SmoothPlastic
-	local mesh = Instance.new("SpecialMesh")
-	mesh.MeshType = Enum.MeshType.FileMesh
-	mesh.MeshId = ARM_MESHES[side]
-	mesh.Scale = Vector3.new(width, 0.5, width) -- the mesh fits a 1x2x1 arm
-	mesh.Parent = arm
-	arm.Parent = viewmodel
-	return { part = arm, mesh = mesh, width = width }
-end
+-- Robloxian 2.0 R6 arms, each in two pieces (the forearm and fist, the upper
+-- arm), in the body colours or dressed in the armour the fighter wears
+-- (ViewmodelArms: it builds them, keeps every armour part on its piece and
+-- follows the character). The elbows are solved by SwingMath.viewmodelRig.
+local ViewmodelArms = require(script.Parent:WaitForChild("ViewmodelArms"))
+local vmArms = ViewmodelArms.new(viewmodel)
+type ArmPiece = ViewmodelArms.Piece
 local function placeArm(piece: ArmPiece, cf: CFrame, length: number)
-	local part = piece.part
-	if math.abs(part.Size.Y - length) > 0.005 then
-		part.Size = Vector3.new(piece.width, length, piece.width)
-		piece.mesh.Scale = Vector3.new(piece.width, length / 2, piece.width)
-	end
-	part.CFrame = cf
+	vmArms:place(piece, cf, length)
 end
 local ARMS = SwingMath.Arms
-local rightFore, leftFore = makeArm("Right", "Arm", ARMS.Width), makeArm("Left", "Arm", ARMS.Width)
-local rightUpper, leftUpper = makeArm("Right", "Upper Arm", ARMS.UpperWidth), makeArm("Left", "Upper Arm", ARMS.UpperWidth)
+local rightFore, leftFore = vmArms:build("Right", "Fore", ARMS.Width), vmArms:build("Left", "Fore", ARMS.Width)
+local rightUpper, leftUpper = vmArms:build("Right", "Upper", ARMS.UpperWidth), vmArms:build("Left", "Upper", ARMS.UpperWidth)
 local lastRig: any = nil -- last frame's arms, so a fist never spins round
+local freeHand: any = {} -- a one-handed weapon's free hand, trailing its place (SwingMath.offHandTrail)
+local freeWeapon = "" -- the weapon it was trailing for
 local VM_LOOK = Vector3.new(0, 0, -1) -- the weapon's, from the grip to the tip
-
-local function colourArms(character: Model)
-	local r = character:WaitForChild("Right Arm", 5)
-	local l = character:WaitForChild("Left Arm", 5)
-	if r and r:IsA("BasePart") then
-		rightFore.part.Color = r.Color
-		rightUpper.part.Color = r.Color
-	end
-	if l and l:IsA("BasePart") then
-		leftFore.part.Color = l.Color
-		leftUpper.part.Color = l.Color
-	end
-end
 
 -- Purely visual, never seen by the hit sweep: pose jumps fade instead of
 -- snapping, and the viewmodel sways, bobs, dips and recoils (ViewmodelFeel).
@@ -467,14 +434,16 @@ local function onCharacter(character: Model)
 	sweepParams.FilterDescendantsInstances = { character, viewmodel, workspace:WaitForChild("BladesGore", 5) :: Instance }
 	equip(character)
 	resetFighter()
+	motion:equip() -- the weapon is drawn up into view
 	walkSmooth = 1
 	character:GetAttributeChangedSignal(Weapons.Attribute):Connect(function()
 		if player.Character == character and equip(character) then
 			resetFighter()
+			motion:equip(true) -- a dip as the new weapon comes up
 			syncStamina(character)
 		end
 	end)
-	task.spawn(colourArms, character)
+	vmArms:watch(character) -- body colours, the armour worn
 	for _, name in { "BladeStamina", "BladeStaminaAt", "BladeRegenAt", "BladeDisarmedUntil" } do
 		character:GetAttributeChangedSignal(name):Connect(function()
 			syncStamina(character)
@@ -906,7 +875,8 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 		shown = SwingMath.poseAt(debugAction, typeof(debugTime) == "number" and debugTime or 0, myWeapon)
 	end
 
-	-- secondary motion: turn lag, walk bob, landing dip, breathing, hit recoil
+	-- secondary motion: turn lag, lean, walk bob, jump and landing, breathing,
+	-- look, the draw, hit recoil (ViewmodelFeel)
 	local character = player.Character
 	local root = character and character:FindFirstChild("HumanoidRootPart")
 	local hum = character and character:FindFirstChildOfClass("Humanoid")
@@ -924,8 +894,23 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 		fall = -vel.Y,
 		swinging = swing ~= nil,
 		hit = hitDir,
+		velocity = eye:VectorToObjectSpace(vel),
+		stamina = Rules.staminaAt(fighter, now, P) / P.Stamina.Max,
+		weight = ViewmodelFeel.weaponWeight(P, Config),
+		-- dead or down (as `gone` below): drawn up again when back
+		hidden = character ~= nil and hum ~= nil and (hum.Health <= 0 or character:GetAttribute("Down") == true),
 	})
-	local rig = SwingMath.viewmodelRig(shown, lastRig, dt, myWeapon)
+	-- a one-handed weapon's free hand swings loose behind where it belongs
+	local freeAt: Vector3? = nil
+	if select(2, SwingMath.grip(myWeapon)) == nil then
+		if freeWeapon ~= myWeapon then
+			freeHand, freeWeapon = {}, myWeapon
+		end
+		freeAt = SwingMath.offHandTrail(freeHand, shown, myWeapon, dt)
+	else
+		freeWeapon = ""
+	end
+	local rig = SwingMath.viewmodelRig(shown, lastRig, dt, myWeapon, freeAt)
 	lastRig = rig
 	-- dead or down (BladesRagdoll): the weapon has left our hands (the server
 	-- drops it, BladesWeaponDrop), so the viewmodel's weapon and arms are put
