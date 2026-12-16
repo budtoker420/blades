@@ -249,7 +249,7 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 	else
 		hum:TakeDamage(damage)
 		FeedbackRemote:FireAllClients(if lethal then "Kill" else "Hit", attacker, target, damage, part.Position)
-		duelNote(attacker, target, "Hit", outcome.flinched)
+		duelNote(attacker, target, if lethal then "Kill" else "Hit", outcome.flinched)
 	end
 	if outcome.flinched then
 		FeedbackRemote:FireAllClients("Flinched", attacker, target, 0, part.Position)
@@ -619,6 +619,12 @@ end
 -- velocity eases toward the steer (BotBrain.accelerate) and a Heartbeat hitch
 -- moves and turns a bot at most BotBrain.MaxStepDt.
 -- Only one duel runs at a time; a new pair replaces the old one.
+-- A bot can also duel a player: Invoke("Challenge", dummyName, player). Then
+-- only side a is a bot (b is the player's character, followed across
+-- respawns); the player is never moved or driven. The arena is centred on
+-- the player, a round ends when either dies (the player really dies and
+-- respawns; the bot waits), the bot starts each round StartGap in front of
+-- the player, and the player is healed for it. BotOpponent is not used.
 
 type Duel = {
 	a: Model,
@@ -631,6 +637,7 @@ type Duel = {
 	startedAt: number,
 	center: Vector3,
 	rounds: { number }, -- length of each finished round, seconds
+	player: Player?, -- set when side b is a player (b is then their character)
 }
 
 local DUEL_PAUSE = 1.6 -- seconds from a kill to the next round
@@ -762,7 +769,21 @@ local function opponentOf(model: Model): Model?
 	return if other ~= model then other else nil
 end
 
-local function beginDuel(a: Model, b: Model)
+-- Where a bot starts a round against a player: StartGap from them, on the
+-- side it already stands if that is near, else straight ahead of them.
+local function spotByPlayer(playerRoot: BasePart, from: Vector3): CFrame
+	local p = playerRoot.Position
+	local dir = (from - p) * Vector3.new(1, 0, 1)
+	if dir.Magnitude < 0.5 or dir.Magnitude > 30 then
+		dir = playerRoot.CFrame.LookVector * Vector3.new(1, 0, 1)
+	end
+	dir = if dir.Magnitude > 1e-3 then dir.Unit else Vector3.new(0, 0, -1)
+	local q = p + dir * BotBrain.StartGap
+	local y = groundY(q.X, q.Z, p.Y) or (p.Y - BotBrain.RootHeight)
+	return CFrame.new(q.X, y + BotBrain.RootHeight, q.Z) * CFrame.Angles(0, BotBrain.yawToward(q, p), 0)
+end
+
+local function beginDuel(a: Model, b: Model, player: Player?)
 	local ra = a:FindFirstChild("HumanoidRootPart") :: BasePart?
 	local rb = b:FindFirstChild("HumanoidRootPart") :: BasePart?
 	if not ra or not rb then
@@ -773,6 +794,9 @@ local function beginDuel(a: Model, b: Model)
 	local function spot(p: Vector3, facing: Vector3, near: number): CFrame
 		local y = groundY(p.X, p.Z, near) or (near - BotBrain.RootHeight)
 		return CFrame.new(p.X, y + BotBrain.RootHeight, p.Z) * CFrame.Angles(0, BotBrain.yawToward(p, facing), 0)
+	end
+	if player then
+		center = rb.Position
 	end
 	duel = {
 		a = a,
@@ -785,8 +809,13 @@ local function beginDuel(a: Model, b: Model)
 		startedAt = t,
 		center = center,
 		rounds = {},
+		player = player,
 	}
-	for _, side in { { a, b, spotA, spotB, ra }, { b, a, spotB, spotA, rb } } do
+	local sides = { { a, b, spotA, spotB, ra } }
+	if not player then
+		table.insert(sides, { b, a, spotB, spotA, rb })
+	end
+	for _, side in sides do
 		local model, opp, mine, theirs, root = side[1], side[2], side[3], side[4], side[5]
 		local info = infoOf(model)
 		local traits = BotBrain.personality(BotBrain.seedOf(model.Name))
@@ -797,7 +826,7 @@ local function beginDuel(a: Model, b: Model)
 			rng = rng,
 			opp = opp,
 			original = model:GetPivot(),
-			spot = spot(mine, theirs, root.Position.Y),
+			spot = if player then spotByPlayer(rb, ra.Position) else spot(mine, theirs, root.Position.Y),
 			plans = {},
 			watchKey = nil,
 			watchAt = 0,
@@ -854,7 +883,13 @@ end
 -- Starts, keeps or ends the duel to match the BotOpponent attributes.
 local function reconcile()
 	local d = duel
-	if d and not (d.a.Parent and d.b.Parent and opponentOf(d.a) == d.b and opponentOf(d.b) == d.a) then
+	if d and d.player then
+		-- against a player: runs until stopped, the bot goes, or they leave
+		if not (d.a.Parent and d.player.Parent and alive(d.a)) then
+			endDuel()
+			d = nil
+		end
+	elseif d and not (d.a.Parent and d.b.Parent and opponentOf(d.a) == d.b and opponentOf(d.b) == d.a) then
 		endDuel()
 		d = nil
 	end
@@ -906,24 +941,32 @@ duelNote = function(attacker: Model, target: Model, kind: string, flag: boolean)
 	local d = duel
 	local ainfo, tinfo = infos[attacker], infos[target]
 	local ab, tb = ainfo and ainfo.bot, tinfo and tinfo.bot
-	-- only the duel pair counts: hits from or on players do not
-	if not d or not ab or not tb or ab.opp ~= target then
+	-- only the duel pair counts: hits from or on anyone else do not. Against a
+	-- player only one side is a bot, so only that side keeps stats.
+	local pair = d ~= nil and ((attacker == d.a and target == d.b) or (attacker == d.b and target == d.a))
+	if not d or not pair or not (ab or tb) or (not d.player and not (ab and tb)) then
 		return
 	end
 	if kind == "Parried" or kind == "Chambered" then
-		tb.stats[if kind == "Parried" then "parries" else "chambers"] += 1
-		if flag then
-			tb.stats.disarmed += 1
+		if tb then
+			tb.stats[if kind == "Parried" then "parries" else "chambers"] += 1
+			if flag then
+				tb.stats.disarmed += 1
+			end
 		end
 		return
 	end
-	ab.stats.hits += 1
-	if flag then
+	if ab then
+		ab.stats.hits += 1
+	end
+	if flag and tb then
 		tb.stats.flinched += 1
 	end
 	if kind == "Kill" and d.phase == "Fight" then
 		local t = now()
-		ab.stats.kills += 1
+		if ab then
+			ab.stats.kills += 1
+		end
 		if attacker == d.a then
 			d.scoreA += 1
 		else
@@ -933,7 +976,12 @@ duelNote = function(attacker: Model, target: Model, kind: string, flag: boolean)
 		table.insert(d.rounds, t - d.roundStart)
 		d.phase = "Pause"
 		d.resumeAt = t + DUEL_PAUSE
-		ab.plans, tb.plans = {}, {}
+		if ab then
+			ab.plans = {}
+		end
+		if tb then
+			tb.plans = {}
+		end
 	end
 end
 
@@ -953,8 +1001,37 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	if not d or not bot then
 		return
 	end
+	local human = d.player
+	if human and not human.Parent then
+		endDuel() -- they left
+		return
+	end
+	if human then
+		-- follow the player across respawns; a death from anything pauses the round
+		local char = human.Character
+		if char and char ~= d.b and alive(char) then
+			d.b, bot.opp = char, char
+		end
+		if d.phase == "Fight" and not alive(d.b) then
+			d.phase = "Pause"
+			d.resumeAt = t + DUEL_PAUSE
+			bot.plans = {}
+		end
+	end
 	if d.phase == "Pause" then
+		local pRoot = if human then d.b:FindFirstChild("HumanoidRootPart") else nil
+		if human and not (alive(d.b) and pRoot and pRoot:IsA("BasePart")) then
+			-- wait for the player to be back on their feet
+			bot.vel = Vector3.zero
+			sendMove(model, bot, Vector3.zero, t)
+			return
+		end
 		if t >= d.resumeAt then
+			if human and pRoot and pRoot:IsA("BasePart") then
+				bot.spot = spotByPlayer(pRoot, root.Position)
+				d.center = pRoot.Position
+				heal(d.b)
+			end
 			d.phase = "Fight"
 			d.roundStart = t
 			for _, m in { d.a, d.b } do
@@ -976,6 +1053,9 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		bot.vel = Vector3.zero
 		sendMove(model, bot, Vector3.zero, t)
 		return
+	end
+	if human then
+		d.center = oRoot.Position -- the arena goes where the player goes
 	end
 	local s, os_ = info.rules, oinfo.rules
 	local traits, rng = bot.traits, bot.rng
@@ -1218,6 +1298,24 @@ controlFunction().OnInvoke = function(command: any, nameA: any, nameB: any)
 		a:SetAttribute("BotOpponent", b.Name)
 		b:SetAttribute("BotOpponent", a.Name)
 		beginDuel(a, b) -- the queued reconcile then finds this pair running
+		return duelStatus()
+	elseif command == "Challenge" then
+		-- (dummyName, player): that dummy duels the player
+		local a = findDummy(nameA)
+		local player = if typeof(nameB) == "Instance" and nameB:IsA("Player") then nameB else nil
+		local char = player and player.Character
+		if not a or not player or not char or not alive(char) or not char:FindFirstChild("HumanoidRootPart") then
+			local out = duelStatus()
+			out.error = "Challenge needs a dummy's name and a living player"
+			return out
+		end
+		endDuel()
+		for _, model in CollectionService:GetTagged("Combatant") do
+			if model:GetAttribute("BotOpponent") ~= nil then
+				model:SetAttribute("BotOpponent", nil)
+			end
+		end
+		beginDuel(a, char, player)
 		return duelStatus()
 	elseif command == "Stop" then
 		endDuel()

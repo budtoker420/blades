@@ -381,6 +381,21 @@ BotsRemote.OnServerInvoke = function(player: Player, command: any, nameA: any, n
 		end
 		local now = withStatus()
 		return { ok = true, status = now.status }
+	elseif command == "Challenge" then
+		-- the named dummy duels the player who asked
+		if not dummyNamed(nameA) then
+			return { ok = false, error = string.format("no such dummy: %s", tostring(nameA)) }
+		end
+		local ok, result, detail = callControl("Challenge", nameA, player)
+		if not ok then
+			return { ok = false, error = result }
+		end
+		local refused = refusal(result, detail)
+		if refused then
+			return { ok = false, error = refused }
+		end
+		local now = withStatus()
+		return { ok = true, status = now.status }
 	elseif command == "Stop" then
 		local ok, result, detail = callControl("Stop")
 		if not ok then

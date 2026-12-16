@@ -1814,6 +1814,8 @@ do
 	local stopButton = button(duelGrid, "Stop", 2)
 	local spectateButton = button(duelGrid, "Spectate", 3)
 	local viewButton = button(duelGrid, "", 4)
+	local meGrid = grid(1, 20)
+	local meButton = button(meGrid, "Fight me (bot A duels you)", 1)
 
 	local function monoLine(): TextLabel
 		return make("TextLabel", {
@@ -1983,13 +1985,20 @@ do
 			return
 		end
 		botBusy = true
-		botNote = if command == "Start" then string.format("starting %s vs %s...", pickA, pickB) else "stopping..."
+		botNote = if command == "Start"
+			then string.format("starting %s vs %s...", pickA, pickB)
+			elseif command == "Challenge" then string.format("%s is coming for you...", pickA)
+			else "stopping..."
 		refreshBots()
 		task.spawn(function()
 			local reply = botsCall(command, pickA, pickB)
 			botBusy = false
 			takeReply(reply)
-			botNote = if reply.ok then (if command == "Start" then string.format("started %s vs %s", pickA, pickB) else "stopped") else ""
+			botNote = if not reply.ok
+				then ""
+				elseif command == "Start" then string.format("started %s vs %s", pickA, pickB)
+				elseif command == "Challenge" then string.format("%s duels you", pickA)
+				else "stopped"
 			refreshBots()
 		end)
 	end
@@ -2007,6 +2016,9 @@ do
 	end)
 	stopButton.Activated:Connect(function()
 		botCommand("Stop")
+	end)
+	meButton.Activated:Connect(function()
+		botCommand("Challenge")
 	end)
 
 	-- Spectator camera ----------------------------------------------------------------------
