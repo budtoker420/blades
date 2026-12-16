@@ -353,6 +353,34 @@ Config.Battle = {
 	Radius = 55, -- bots keep within this of the field's centre
 	RespawnDelay = 5, -- seconds a killed bot lies down before it comes back at its team's line
 	Cooldown = 1, -- seconds between a player's battle requests
+	-- How a team fights together (BattleTactics, on BotBrain's team helpers).
+	-- Speeds are shares of the walk speed; distances studs; angles degrees.
+	Tactics = {
+		-- the lines walk up together and break off only when the enemy is close
+		AdvanceSpeed = 0.55, -- the line's pace
+		LineSlack = 2.5, -- how far a bot may get ahead of its line's slowest
+		EngageRange = 12, -- an enemy this close breaks a bot out of the line
+		-- several on one enemy spread round it instead of queueing
+		MaxPerTarget = 2, -- bots on one enemy; the next waits a step back as a reserve
+		ReserveGap = 3, -- how much further off than its measure a reserve waits
+		ReservePenalty = 3, -- extra "attackers" a full enemy counts as when picking targets
+		SlotSpread = 110, -- between neighbours round one enemy
+		SlotGain = 2.5, -- circling per radian off its slot (1/s)
+		SlotSpeed = 0.6, -- fastest it circles to its slot
+		-- enemies kept in front: one at its side or back is stepped away from
+		FrontArc = 70, -- either side of its target that counts as in front
+		FlankRadius = 9, -- a non-target enemy this close is a threat
+		FlankPush = 0.8,
+		-- the odds where it stands
+		OddsRadius = 12, -- fighters counted round it
+		RetreatPush = 0.5, -- toward its teammates when outnumbered
+		OutnumberedRange = 1.5, -- further off it stands when outnumbered
+		PressGap = 0.7, -- its attack gap when it has the numbers...
+		HoldGap = 1.8, -- ...and when outnumbered
+		-- teammates' room
+		Spacing = 4.5, -- teammates keep this far apart
+		SpacingPush = 0.6,
+	},
 }
 
 -- Weapons -----------------------------------------------------------------------------
