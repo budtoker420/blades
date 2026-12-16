@@ -118,10 +118,29 @@ for setName, pieces in sets do
 	end
 	local want = Vector3.new(table.unpack(anchorPiece.size))
 	local scale = want.Magnitude / anchor.Size.Magnitude
-	local frame = anchor.CFrame * CFrame.new(-Vector3.new(table.unpack(anchorPiece.offset)) / scale) -- torso centre, imported space
-
 	local folder = Instance.new("Folder")
 	folder.Name = setName
+	-- the importer may bake a half turn about the vertical axis into the
+	-- meshes (seen with GLB: x and z negated); try both and keep the one
+	-- that puts the pieces where the manifest says, then turn each part back
+	local function fit(sign)
+		-- torso centre in imported space, then the worst piece position error
+		local frame = anchor.CFrame * CFrame.new(-Vector3.new(table.unpack(anchorPiece.offset)) * sign / scale)
+		local err = 0
+		for _, piece in pieces do
+			local src = found[piece.name]
+			if src then
+				local home = LIMB[piece.limb] + Vector3.new(table.unpack(piece.offset))
+				err = math.max(err, (frame:ToObjectSpace(src.CFrame).Position * scale * sign - home).Magnitude)
+			end
+		end
+		return err, frame
+	end
+	local straight, frameStraight = fit(Vector3.one)
+	local turned, frameTurned = fit(Vector3.new(-1, 1, -1))
+	local flip = turned < straight
+	local frame = if flip then frameTurned else frameStraight
+	local turn = if flip then CFrame.Angles(0, math.pi, 0) else CFrame.identity
 	local limbs, worst, count = {}, 0, 0
 	for _, piece in pieces do
 		local src = found[piece.name]
@@ -133,7 +152,7 @@ for setName, pieces in sets do
 		local home = LIMB[piece.limb] + Vector3.new(table.unpack(piece.offset))
 		-- where the import put it, in studs relative to the torso centre
 		local rel = frame:ToObjectSpace(src.CFrame)
-		local drift = (rel.Position * scale - home).Magnitude
+		local drift = (rel.Position * scale * (if flip then Vector3.new(-1, 1, -1) else Vector3.one) - home).Magnitude
 		local sizeErr = (src.Size * scale - size).Magnitude
 		local _, angle = rel:ToAxisAngle()
 		worst = math.max(worst, drift, sizeErr, math.abs(angle))
@@ -145,7 +164,7 @@ for setName, pieces in sets do
 		end
 		part.Name = piece.name
 		part.Size = size
-		part.CFrame = CFrame.new(home)
+		part.CFrame = CFrame.new(home) * turn
 		part.Color = Color3.fromRGB(table.unpack(piece.color))
 		part.Material = Enum.Material[piece.material]
 		part.Anchored = true
@@ -169,7 +188,7 @@ for setName, pieces in sets do
 		limb.WorldPivot = CFrame.new(LIMB[name])
 	end
 	folder.Parent = root
-	table.insert(report, string.format("%s: %d/%d parts, import scale x%.3f, worst mismatch %.3f (want < 0.05)", setName, count, #pieces, scale, worst))
+	table.insert(report, string.format("%s: %d/%d parts, import scale x%.3f, half turn %s, worst mismatch %.3f (want < 0.05)", setName, count, #pieces, scale, tostring(flip), worst))
 end
 root.Parent = ReplicatedStorage.Blades
 game:GetService("ChangeHistoryService"):SetWaypoint("Install armour sets")
