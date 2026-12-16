@@ -1814,11 +1814,15 @@ do
 	local stopButton = button(duelGrid, "Stop", 2)
 	local spectateButton = button(duelGrid, "Spectate", 3)
 	local viewButton = button(duelGrid, "", 4)
-	local meGrid = grid(0.5, 20)
-	local meButton = button(meGrid, "Fight me (bot A)", 1)
+	-- difficulty of bot A and bot B (Config.Dummy.Levels); A's is also the
+	-- level of the bot that duels you
+	local meGrid = grid(1 / 3, 20)
 	local LEVELS = (Config.Dummy.LevelOrder or { "Normal" }) :: { string }
-	local levelIndex = math.max(1, table.find(LEVELS, Config.Dummy.ChallengeLevel) or 1)
-	local levelButton = button(meGrid, "Level: " .. LEVELS[levelIndex], 2)
+	local levelA = math.max(1, table.find(LEVELS, Config.Dummy.ChallengeLevel) or 1)
+	local levelB = levelA
+	local levelAButton = button(meGrid, "A: " .. LEVELS[levelA], 1)
+	local levelBButton = button(meGrid, "B: " .. LEVELS[levelB], 2)
+	local meButton = button(meGrid, "Fight me (A)", 3)
 
 	local function monoLine(): TextLabel
 		return make("TextLabel", {
@@ -1931,12 +1935,12 @@ do
 	end
 
 	-- calls the relay (yields); returns its reply table
-	local function botsCall(command: string, a: string?, b: string?)
+	local function botsCall(command: string, a: string?, b: string?, la: string?, lb: string?)
 		local r = botsRemote()
 		if not r then
 			return { ok = false, error = if debugRemotes then "the server has no DebugRemotes.Bots relay" else "waiting for BladesDebugServer..." }
 		end
-		local ok, reply = pcall(r.InvokeServer, r, command, a, b)
+		local ok, reply = pcall(r.InvokeServer, r, command, a, b, la, lb)
 		if not ok then
 			return { ok = false, error = tostring(reply) }
 		end
@@ -1989,18 +1993,18 @@ do
 		end
 		botBusy = true
 		botNote = if command == "Start"
-			then string.format("starting %s vs %s...", pickA, pickB)
-			elseif command == "Challenge" then string.format("%s is coming for you (%s)...", pickA, LEVELS[levelIndex])
+			then string.format("starting %s (%s) vs %s (%s)...", pickA, LEVELS[levelA], pickB, LEVELS[levelB])
+			elseif command == "Challenge" then string.format("%s is coming for you (%s)...", pickA, LEVELS[levelA])
 			else "stopping..."
 		refreshBots()
 		task.spawn(function()
-			local reply = botsCall(command, pickA, if command == "Challenge" then LEVELS[levelIndex] else pickB)
+			local reply = botsCall(command, pickA, if command == "Challenge" then LEVELS[levelA] else pickB, LEVELS[levelA], LEVELS[levelB])
 			botBusy = false
 			takeReply(reply)
 			botNote = if not reply.ok
 				then ""
-				elseif command == "Start" then string.format("started %s vs %s", pickA, pickB)
-				elseif command == "Challenge" then string.format("%s duels you (%s)", pickA, LEVELS[levelIndex])
+				elseif command == "Start" then string.format("started %s (%s) vs %s (%s)", pickA, LEVELS[levelA], pickB, LEVELS[levelB])
+				elseif command == "Challenge" then string.format("%s duels you (%s)", pickA, LEVELS[levelA])
 				else "stopped"
 			refreshBots()
 		end)
@@ -2023,9 +2027,13 @@ do
 	meButton.Activated:Connect(function()
 		botCommand("Challenge")
 	end)
-	levelButton.Activated:Connect(function()
-		levelIndex = levelIndex % #LEVELS + 1
-		levelButton.Text = "Level: " .. LEVELS[levelIndex]
+	levelAButton.Activated:Connect(function()
+		levelA = levelA % #LEVELS + 1
+		levelAButton.Text = "A: " .. LEVELS[levelA]
+	end)
+	levelBButton.Activated:Connect(function()
+		levelB = levelB % #LEVELS + 1
+		levelBButton.Text = "B: " .. LEVELS[levelB]
 	end)
 
 	-- Spectator camera ----------------------------------------------------------------------

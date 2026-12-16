@@ -360,7 +360,7 @@ local function withStatus(): { [string]: any }
 	return { ok = true, status = statusOf(raw) }
 end
 
-BotsRemote.OnServerInvoke = function(player: Player, command: any, nameA: any, nameB: any): { [string]: any }
+BotsRemote.OnServerInvoke = function(player: Player, command: any, nameA: any, nameB: any, levelA: any, levelB: any): { [string]: any }
 	if not isAllowed(player) then
 		return { ok = false, error = "not allowed" }
 	end
@@ -373,7 +373,9 @@ BotsRemote.OnServerInvoke = function(player: Player, command: any, nameA: any, n
 		if nameA == nameB then
 			return { ok = false, error = "pick two different dummies" }
 		end
-		local ok, result, detail = callControl("Start", nameA, nameB)
+		-- each bot's difficulty level name, if the panel sent one (the bot AI checks them)
+		local levels = { a = if typeof(levelA) == "string" then levelA else nil, b = if typeof(levelB) == "string" then levelB else nil }
+		local ok, result, detail = callControl("Start", nameA, nameB, levels)
 		if not ok then
 			return { ok = false, error = result }
 		end

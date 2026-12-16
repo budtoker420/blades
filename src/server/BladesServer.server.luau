@@ -667,7 +667,8 @@ type Duel = {
 	center: Vector3,
 	rounds: { number }, -- length of each finished round, seconds
 	player: Player?, -- set when side b is a player (b is then their character)
-	level: string?, -- Config.Dummy.Levels entry the bots fight at (nil: plain personalities)
+	level: string?, -- Config.Dummy.Levels entry side a fights at (nil: its plain personality)
+	levelB: string?, -- the same for side b, when it is a bot
 }
 
 local DUEL_PAUSE = Config.Ragdoll.DuelPause -- seconds from a kill to the next round (the loser lies down for it)
@@ -840,7 +841,9 @@ local function spotByPlayer(playerRoot: BasePart, from: Vector3): CFrame
 	return CFrame.new(q.X, y + BotBrain.RootHeight, q.Z) * CFrame.Angles(0, BotBrain.yawToward(q, p), 0)
 end
 
-local function beginDuel(a: Model, b: Model, player: Player?, level: string?)
+-- level / levelB: the Config.Dummy.Levels difficulty of side a / side b
+-- (nil: the plain personality). levelB means nothing against a player.
+local function beginDuel(a: Model, b: Model, player: Player?, level: string?, levelB: string?)
 	local ra = a:FindFirstChild("HumanoidRootPart") :: BasePart?
 	local rb = b:FindFirstChild("HumanoidRootPart") :: BasePart?
 	if not ra or not rb then
@@ -868,15 +871,16 @@ local function beginDuel(a: Model, b: Model, player: Player?, level: string?)
 		rounds = {},
 		player = player,
 		level = if level and D.Levels and D.Levels[level] then level else nil,
+		levelB = if not player and levelB and D.Levels and D.Levels[levelB] then levelB else nil,
 	}
-	local sides = { { a, b, spotA, spotB, ra } }
+	local sides = { { a, b, spotA, spotB, ra, level } }
 	if not player then
-		table.insert(sides, { b, a, spotB, spotA, rb })
+		table.insert(sides, { b, a, spotB, spotA, rb, levelB })
 	end
 	for _, side in sides do
-		local model, opp, mine, theirs, root = side[1], side[2], side[3], side[4], side[5]
+		local model, opp, mine, theirs, root, own = side[1], side[2], side[3], side[4], side[5], side[6]
 		local info = infoOf(model)
-		local traits = BotBrain.skilled(BotBrain.personality(BotBrain.seedOf(model.Name)), level and D.Levels and D.Levels[level])
+		local traits = BotBrain.skilled(BotBrain.personality(BotBrain.seedOf(model.Name)), own and D.Levels and D.Levels[own])
 		local rng = Random.new()
 		info.bot = {
 			base = traits,
@@ -1389,7 +1393,7 @@ local function duelStatus(): { [string]: any }
 	}
 	if d then
 		out.scoreA, out.scoreB = d.scoreA, d.scoreB
-		out.level = d.level
+		out.level, out.levelB = d.level, d.levelB
 		out.rounds = table.clone(d.rounds)
 		out.elapsed = now() - d.startedAt
 		local stats = {}
@@ -1425,7 +1429,12 @@ controlFunction().OnInvoke = function(command: any, nameA: any, nameB: any, extr
 		endDuel()
 		a:SetAttribute("BotOpponent", b.Name)
 		b:SetAttribute("BotOpponent", a.Name)
-		beginDuel(a, b) -- the queued reconcile then finds this pair running
+		-- extra = { a = level, b = level }: each bot's difficulty (optional)
+		local levels = if type(extra) == "table" then extra else {}
+		local function levelOf(v: any): string?
+			return if typeof(v) == "string" and D.Levels and D.Levels[v] then v else nil
+		end
+		beginDuel(a, b, nil, levelOf(levels.a), levelOf(levels.b)) -- the queued reconcile then finds this pair running
 		return duelStatus()
 	elseif command == "Challenge" then
 		-- (dummyName, player, level?): that dummy duels the player at a
