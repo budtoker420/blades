@@ -44,7 +44,8 @@ local CLAIMS = { Start = true, Queued = true, Combo = true, Morph = true, Feint 
 type Plan = { at: number, input: string }
 -- a duelling bot's plan: a defence against attack `key`, a riposte, or a
 -- follow-up (feint / morph / combo) on its own attack `seq`
-type DuelPlan = { at: number, input: string, kind: string, key: string?, seq: number? }
+-- (a "Punish" is retried until `until_` while the bot is not yet free to attack)
+type DuelPlan = { at: number, input: string, kind: string, key: string?, seq: number?, until_: number? }
 type Bot = {
 	base: BotBrain.Traits, -- personality from the dummy's name
 	traits: BotBrain.Traits, -- this round's mood of it
@@ -63,6 +64,9 @@ type Bot = {
 	parryAt: number, -- last successful parry already answered
 	stoppedSeq: number, -- last own swing seen parried / chambered
 	chainSeq: number, -- last chained swing a combo follow-up was decided for
+	memory: BotBrain.Memory, -- which of its attacks have been landing in this duel
+	openKey: string?, -- the opponent's opening last judged (once each)
+	pressUntil: number, -- closing in to punish an opening
 	backoffUntil: number, -- stepping out after being parried
 	aimPhase: number,
 	circleSign: number,
@@ -648,6 +652,7 @@ type Duel = {
 	center: Vector3,
 	rounds: { number }, -- length of each finished round, seconds
 	player: Player?, -- set when side b is a player (b is then their character)
+	level: string?, -- Config.Dummy.Levels entry the bots fight at (nil: plain personalities)
 }
 
 local DUEL_PAUSE = 1.6 -- seconds from a kill to the next round
@@ -677,6 +682,8 @@ local function newStats(): { [string]: number }
 		kills = 0,
 		parries = 0,
 		chambers = 0,
+		punishes = 0,
+		dodges = 0,
 		feints = 0,
 		morphs = 0,
 		combos = 0,
@@ -706,6 +713,27 @@ end
 
 local function placeRoot(model: Model, root: BasePart, cf: CFrame)
 	model:PivotTo(cf * root.CFrame:ToObjectSpace(model:GetPivot()))
+end
+
+-- The opponent cannot defend for a moment: a key for that opening (nil when
+-- there is none). A guard that has caught nothing holds its fighter to the
+-- end of its recovery; a swing that missed cannot be followed by a parry
+-- until its recovery ends (unless it chains); a disarmed fighter has nothing.
+local function openingKey(s: Rules.State, t: number): string?
+	if t < s.disarmedUntil then
+		return `D{s.disarmedUntil}`
+	end
+	local kind = Rules.kindOf(s.action, Config)
+	if not kind then
+		return nil
+	end
+	if kind == "Parry" then
+		return if s.parrySuccessAt < s.began then `P{s.seq}:{s.began}` else nil
+	end
+	if Rules.phaseOf(s, t, Config) == "Recovery" and not s.stopped and not s.hitAny and not s.combo then
+		return `M{s.seq}`
+	end
+	return nil
 end
 
 -- A teleport: no velocity, and a timestamp so clients do not smooth across it.
@@ -759,6 +787,8 @@ local function resetBot(model: Model, info: Info, t: number)
 	bot.parryAt = info.rules.parrySuccessAt
 	bot.stoppedSeq = -1
 	bot.chainSeq = -1
+	bot.openKey = nil
+	bot.pressUntil = 0
 	bot.backoffUntil = 0
 	bot.walkSmooth = 1
 end
@@ -794,7 +824,7 @@ local function spotByPlayer(playerRoot: BasePart, from: Vector3): CFrame
 	return CFrame.new(q.X, y + BotBrain.RootHeight, q.Z) * CFrame.Angles(0, BotBrain.yawToward(q, p), 0)
 end
 
-local function beginDuel(a: Model, b: Model, player: Player?)
+local function beginDuel(a: Model, b: Model, player: Player?, level: string?)
 	local ra = a:FindFirstChild("HumanoidRootPart") :: BasePart?
 	local rb = b:FindFirstChild("HumanoidRootPart") :: BasePart?
 	if not ra or not rb then
@@ -821,6 +851,7 @@ local function beginDuel(a: Model, b: Model, player: Player?)
 		center = center,
 		rounds = {},
 		player = player,
+		level = if level and D.Levels and D.Levels[level] then level else nil,
 	}
 	local sides = { { a, b, spotA, spotB, ra } }
 	if not player then
@@ -829,7 +860,7 @@ local function beginDuel(a: Model, b: Model, player: Player?)
 	for _, side in sides do
 		local model, opp, mine, theirs, root = side[1], side[2], side[3], side[4], side[5]
 		local info = infoOf(model)
-		local traits = BotBrain.personality(BotBrain.seedOf(model.Name))
+		local traits = BotBrain.skilled(BotBrain.personality(BotBrain.seedOf(model.Name)), level and D.Levels and D.Levels[level])
 		local rng = Random.new()
 		info.bot = {
 			base = traits,
@@ -849,6 +880,9 @@ local function beginDuel(a: Model, b: Model, player: Player?)
 			parryAt = 0,
 			stoppedSeq = -1,
 			chainSeq = -1,
+			memory = {},
+			openKey = nil,
+			pressUntil = 0,
 			backoffUntil = 0,
 			aimPhase = rng:NextNumber() * 2 * math.pi,
 			circleSign = traits.circleDir,
@@ -970,6 +1004,10 @@ duelNote = function(attacker: Model, target: Model, kind: string, flag: boolean)
 	end
 	if ab then
 		ab.stats.hits += 1
+		local landed = ainfo.rules.action
+		if landed then
+			BotBrain.remember(ab.memory, landed, true) -- learn what gets through
+		end
 	end
 	if flag and tb then
 		tb.stats.flinched += 1
@@ -1109,6 +1147,11 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 			if plan then
 				table.insert(bot.plans, { at = plan.at, input = plan.input, kind = plan.kind, key = key })
 			end
+			-- footwork: also step out of reach until the blade has passed
+			if traits.dodge and rng:NextNumber() < traits.dodge then
+				bot.backoffUntil = math.max(bot.backoffUntil, BotBrain.hitEta(action, releaseAt, Config) + 0.05)
+				bot.stats.dodges += 1
+			end
 		end
 	end
 
@@ -1117,6 +1160,18 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		bot.parryAt = s.parrySuccessAt
 		if rng:NextNumber() < traits.riposte then
 			table.insert(bot.plans, { at = t + 0.05 + rng:NextNumber() * 0.2, input = "", kind = "Riposte" })
+		end
+	end
+
+	-- an opening: the opponent cannot defend for a moment. Judged once each:
+	-- go in at once (after a beat to see it), closing the distance
+	local open = openingKey(os_, t)
+	if open ~= bot.openKey then
+		bot.openKey = open
+		if open and traits.punish and rng:NextNumber() < traits.punish and not bot.regen then
+			local seeIn = bot.watchReact * 0.6
+			table.insert(bot.plans, { at = t + seeIn, input = "", kind = "Punish", until_ = t + seeIn + 0.45 })
+			bot.pressUntil = t + 1.1
 		end
 	end
 
@@ -1137,12 +1192,29 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 					bot.stats[stat] += 1
 				end
 			end
-		elseif plan.kind == "Riposte" then
-			if dist <= traits.range + 1.5 then
-				local action = BotBrain.chooseAttack(traits, rng :: any, true, stamina, Config)
+		elseif plan.kind == "Punish" then
+			-- the quickest thing that lands: mostly a thrust, else what has been working
+			if not s.action and t >= s.lockUntil and dist <= traits.range + 2 and stamina > 15 then
+				local action = if rng:NextNumber() < 0.6
+					then "Stab"
+					else (BotBrain.chooseAttack(traits, rng :: any, true, stamina, Config, bot.memory))
 				local r = act(model, info, action, t)
 				if r.kind == "Start" then
 					bot.stats.attacks += 1
+					bot.stats.punishes += 1
+					BotBrain.remember(bot.memory, action, false)
+				end
+			elseif plan.until_ and t < plan.until_ then
+				-- not free or not close enough yet: look again next frame
+				table.insert(bot.plans, { at = t + 0.05, input = "", kind = "Punish", until_ = plan.until_ })
+			end
+		elseif plan.kind == "Riposte" then
+			if dist <= traits.range + 1.5 then
+				local action = BotBrain.chooseAttack(traits, rng :: any, true, stamina, Config, bot.memory)
+				local r = act(model, info, action, t)
+				if r.kind == "Start" then
+					bot.stats.attacks += 1
+					BotBrain.remember(bot.memory, action, false)
 					if s.riposte then
 						bot.stats.ripostes += 1
 					end
@@ -1156,6 +1228,7 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 				bot.nextAttack = t + Config.Feint.Lockout + 0.02 + rng:NextNumber() * 0.25
 			elseif r.kind == "Morph" then
 				bot.stats.morphs += 1
+				BotBrain.remember(bot.memory, plan.input, false)
 			elseif r.kind == "Combo" then
 				bot.stats.combos += 1
 			end
@@ -1180,18 +1253,24 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		bot.idleFrom = t
 		bot.nextAttack = math.max(bot.nextAttack, t + BotBrain.attackGap(traits, rng :: any))
 	end
+	-- a winded opponent gets no rest from a bot that punishes
+	local pressing = (traits.punish or 0) >= 0.5
+		and Rules.staminaAt(os_, t, Config) < Config.Stamina.Max * 0.25
+		and bot.idleFrom ~= nil
+		and t >= bot.idleFrom + 0.2
 	if
 		not s.action
-		and t >= bot.nextAttack
+		and (t >= bot.nextAttack or pressing)
 		and t >= s.lockUntil
 		and not bot.regen
 		and dist <= traits.range + 0.8
 		and not hasDefence(bot)
 	then
-		local action, follow = BotBrain.chooseAttack(traits, rng :: any, false, stamina, Config)
+		local action, follow = BotBrain.chooseAttack(traits, rng :: any, false, stamina, Config, bot.memory)
 		local r = act(model, info, action, t)
 		if r.kind == "Start" then
 			bot.stats.attacks += 1
+			BotBrain.remember(bot.memory, action, false)
 			if follow then
 				if follow.combo and rng:NextNumber() < D.ComboFollow then
 					-- open a named combo rather than any second attack
@@ -1234,7 +1313,8 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		radius = BotBrain.ArenaRadius,
 		range = if bot.regen
 			then BotBrain.SafeRange
-			elseif t < bot.backoffUntil then traits.range + 2
+			elseif t < bot.pressUntil then traits.range - 0.5
+			elseif t < bot.backoffUntil then traits.range + 2.4
 			else traits.range,
 		speed = traits.moveSpeed,
 		circle = circle,
@@ -1289,6 +1369,7 @@ local function duelStatus(): { [string]: any }
 	}
 	if d then
 		out.scoreA, out.scoreB = d.scoreA, d.scoreB
+		out.level = d.level
 		out.rounds = table.clone(d.rounds)
 		out.elapsed = now() - d.startedAt
 		local stats = {}
@@ -1313,7 +1394,7 @@ local function controlFunction(): BindableFunction
 	f.Parent = ServerScriptService
 	return f
 end
-controlFunction().OnInvoke = function(command: any, nameA: any, nameB: any)
+controlFunction().OnInvoke = function(command: any, nameA: any, nameB: any, extra: any)
 	if command == "Start" then
 		local a, b = findDummy(nameA), findDummy(nameB)
 		if not a or not b or a == b then
@@ -1327,7 +1408,9 @@ controlFunction().OnInvoke = function(command: any, nameA: any, nameB: any)
 		beginDuel(a, b) -- the queued reconcile then finds this pair running
 		return duelStatus()
 	elseif command == "Challenge" then
-		-- (dummyName, player): that dummy duels the player
+		-- (dummyName, player, level?): that dummy duels the player at a
+		-- Config.Dummy.Levels difficulty (Dummy.ChallengeLevel by default)
+		local level = if typeof(extra) == "string" and D.Levels and D.Levels[extra] then extra else D.ChallengeLevel
 		local a = findDummy(nameA)
 		local player = if typeof(nameB) == "Instance" and nameB:IsA("Player") then nameB else nil
 		local char = player and player.Character
@@ -1342,7 +1425,7 @@ controlFunction().OnInvoke = function(command: any, nameA: any, nameB: any)
 				model:SetAttribute("BotOpponent", nil)
 			end
 		end
-		beginDuel(a, char, player)
+		beginDuel(a, char, player, level)
 		return duelStatus()
 	elseif command == "Stop" then
 		endDuel()

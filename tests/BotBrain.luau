@@ -520,6 +520,132 @@ function Tests.run()
 		end
 	end)
 
+	-- Difficulty levels (Config.Dummy.Levels) ---------------------------------------------
+
+	test("levels are well formed and each is harder than the one before", function()
+		local L, order = P.Dummy.Levels, P.Dummy.LevelOrder
+		expect.truthy(L[P.Dummy.ChallengeLevel], "ChallengeLevel names a level")
+		expect.truthy(#order >= 3, "several levels")
+		local prev, prevName
+		for _, name in order do
+			local lv = L[name]
+			expect.truthy(lv, name .. " exists")
+			expect.truthy(lv.Parry > 0 and lv.Parry < 1 and lv.GuardRead > 0 and lv.GuardRead < 1, name .. " is never perfect")
+			if prev then
+				local step = prevName .. " -> " .. name
+				expect.truthy(lv.Reaction < prev.Reaction, step .. " reacts sooner")
+				expect.truthy(lv.Timing < prev.Timing, step .. " times better")
+				expect.truthy(lv.Tempo < prev.Tempo, step .. " attacks more often")
+				expect.truthy(lv.Parry > prev.Parry, step .. " parries more")
+				expect.truthy(lv.GuardRead > prev.GuardRead, step .. " reads guards better")
+				expect.truthy(lv.Punish > prev.Punish, step .. " punishes more")
+				expect.truthy(lv.Adapt > prev.Adapt, step .. " adapts more")
+				expect.truthy(lv.Dodge > prev.Dodge, step .. " dodges more")
+			end
+			prev, prevName = lv, name
+		end
+	end)
+
+	-- A level scales what the personality has (so bots of a level still
+	-- differ) and sets the skills a plain personality lacks.
+	test("skilled bends a personality by its level, within the level's limits", function()
+		for seed = 1, 20 do
+			local base = B.personality(seed)
+			expect.eq(B.skilled(base, nil), base, "no level: the personality itself")
+			for name, lv in P.Dummy.Levels do
+				local t = B.skilled(base, lv)
+				expect.near(t.reaction, base.reaction * lv.Reaction, name .. " reaction")
+				expect.near(t.timingError, base.timingError * lv.Timing, name .. " timing")
+				expect.near(t.tempo, base.tempo * lv.Tempo, name .. " tempo")
+				expect.near(t.parrySkill, lv.Parry * base.parrySkill / 0.85, name .. " parry share of the cap")
+				expect.truthy(t.parrySkill <= lv.Parry + 1e-9, name .. " parry within the cap")
+				expect.eq(t.guardRead, lv.GuardRead, name .. " guardRead")
+				expect.eq(t.punish, lv.Punish, name .. " punish")
+				expect.eq(t.adapt, lv.Adapt, name .. " adapt")
+				expect.eq(t.dodge, lv.Dodge, name .. " dodge")
+				expect.eq(t.riposte, lv.Riposte or base.riposte, name .. " riposte")
+				expect.truthy(t.feint + t.morph + t.combo <= 0.95 + 1e-9, name .. " follow-ups sum below 1")
+				expect.truthy(t.chamberSkill >= 0, name .. " chamber not negative")
+				expect.eq(t.range, base.range, name .. " range untouched")
+				expect.eq(t.favourite, base.favourite, name .. " favourite untouched")
+				expect.eq(base.parryCap, nil, "base not touched")
+				-- a round's mood (everything nudged up a fifth) stays within the level
+				local mood = B.vary(t, scripted({ 1 }), 0.2)
+				expect.truthy(mood.parrySkill <= lv.Parry + 1e-9, name .. " mood parry within the cap")
+				expect.truthy(mood.chamberSkill >= 0, name .. " mood chamber not negative")
+			end
+		end
+	end)
+
+	-- With its own guardRead a bot reads better or worse than Dummy.GuardRead.
+	test("chooseGuard takes a bot's own read chance", function()
+		for action, cfg in P.Actions do
+			if cfg.kind ~= "Parry" then
+				local good = B.chooseGuard(action, scripted({ 0.5, 0 }), P, 0.6)
+				expect.truthy(R.parryStops(good, action, P), action .. ": 0.5 < 0.6 reads it")
+				local bad = B.chooseGuard(action, scripted({ 0.7, 0 }), P, 0.6)
+				expect.falsy(R.parryStops(bad, action, P), action .. ": 0.7 >= 0.6 misreads it")
+				expect.truthy(P.Dummy.GuardRead > 0.7, "which the default read would have got right")
+			end
+		end
+	end)
+
+	-- Learning: (landed + 1) / (thrown + 2), one half before anything is known.
+	test("memory tracks throws and hits; landRate starts at one half", function()
+		local m = {}
+		expect.eq(B.landRate(m, "Stab"), 0.5, "unknown")
+		for _ = 1, 4 do
+			B.remember(m, "Stab", false)
+			B.remember(m, "Right", false)
+		end
+		for _ = 1, 3 do
+			B.remember(m, "Stab", true)
+		end
+		expect.eq(m.Stab.n, 4, "throws")
+		expect.eq(m.Stab.hits, 3, "hits")
+		expect.near(B.landRate(m, "Stab"), 4 / 6, "3 of 4 landed")
+		expect.near(B.landRate(m, "Right"), 1 / 6, "0 of 4 landed")
+	end)
+
+	test("pickLearned favours what has been landing, as often as the bot adapts", function()
+		local m = {}
+		for _, action in { "Right", "Left", "Overhead", "Under", "Stab" } do
+			for _ = 1, 6 do
+				B.remember(m, action, false)
+			end
+		end
+		for _ = 1, 5 do
+			B.remember(m, "Stab", true)
+		end
+		-- first number: the adapt roll; then the noise for Right, Left, Overhead, Under, Stab
+		expect.eq(B.pickLearned(traits({ adapt = 1 }), scripted({ 0, 0, 0, 0, 0, 0 }), m), "Stab", "the one that lands")
+		expect.eq(B.pickLearned(traits({ adapt = 1 }), scripted({ 0, 1, 1, 1, 1, 0 }), m), "Stab", "even with the noise against it")
+		expect.eq(B.pickLearned(traits({ adapt = 0.5 }), scripted({ 0.5 }), m), nil, "roll at the adapt chance: not this time")
+		expect.eq(B.pickLearned(traits({ adapt = 0.5 }), scripted({ 0.49, 0 }), m), "Stab", "roll under it")
+		expect.eq(B.pickLearned(traits({ adapt = 1 }), scripted({ 0 }), nil), nil, "nothing learned yet")
+		local draws = 0
+		local counting = { NextNumber = function()
+			draws += 1
+			return 0
+		end, NextInteger = function(_, lo)
+			return lo
+		end }
+		expect.eq(B.pickLearned(traits({}), counting, m), nil, "a bot that does not adapt")
+		expect.eq(draws, 0, "and it rolls nothing, so plain bots choose exactly as before")
+	end)
+
+	test("chooseAttack throws the learned attack when the bot adapts", function()
+		local m = {}
+		for _ = 1, 6 do
+			B.remember(m, "Under", false)
+			B.remember(m, "Under", true)
+			B.remember(m, "Stab", false)
+		end
+		local action, follow = B.chooseAttack(traits({ adapt = 1 }), scripted({ 0, 0, 0, 0, 0, 0, 0.99 }), false, 100, P, m)
+		expect.eq(action, "Under", "the attack that has been landing")
+		expect.eq(follow, nil, "0.99: no follow-up")
+	end)
+
 	-- A failed roll means no defence at all.
 	test("defend sometimes does nothing", function()
 		local t = traits({ chamberSkill = 0.1, parrySkill = 0.6 })

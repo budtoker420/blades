@@ -386,7 +386,8 @@ BotsRemote.OnServerInvoke = function(player: Player, command: any, nameA: any, n
 		if not dummyNamed(nameA) then
 			return { ok = false, error = string.format("no such dummy: %s", tostring(nameA)) }
 		end
-		local ok, result, detail = callControl("Challenge", nameA, player)
+		-- nameB carries the difficulty level's name here (the bot AI checks it)
+		local ok, result, detail = callControl("Challenge", nameA, player, if typeof(nameB) == "string" then nameB else nil)
 		if not ok then
 			return { ok = false, error = result }
 		end

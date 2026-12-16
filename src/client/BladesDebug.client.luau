@@ -1814,8 +1814,11 @@ do
 	local stopButton = button(duelGrid, "Stop", 2)
 	local spectateButton = button(duelGrid, "Spectate", 3)
 	local viewButton = button(duelGrid, "", 4)
-	local meGrid = grid(1, 20)
-	local meButton = button(meGrid, "Fight me (bot A duels you)", 1)
+	local meGrid = grid(0.5, 20)
+	local meButton = button(meGrid, "Fight me (bot A)", 1)
+	local LEVELS = (Config.Dummy.LevelOrder or { "Normal" }) :: { string }
+	local levelIndex = math.max(1, table.find(LEVELS, Config.Dummy.ChallengeLevel) or 1)
+	local levelButton = button(meGrid, "Level: " .. LEVELS[levelIndex], 2)
 
 	local function monoLine(): TextLabel
 		return make("TextLabel", {
@@ -1987,17 +1990,17 @@ do
 		botBusy = true
 		botNote = if command == "Start"
 			then string.format("starting %s vs %s...", pickA, pickB)
-			elseif command == "Challenge" then string.format("%s is coming for you...", pickA)
+			elseif command == "Challenge" then string.format("%s is coming for you (%s)...", pickA, LEVELS[levelIndex])
 			else "stopping..."
 		refreshBots()
 		task.spawn(function()
-			local reply = botsCall(command, pickA, pickB)
+			local reply = botsCall(command, pickA, if command == "Challenge" then LEVELS[levelIndex] else pickB)
 			botBusy = false
 			takeReply(reply)
 			botNote = if not reply.ok
 				then ""
 				elseif command == "Start" then string.format("started %s vs %s", pickA, pickB)
-				elseif command == "Challenge" then string.format("%s duels you", pickA)
+				elseif command == "Challenge" then string.format("%s duels you (%s)", pickA, LEVELS[levelIndex])
 				else "stopped"
 			refreshBots()
 		end)
@@ -2019,6 +2022,10 @@ do
 	end)
 	meButton.Activated:Connect(function()
 		botCommand("Challenge")
+	end)
+	levelButton.Activated:Connect(function()
+		levelIndex = levelIndex % #LEVELS + 1
+		levelButton.Text = "Level: " .. LEVELS[levelIndex]
 	end)
 
 	-- Spectator camera ----------------------------------------------------------------------

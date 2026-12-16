@@ -51,7 +51,17 @@ export type Traits = {
 	moveSpeed: number, -- studs/s
 	circleSpeed: number, -- studs/s sideways while in range
 	circleDir: number, -- +1 / -1
+	-- set by a difficulty level (BotBrain.skilled); absent on a plain personality
+	parryCap: number?, -- parrySkill never goes above this (0.85 without a level)
+	guardRead: number?, -- chance to pick a guard that stops the attack (else Dummy.GuardRead)
+	punish: number?, -- chance to attack at once into an opening
+	adapt: number?, -- how much it favours the attacks that have been landing
+	dodge: number?, -- chance to also step out of reach of a noticed attack
 }
+
+-- What a bot has learned in this duel: per attack, how often it threw it and
+-- how often it landed.
+export type Memory = { [string]: { n: number, hits: number } }
 
 export type Plan = { input: string, at: number, kind: string }
 
@@ -119,8 +129,50 @@ function BotBrain.vary(traits: Traits, rng: Rng, amount: number): Traits
 	for _, key in VARIED do
 		t[key] = (traits :: any)[key] * (1 + (rng:NextNumber() * 2 - 1) * amount)
 	end
-	t.parrySkill = math.min(t.parrySkill, 0.85)
-	t.chamberSkill = math.min(t.chamberSkill, 0.95 - t.parrySkill)
+	local cap = traits.parryCap or 0.85
+	t.parrySkill = math.min(t.parrySkill, cap)
+	t.chamberSkill = math.max(0, math.min(t.chamberSkill, cap + 0.1 - t.parrySkill))
+	local follow = t.feint + t.morph + t.combo
+	if follow > 0.95 then
+		t.feint, t.morph, t.combo = t.feint * 0.95 / follow, t.morph * 0.95 / follow, t.combo * 0.95 / follow
+	end
+	return t :: Traits
+end
+
+-- A personality bent by a difficulty level (a Config.Dummy.Levels entry);
+-- the personality itself when there is none. Keeps who the bot is: a level
+-- scales what the personality has, so two bots of a level still differ.
+function BotBrain.skilled(traits: Traits, level: any): Traits
+	if type(level) ~= "table" then
+		return traits
+	end
+	local t = table.clone(traits) :: any
+	local function scale(key: string, by: number?)
+		if by then
+			t[key] *= by
+		end
+	end
+	scale("reaction", level.Reaction)
+	scale("reactionJitter", level.Reaction)
+	scale("timingError", level.Timing)
+	scale("aimError", level.Timing)
+	scale("tempo", level.Tempo)
+	scale("feint", level.Tricks)
+	scale("morph", level.Tricks)
+	scale("chamberSkill", level.Tricks)
+	if level.Parry then
+		-- personalities parry 0.65 to 0.85 of the time: the same share of the level's cap
+		t.parryCap = level.Parry
+		t.parrySkill = level.Parry * math.min(1, traits.parrySkill / 0.85)
+	end
+	if level.Riposte then
+		t.riposte = level.Riposte
+	end
+	t.guardRead = level.GuardRead
+	t.punish = level.Punish
+	t.adapt = level.Adapt
+	t.dodge = level.Dodge
+	t.chamberSkill = math.max(0, math.min(t.chamberSkill, (t.parryCap or 0.85) + 0.1 - t.parrySkill))
 	local follow = t.feint + t.morph + t.combo
 	if follow > 0.95 then
 		t.feint, t.morph, t.combo = t.feint * 0.95 / follow, t.morph * 0.95 / follow, t.combo * 0.95 / follow
@@ -320,7 +372,7 @@ end
 -- The guard a bot raises against `action` (Config.Parry.Guards): one that
 -- stops it, or with chance 1 - Dummy.GuardRead a misread, one that does not.
 -- The plain "Parry" when parrying is not directional.
-function BotBrain.chooseGuard(action: string, rng: Rng, P: any): string
+function BotBrain.chooseGuard(action: string, rng: Rng, P: any, readChance: number?): string
 	local guards = P.Parry.Directional and P.Parry.Guards
 	if not guards then
 		return "Parry"
@@ -336,7 +388,7 @@ function BotBrain.chooseGuard(action: string, rng: Rng, P: any): string
 	end
 	table.sort(right)
 	table.sort(wrong)
-	local read = if P.Dummy and P.Dummy.GuardRead then P.Dummy.GuardRead else 1
+	local read = readChance or (if P.Dummy and P.Dummy.GuardRead then P.Dummy.GuardRead else 1)
 	local pool = if #wrong > 0 and rng:NextNumber() >= read then wrong else right
 	return pool[math.min(#pool, math.floor(rng:NextNumber() * #pool) + 1)]
 end
@@ -363,7 +415,7 @@ function BotBrain.defend(c: DefendContext, traits: Traits, rng: Rng, P: any): Pl
 	end
 	if rng:NextNumber() < traits.parrySkill then
 		local at = c.hitAt - BotBrain.parryLead(P) + wobble(rng, traits.timingError * 1.5)
-		return { input = BotBrain.chooseGuard(c.action, rng, P), at = math.max(c.t, at), kind = "Parry" }
+		return { input = BotBrain.chooseGuard(c.action, rng, P, traits.guardRead), at = math.max(c.t, at), kind = "Parry" }
 	end
 	return nil
 end
@@ -397,11 +449,54 @@ local function pickAttack(traits: Traits, rng: Rng): string
 	return STRIKES[rng:NextInteger(1, #STRIKES)]
 end
 
+-- Notes an attack thrown (hit = false) or one that landed (hit = true).
+function BotBrain.remember(memory: Memory, action: string, hit: boolean)
+	local m = memory[action]
+	if not m then
+		m = { n = 0, hits = 0 }
+		memory[action] = m
+	end
+	if hit then
+		m.hits += 1
+	else
+		m.n += 1
+	end
+end
+
+-- How well an attack has been doing: its share of throws that landed,
+-- starting from one in two so an untried attack is neither shunned nor loved.
+function BotBrain.landRate(memory: Memory, action: string): number
+	local m = memory[action]
+	if not m then
+		return 0.5
+	end
+	return (math.min(m.hits, m.n) + 1) / (m.n + 2)
+end
+
+-- The attack the bot has learned to favour: with chance traits.adapt, the
+-- one that has been landing most (a little noise keeps it from one note);
+-- nil when it does not go by what it learned this time.
+function BotBrain.pickLearned(traits: Traits, rng: Rng, memory: Memory?): string?
+	local adapt = traits.adapt or 0
+	if not memory or adapt <= 0 or rng:NextNumber() >= adapt then
+		return nil
+	end
+	local best, bestScore = nil, -1
+	for _, action in { "Right", "Left", "Overhead", "Under", "Stab" } do
+		local score = BotBrain.landRate(memory, action) + rng:NextNumber() * 0.2
+		if score > bestScore then
+			best, bestScore = action, score
+		end
+	end
+	return best
+end
+
 -- The bot's next attack and what it means to do with it: feint it or morph
 -- it at `frac` of the windup, or chain a combo. No tricks on a riposte (the
--- rules forbid them) or when the stamina would not cover them.
-function BotBrain.chooseAttack(traits: Traits, rng: Rng, riposte: boolean, stamina: number, P: any): (string, Follow?)
-	local action = pickAttack(traits, rng)
+-- rules forbid them) or when the stamina would not cover them. memory: what
+-- the bot has learned in this duel (pickLearned), if it learns.
+function BotBrain.chooseAttack(traits: Traits, rng: Rng, riposte: boolean, stamina: number, P: any, memory: Memory?): (string, Follow?)
+	local action = BotBrain.pickLearned(traits, rng, memory) or pickAttack(traits, rng)
 	if riposte then
 		return action, nil
 	end
