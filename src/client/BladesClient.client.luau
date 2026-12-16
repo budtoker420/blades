@@ -6,6 +6,8 @@ local CollectionService = game:GetService("CollectionService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local StarterGui = game:GetService("StarterGui")
+local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera :: Camera
@@ -137,90 +139,102 @@ trail.Enabled = false
 trail.Parent = trailHost
 
 -- HUD ---------------------------------------------------------------------------
-local gui = Instance.new("ScreenGui")
-gui.Name = "BladesHud"
-gui.ResetOnSpawn = false
-gui.IgnoreGuiInset = true
-gui.Parent = player:WaitForChild("PlayerGui")
+-- BladesHud draws it; this script only gathers the state and forwards events.
+-- Two ScreenGuis: one over the whole screen (the crosshair sits at the true
+-- centre of the view), one inside the device safe area for the bars and panel.
+local BladesHud = require(script.Parent:WaitForChild("BladesHud"))
+pcall(function()
+	StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Health, false) -- ours replaces it
+end)
+local playerGui = player:WaitForChild("PlayerGui")
+local function hudGui(name: string, insets: Enum.ScreenInsets, order: number): ScreenGui
+	local old = playerGui:FindFirstChild(name)
+	if old then
+		old:Destroy()
+	end
+	local g = Instance.new("ScreenGui")
+	g.Name = name
+	g.ResetOnSpawn = false
+	g.ScreenInsets = insets
+	g.DisplayOrder = order
+	g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	g.Parent = playerGui
+	return g
+end
+local hud = BladesHud.new({
+	full = hudGui("BladesHud", Enum.ScreenInsets.None, 5),
+	safe = hudGui("BladesHudSafe", Enum.ScreenInsets.CoreUISafeInsets, 6),
+})
+local combos = {}
+for _, def in (Config.Combos and Config.Combos.List) or {} do
+	table.insert(combos, { name = def.name, sequence = def.sequence })
+end
+hud:setCombos(combos)
 
-local crosshair = Instance.new("Frame")
-crosshair.AnchorPoint = Vector2.new(0.5, 0.5)
-crosshair.Position = UDim2.fromScale(0.5, 0.5)
-crosshair.Size = UDim2.fromOffset(4, 4)
-crosshair.BackgroundColor3 = Color3.new(1, 1, 1)
-crosshair.BorderSizePixel = 0
-crosshair.Parent = gui
-
--- guard ticks: four marks round the crosshair; the lit one is the side a
--- parry pressed now would guard (Config.Parry.Guards), following the mouse
-local guardTicks: { [string]: Frame } = {}
-for guard, offset in { ParryLeft = Vector2.new(-1, 0), ParryRight = Vector2.new(1, 0), ParryHigh = Vector2.new(0, -1), ParryLow = Vector2.new(0, 1) } do
-	local tick = Instance.new("Frame")
-	tick.AnchorPoint = Vector2.new(0.5, 0.5)
-	tick.Position = UDim2.new(0.5, offset.X * 16, 0.5, offset.Y * 16)
-	tick.Size = if offset.X ~= 0 then UDim2.fromOffset(3, 12) else UDim2.fromOffset(12, 3)
-	tick.BackgroundColor3 = Color3.new(1, 1, 1)
-	tick.BackgroundTransparency = 0.8
-	tick.BorderSizePixel = 0
-	tick.Visible = Config.Parry.Directional == true
-	tick.Parent = gui
-	guardTicks[guard] = tick
+-- Key labels for the controls panel, read from the input bindings of the
+-- device the player is using (UserInputService.PreferredInput).
+local MOUSE_KEYS = { MouseLeftButton = "LMB", MouseRightButton = "RMB", MouseMiddleButton = "MMB" }
+local function keyLabel(action: Instance?, gamepad: boolean): string
+	if not action then
+		return "?"
+	end
+	local keys, mouse = {}, {}
+	for _, b in action:GetChildren() do
+		if b:IsA("InputBinding") and b.KeyCode ~= Enum.KeyCode.Unknown then
+			local name = b.KeyCode.Name
+			local isPad = string.sub(name, 1, 6) == "Button" or string.sub(name, 1, 4) == "DPad"
+			if gamepad and isPad then
+				table.insert(keys, (string.gsub(name, "^Button", "")))
+			elseif not gamepad and MOUSE_KEYS[name] then
+				table.insert(mouse, MOUSE_KEYS[name])
+			elseif not gamepad and not isPad and not string.find(name, "Thumbstick") then
+				local shown = UserInputService:GetStringForKeyCode(b.KeyCode)
+				table.insert(keys, if shown ~= "" then shown else name)
+			end
+		end
+	end
+	table.sort(keys)
+	table.sort(mouse)
+	for _, m in mouse do
+		table.insert(keys, m)
+	end
+	return if #keys > 0 then table.concat(keys, " / ") else "?"
 end
 
-local feedbackLabel = Instance.new("TextLabel")
-feedbackLabel.AnchorPoint = Vector2.new(0.5, 0)
-feedbackLabel.Position = UDim2.fromScale(0.5, 0.58)
-feedbackLabel.Size = UDim2.fromOffset(500, 28)
-feedbackLabel.BackgroundTransparency = 1
-feedbackLabel.Font = Enum.Font.GothamBold
-feedbackLabel.TextSize = 20
-feedbackLabel.TextColor3 = Color3.new(1, 1, 1)
-feedbackLabel.TextStrokeTransparency = 0.4
-feedbackLabel.Text = ""
-feedbackLabel.Parent = gui
-
-local helpLabel = Instance.new("TextLabel")
-helpLabel.AnchorPoint = Vector2.new(0, 1)
-helpLabel.Position = UDim2.new(0, 12, 1, -12)
-helpLabel.Size = UDim2.fromOffset(900, 20)
-helpLabel.BackgroundTransparency = 1
-helpLabel.Font = Enum.Font.Gotham
-helpLabel.TextSize = 14
-helpLabel.TextXAlignment = Enum.TextXAlignment.Left
-helpLabel.TextColor3 = Color3.fromRGB(220, 220, 220)
-helpLabel.TextStrokeTransparency = 0.5
-helpLabel.Text = "LMB strike (flick to pick the side)   F / MMB stab   RMB parry (flick to the side the attack comes from)   Q feint   "
-	.. "RMB in windup: feint to parry   other attack in windup: morph   attack in release: combo"
-helpLabel.Parent = gui
-
--- stamina bar, bottom centre
-local staminaBack = Instance.new("Frame")
-staminaBack.AnchorPoint = Vector2.new(0.5, 1)
-staminaBack.Position = UDim2.new(0.5, 0, 1, -30)
-staminaBack.Size = UDim2.fromOffset(240, 8)
-staminaBack.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
-staminaBack.BackgroundTransparency = 0.35
-staminaBack.BorderSizePixel = 0
-staminaBack.Parent = gui
-local staminaFill = Instance.new("Frame")
-staminaFill.Size = UDim2.fromScale(1, 1)
-staminaFill.BackgroundColor3 = Color3.fromRGB(235, 200, 90)
-staminaFill.BorderSizePixel = 0
-staminaFill.Parent = staminaBack
-
-local hurtFlash = Instance.new("Frame")
-hurtFlash.Size = UDim2.fromScale(1, 1)
-hurtFlash.BackgroundColor3 = Color3.fromRGB(170, 20, 20)
-hurtFlash.BackgroundTransparency = 1
-hurtFlash.BorderSizePixel = 0
-hurtFlash.Parent = gui
-
-local feedbackUntil = 0
-local function showFeedback(text: string, colour: Color3)
-	feedbackLabel.Text = text
-	feedbackLabel.TextColor3 = colour
-	feedbackUntil = os.clock() + 1.4
+-- the controls panel comes back on H (View on a gamepad)
+local hudContext = Instance.new("InputContext")
+hudContext.Name = "HudContext"
+local helpAction = Instance.new("InputAction")
+helpAction.Name = "Help"
+helpAction.Parent = hudContext
+for _, key in { Enum.KeyCode.H, Enum.KeyCode.ButtonSelect } do
+	local binding = Instance.new("InputBinding")
+	binding.KeyCode = key
+	binding.Parent = helpAction
 end
+hudContext.Parent = ReplicatedStorage:WaitForChild("Inputs")
+helpAction.Pressed:Connect(function()
+	hud:toggleHelp()
+end)
+
+local function applyInputMode()
+	local preferred = UserInputService.PreferredInput
+	local mode = if preferred == Enum.PreferredInput.Gamepad
+		then "Gamepad"
+		elseif preferred == Enum.PreferredInput.Touch then "Touch"
+		else "KeyboardAndMouse"
+	local pad = mode == "Gamepad"
+	hud:setControls({
+		Attack = keyLabel(attackAction, pad),
+		Stab = keyLabel(stabAction, pad),
+		Parry = keyLabel(parryAction, pad),
+		Feint = keyLabel(feintAction, pad),
+		Help = if pad then "View" else keyLabel(helpAction, false),
+	})
+	hud:setInputMode(mode)
+end
+UserInputService:GetPropertyChangedSignal("PreferredInput"):Connect(applyInputMode)
+applyInputMode()
 
 -- Local swing state ---------------------------------------------------------
 type Swing = { action: string, elapsed: number, seq: number, total: number, hit: { [Model]: boolean } }
@@ -333,25 +347,6 @@ local function stepFighter(dt: number): (Swing?, number)
 	end
 	local t = clock()
 	Rules.tick(fighter, t, Config)
-
-	local st = math.clamp(Rules.staminaAt(fighter, t, Config) / Config.Stamina.Max, 0, 1)
-	staminaFill.Size = UDim2.fromScale(st, 1)
-	staminaFill.BackgroundColor3 = if t < fighter.disarmedUntil
-		then Color3.fromRGB(120, 120, 120)
-		elseif st < 0.25 then Color3.fromRGB(220, 70, 50)
-		else Color3.fromRGB(235, 200, 90)
-
-	-- the crosshair turns red while a parry press would do nothing
-	local ready = Rules.parryReady(fighter, t, Config)
-	crosshair.BackgroundColor3 = if ready then Color3.new(1, 1, 1) else Color3.fromRGB(235, 70, 50)
-	-- while a guard is up its tick stays lit; otherwise the one the mouse picks
-	local held = if Rules.kindOf(fighter.action, Config) == "Parry" then fighter.action else guardFromMouse()
-	for guard, tick in guardTicks do
-		tick.BackgroundTransparency = if guard == held then 0 else 0.8
-		tick.BackgroundColor3 = if guard == held and not ready and held ~= fighter.action
-			then Color3.fromRGB(235, 70, 50)
-			else Color3.new(1, 1, 1)
-	end
 
 	local action = fighter.action
 	if not action then
@@ -504,6 +499,87 @@ if feintAction then
 	end)
 end
 
+-- The named combo (Config.Combos) the nearest opponent in front of us is
+-- finishing with the attack they are throwing now (their BladeFinisher), so
+-- the HUD can warn that this one is heavier to parry.
+local THREAT_RANGE = 14 -- studs
+local THREAT_COS = math.cos(math.rad(60))
+local function threatFinisher(): string?
+	local character = player.Character
+	local eye = camera.CFrame
+	local best, bestDist = nil, THREAT_RANGE
+	for _, model in CollectionService:GetTagged("Combatant") do
+		local name = model:GetAttribute("BladeFinisher")
+		if model ~= character and typeof(name) == "string" and name ~= "" then
+			local root = model:FindFirstChild("HumanoidRootPart")
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			if root and root:IsA("BasePart") and hum and hum.Health > 0 then
+				local to = root.Position - eye.Position
+				local dist = to.Magnitude
+				if dist < bestDist and dist > 1e-3 and eye.LookVector:Dot(to / dist) >= THREAT_COS then
+					best, bestDist = name, dist
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- Everything the HUD shows, from the local fighter's predicted rules state.
+local function hudState(): BladesHud.State
+	local t = clock()
+	local character = player.Character
+	local hum = character and character:FindFirstChildOfClass("Humanoid")
+	local action = fighter.action
+	local parrying = Rules.kindOf(action, Config) == "Parry"
+	local attack = if action and not parrying then action else nil
+	-- the combo this windup would finish: named only, the bonus needs hits
+	-- the server confirms, so the HUD does not promise it
+	local finisher: string? = nil
+	local finisherOf = (Rules :: any).finisher
+	if attack and finisherOf and Rules.phaseOf(fighter, t, Config) == "Windup" then
+		local ok, def = pcall(finisherOf, fighter, Config)
+		if ok and def then
+			finisher = def.name
+		end
+	end
+	return {
+		alive = hum ~= nil and hum.Health > 0,
+		health = if hum then hum.Health else 0,
+		maxHealth = if hum then hum.MaxHealth else 100,
+		stamina = Rules.staminaAt(fighter, t, Config),
+		staminaMax = Config.Stamina.Max,
+		regenIn = math.max(0, fighter.regenAt - t),
+		regenDelay = Config.Stamina.RegenDelay,
+		disarmedLeft = math.max(0, fighter.disarmedUntil - t),
+		disarmTime = Config.Stamina.DisarmTime,
+		parryReady = Rules.parryReady(fighter, t, Config),
+		directional = Config.Parry.Directional == true,
+		guard = guardFromMouse(),
+		heldGuard = if parrying then action else nil,
+		blocking = parrying and t >= fighter.parryFrom and t <= fighter.parryUntil,
+		strike = strikeFromMouse(),
+		attack = attack,
+		riposteLeft = if attack then 0 else math.max(0, fighter.parrySuccessAt + Config.Riposte.Window - t),
+		riposteWindow = Config.Riposte.Window,
+		finisher = finisher,
+		threat = threatFinisher(),
+	}
+end
+
+-- Where `model` stands, as an angle from straight ahead (+ = right), or nil.
+local function angleTo(model: any): number?
+	local root = if typeof(model) == "Instance" then model:FindFirstChild("HumanoidRootPart") else nil
+	if not root or not root:IsA("BasePart") then
+		return nil
+	end
+	local rel = camera.CFrame:PointToObjectSpace(root.Position)
+	if rel.X * rel.X + rel.Z * rel.Z < 1e-4 then
+		return nil
+	end
+	return math.atan2(rel.X, -rel.Z)
+end
+
 local KICK: { [string]: Vector3 } = { -- pitch, yaw, roll in degrees at mid-release
 	Right = Vector3.new(-0.6, 1.2, 2.2),
 	Left = Vector3.new(-0.6, -1.2, -2.2),
@@ -632,10 +708,7 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 	placeArm(leftUpper, view * rig.leftUpper, rig.leftUpperLength)
 	trail.Enabled = phase == "Release" and swing ~= nil and Config.Actions[swing.action].kind ~= "Parry"
 
-	if os.clock() > feedbackUntil then
-		feedbackLabel.Text = ""
-	end
-	hurtFlash.BackgroundTransparency = math.min(1, hurtFlash.BackgroundTransparency + dt * 2.5)
+	hud:update(hudState(), dt)
 end)
 
 task.spawn(function()
@@ -666,15 +739,17 @@ end
 
 FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage, _position, how)
 	local me = player.Character
+	local targetName = if typeof(target) == "Instance" then target.Name else nil
+	local amount = if typeof(damage) == "number" then damage else nil
 	if kind == "Rejected" then
-		showFeedback("hit rejected: " .. tostring(attacker), Color3.fromRGB(255, 190, 90))
+		hud:notice("hit rejected: " .. tostring(attacker))
 	elseif kind == "Denied" then
 		-- ("Denied", seq, reason, action, start, serverSeq)
 		resync(attacker, damage, _position, how)
 	elseif kind == "Parried" then
 		local chamber = how == "Chamber"
 		if attacker == me then
-			showFeedback(if chamber then "CHAMBERED" else "PARRIED", Color3.fromRGB(255, 190, 90))
+			hud:parried(chamber)
 			if fighter.action then -- knocked straight into recovery
 				Rules.onStopped(fighter, clock(), Config)
 				blendFrom, blendLeft = drawnPose, BLEND_TIME
@@ -682,38 +757,60 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage, _p
 			shake = 1.5
 		elseif target == me then
 			if chamber then
-				showFeedback("CHAMBER", Color3.fromRGB(140, 220, 255)) -- our attack goes on
+				hud:blocked(nil, true) -- our attack goes on
 			else
 				Rules.onParrySuccess(fighter, clock(), Config) -- riposte now
-				showFeedback("BLOCKED", Color3.fromRGB(140, 220, 255))
+				hud:blocked(fighter.parryGuard, false)
 			end
 			shake = 0.8
 		end
 	elseif kind == "WrongGuard" then
 		if target == me then
-			showFeedback("WRONG GUARD", Color3.fromRGB(255, 120, 90))
+			-- the guards that would have stopped the blow that just landed
+			local attack = if typeof(attacker) == "Instance" then attacker:GetAttribute("BladeAction") else nil
+			local open = {}
+			if typeof(attack) == "string" and Config.Actions[attack] then
+				for _, guard in Rules.guardsFor(attack, Config) do
+					if guard ~= "Parry" then
+						table.insert(open, guard)
+					end
+				end
+			end
+			hud:wrongGuard(open, fighter.parryGuard)
 		end
 	elseif kind == "Flinched" then
 		if target == me then
 			Rules.onFlinched(fighter, clock(), Config)
-			showFeedback("FLINCHED", Color3.fromRGB(255, 120, 90))
+			hud:flinched()
 		end
 	elseif kind == "Disarmed" then
 		if target == me then
 			Rules.onDisarmed(fighter, clock(), Config)
-			showFeedback("DISARMED - out of stamina", Color3.fromRGB(255, 90, 70))
+			hud:disarmed()
 		elseif attacker == me then
-			local name = typeof(target) == "Instance" and target.Name or "?"
-			showFeedback(`DISARMED {name}`, Color3.fromRGB(255, 255, 255))
+			hud:disarmedOther(targetName)
 		end
 	elseif kind == "Hit" or kind == "Kill" then
 		if attacker == me then
-			local name = typeof(target) == "Instance" and target.Name or "?"
-			showFeedback(`{kind == "Kill" and "KILL" or "HIT"} {name}  -{damage}`, Color3.fromRGB(255, 255, 255))
+			if kind == "Kill" then
+				hud:killed(amount, targetName)
+			else
+				hud:hitConfirmed(amount, targetName)
+			end
 		elseif target == me then
 			Rules.onHurt(fighter, clock(), Config) -- slowed for a moment
-			hurtFlash.BackgroundTransparency = 0.55
+			local hum = me and me:FindFirstChildOfClass("Humanoid")
+			hud:hurt(angleTo(attacker), amount, if hum then hum.MaxHealth else 100)
 			shake = 1.5
+		end
+	elseif kind == "Finisher" then
+		-- ("Finisher", attacker, target, damage, position, combo name): an
+		-- empowered combo finisher landed
+		local name = if typeof(how) == "string" then how else nil
+		if attacker == me then
+			hud:finisher(name)
+		elseif target == me then
+			hud:finisherTaken(name)
 		end
 	end
 end)
