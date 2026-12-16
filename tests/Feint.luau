@@ -85,7 +85,7 @@ end
 function Tests.run()
 	local mods = load()
 	local P, S, TP, VF = mods.P, mods.S, mods.TP, mods.VF
-	local TIP = ReplicatedStorage.Assets.Longsword:GetAttribute("BladeTip") or 2.94
+	local TIP = 2.9415 -- studs up the blade where speed is measured: the limits below were set for this length
 	local lines, passed, failed = {}, 0, 0
 
 	local function test(name, fn)
