@@ -316,6 +316,115 @@ function Tests.run()
 		expect.near(((a + b) / 2 - mid).Magnitude, 0, "centred")
 	end)
 
+	-- Team battle ------------------------------------------------------------------------
+
+	local function cand(key, x, z, attackers, threat)
+		return { key = key, pos = Vector3.new(x, 0, z), attackers = attackers or 0, threat = threat or false }
+	end
+
+	-- Teammates already on the nearest enemy push the bot onto another one.
+	test("pickTarget spreads the team over crowded targets", function()
+		local origin = Vector3.zero
+		expect.eq(B.pickTarget(origin, nil, { cand("A", 10, 0, 0), cand("B", 14, 0, 0) }), "A", "no crowd")
+		-- A: 10 + 2 x 5 = 20, B: 14
+		expect.eq(B.pickTarget(origin, nil, { cand("A", 10, 0, 2), cand("B", 14, 0, 0) }), "B", "crowded")
+		-- one teammate: A 15 against B 14
+		expect.eq(B.pickTarget(origin, nil, { cand("A", 10, 0, 1), cand("B", 14, 0, 0) }), "B", "one on A")
+		expect.eq(B.pickTarget(origin, nil, { cand("A", 10, 0, 1), cand("B", 16, 0, 0) }), "A", "B too far")
+	end)
+
+	-- The current target is kept against a slightly nearer one, not against a much nearer one.
+	test("pickTarget sticks within TargetStick and yields beyond it", function()
+		local origin = Vector3.zero
+		local stick = B.TargetStick
+		-- current at 14 (cost 14 - 6 = 8) against a fresh one at 10
+		expect.eq(B.pickTarget(origin, "B", { cand("A", 10, 0), cand("B", 14, 0) }), "B", "holds")
+		-- fresh one more than TargetStick nearer
+		expect.eq(B.pickTarget(origin, "B", { cand("A", 14 - stick - 1, 0), cand("B", 14, 0) }), "A", "yields")
+		-- a current target that is no longer a candidate is simply not chosen
+		expect.eq(B.pickTarget(origin, "C", { cand("A", 10, 0), cand("B", 14, 0) }), "A", "gone")
+	end)
+
+	-- An enemy swinging at the bot draws it round, even from beyond sight.
+	test("pickTarget turns to a threat", function()
+		local origin = Vector3.zero
+		-- B: 16 - 8 = 8 against A: 10
+		expect.eq(B.pickTarget(origin, nil, { cand("A", 10, 0), cand("B", 0, 16, 0, true) }), "B", "threat")
+		expect.eq(B.pickTarget(origin, nil, { cand("A", 10, 0), cand("B", 0, 19, 0, true) }), "A", "far threat")
+		-- the threat bonus and stickiness stack against crowding
+		-- B: 18 + 5 - 6 - 8 = 9 against A: 10
+		expect.eq(B.pickTarget(origin, "B", { cand("A", 10, 0), cand("B", 0, 18, 1, true) }), "B", "stacked")
+		local beyond = B.TargetSight + 10
+		expect.eq(B.pickTarget(origin, nil, { cand("B", beyond, 0, 0, true) }), "B", "threat beyond sight")
+	end)
+
+	-- Candidates beyond TargetSight are not seen; height does not count.
+	test("pickTarget ignores candidates beyond sight", function()
+		local origin = Vector3.zero
+		local sight = B.TargetSight
+		expect.eq(B.pickTarget(origin, nil, { cand("A", sight + 1, 0) }), nil, "beyond")
+		expect.eq(B.pickTarget(origin, "A", { cand("A", sight + 1, 0) }), nil, "beyond, current")
+		expect.eq(B.pickTarget(origin, nil, { cand("A", sight, 0) }), "A", "at the limit")
+		local high = { key = "H", pos = Vector3.new(sight - 1, 50, 0), attackers = 0, threat = false }
+		expect.eq(B.pickTarget(origin, nil, { high }), "H", "flat distance")
+		expect.eq(B.pickTarget(origin, nil, { cand("A", sight + 5, 0), cand("B", 30, 0, 5) }), "B", "far one skipped")
+	end)
+
+	-- Equal costs go to the nearer candidate, whatever the list order.
+	test("pickTarget breaks ties toward the nearer", function()
+		local origin = Vector3.zero
+		-- A: 10 + 5 = 15, B: 15
+		expect.eq(B.pickTarget(origin, nil, { cand("A", 10, 0, 1), cand("B", 15, 0) }), "A", "A first")
+		expect.eq(B.pickTarget(origin, nil, { cand("B", 15, 0), cand("A", 10, 0, 1) }), "A", "B first")
+	end)
+
+	test("pickTarget of no candidates is nil", function()
+		expect.eq(B.pickTarget(Vector3.zero, nil, {}), nil, "empty")
+		expect.eq(B.pickTarget(Vector3.zero, "A", {}), nil, "empty with a current")
+	end)
+
+	-- A team's line: centred, evenly spaced, across the facing, left to right.
+	test("lineSpots are centred, spaced and across the facing", function()
+		local center = Vector3.new(10, 3, -20)
+		local facing = Vector3.new(0, 5, -1) -- the Y part is ignored
+		local spots = B.lineSpots(center, facing, 4, 5)
+		expect.eq(#spots, 4, "count")
+		local sum = Vector3.zero
+		for i, s in spots do
+			sum += s
+			expect.near(s.Y, 3, "height " .. i)
+			expect.near((s - center):Dot(Vector3.new(0, 0, -1)), 0, "perpendicular " .. i)
+			if i > 1 then
+				expect.near((s - spots[i - 1]).Magnitude, 5, "spacing " .. i)
+				-- facing -Z, right is +X
+				expect.truthy(s.X > spots[i - 1].X, "left to right " .. i)
+			end
+		end
+		expect.near((sum / 4 - center).Magnitude, 0, "centred")
+		local odd = B.lineSpots(center, facing, 3, 5)
+		expect.near((odd[2] - center).Magnitude, 0, "odd count: middle spot on the centre")
+		expect.near((odd[3] - odd[1]).Magnitude, 10, "odd count: ends")
+	end)
+
+	test("lineSpots order follows the facing; zero facing means -Z", function()
+		local center = Vector3.new(0, 1, 0)
+		-- facing +X, the right hand is +Z
+		local east = B.lineSpots(center, Vector3.new(2, 0, 0), 2, 4)
+		expect.near((east[1] - Vector3.new(0, 1, -2)).Magnitude, 0, "east left")
+		expect.near((east[2] - Vector3.new(0, 1, 2)).Magnitude, 0, "east right")
+		-- facing +Z, the right hand is -X
+		local south = B.lineSpots(center, Vector3.new(0, 0, 3), 2, 4)
+		expect.truthy(south[1].X > south[2].X, "south runs toward -X")
+		local zero = B.lineSpots(center, Vector3.zero, 2, 4)
+		local north = B.lineSpots(center, Vector3.new(0, 0, -1), 2, 4)
+		for i = 1, 2 do
+			expect.near((zero[i] - north[i]).Magnitude, 0, "zero facing " .. i)
+		end
+		expect.near((B.lineSpots(center, Vector3.zero, 1, 4)[1] - center).Magnitude, 0, "one spot")
+		expect.eq(#B.lineSpots(center, Vector3.zero, 0, 4), 0, "none")
+		expect.eq(#B.lineSpots(center, Vector3.zero, -2, 4), 0, "negative")
+	end)
+
 	-- Smooth motion ----------------------------------------------------------------------
 
 	-- Easing is frame-rate independent: ten small steps land where one big one does.

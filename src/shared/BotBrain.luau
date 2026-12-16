@@ -436,6 +436,66 @@ function BotBrain.startSpots(a: Vector3, b: Vector3, gap: number): (Vector3, Vec
 	return mid, mid - dir * gap / 2, mid + dir * gap / 2
 end
 
+-- Team battle ---------------------------------------------------------------------------
+-- Which enemy a battle bot fights. Each candidate costs its flat distance,
+-- plus TargetCrowd per teammate already on it (so a team spreads over the
+-- enemy line rather than all piling onto the nearest), less TargetStick for
+-- the one it is already fighting (no flip-flopping between two at about the
+-- same distance) and TargetThreat for one swinging at it right now (it turns
+-- to face the blow). Beyond TargetSight a candidate is not seen at all,
+-- unless it is the one swinging.
+export type TargetCandidate = {
+	key: any, -- whatever identifies it (the server passes the Model)
+	pos: Vector3, -- its root position
+	attackers: number, -- the chooser's teammates already on it (not counting the chooser)
+	threat: boolean, -- winding up / releasing an attack at the chooser, within reach
+}
+
+BotBrain.TargetSight = 90 -- studs: farther candidates are ignored unless they are a threat
+BotBrain.TargetCrowd = 5 -- studs of cost per teammate already on a candidate
+BotBrain.TargetStick = 6 -- studs of bonus for the current target
+BotBrain.TargetThreat = 8 -- studs of bonus for one attacking the chooser
+
+-- The key of the cheapest candidate; ties go to the nearer one. nil when
+-- none is eligible.
+function BotBrain.pickTarget(pos: Vector3, current: any?, candidates: { TargetCandidate }): any?
+	local best: any? = nil
+	local bestCost, bestDist = math.huge, math.huge
+	for _, c in candidates do
+		local dist = ((c.pos - pos) * FLAT).Magnitude
+		if dist <= BotBrain.TargetSight or c.threat then
+			local cost = dist + c.attackers * BotBrain.TargetCrowd
+			if current ~= nil and c.key == current then
+				cost -= BotBrain.TargetStick
+			end
+			if c.threat then
+				cost -= BotBrain.TargetThreat
+			end
+			if cost < bestCost - 1e-9 or (math.abs(cost - bestCost) <= 1e-9 and dist < bestDist) then
+				best, bestCost, bestDist = c.key, cost, dist
+			end
+		end
+	end
+	return best
+end
+
+-- `count` spots `spacing` apart on the line through `center` at right angles
+-- to `facing` (flattened; zero means -Z), centred on `center`, all at its
+-- height. Ordered left to right as seen looking along `facing`.
+function BotBrain.lineSpots(center: Vector3, facing: Vector3, count: number, spacing: number): { Vector3 }
+	local spots = {}
+	if count <= 0 then
+		return spots
+	end
+	local f = facing * FLAT
+	f = if f.Magnitude > 1e-6 then f.Unit else Vector3.new(0, 0, -1)
+	local right = f:Cross(Vector3.yAxis) -- facing -Z, right is +X
+	for i = 1, count do
+		table.insert(spots, center + right * ((i - (count + 1) / 2) * spacing))
+	end
+	return spots
+end
+
 -- Fighting ---------------------------------------------------------------------------
 
 -- Share of its release at which a plain strike's blade first reaches a
