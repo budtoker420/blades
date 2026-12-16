@@ -200,7 +200,8 @@ local function menuFighters(): { BladesMenu.Fighter }
 	end
 	local dummies = {}
 	for _, model in CollectionService:GetTagged("Combatant") do
-		if model:IsA("Model") and model:GetAttribute("IsDummy") == true and model ~= player.Character then
+		-- (battle bots are left out: they come and go with the battle)
+		if model:IsA("Model") and model:GetAttribute("IsDummy") == true and model:GetAttribute("BattleTeam") == nil and model ~= player.Character then
 			table.insert(dummies, model)
 		end
 	end
@@ -259,6 +260,80 @@ task.spawn(function()
 		end)
 	end
 end)
+
+-- Team battle (Config.Battle; run by BladesServer): started, joined and left
+-- from the menu's Battle tab through the Battle remote. How it stands is read
+-- from the TrainingGround's attributes (BattleRunning, BattleSize,
+-- BattleScore<Team>) and our own BattleTeam, and shown in the menu and on
+-- the HUD's scoreboard. The server's notices pass on the HUD (and in the
+-- menu's status line, should it be open).
+local battleConfig = (Config :: any).Battle or {}
+local battleTeams: { string } = battleConfig.Teams or { "Red", "Blue" }
+local function syncBattle()
+	local ground = workspace:FindFirstChild("TrainingGround")
+	local scores = {}
+	for _, team in battleTeams do
+		local v = ground and ground:GetAttribute("BattleScore" .. team)
+		scores[team] = if type(v) == "number" then v else 0
+	end
+	local size = ground and ground:GetAttribute("BattleSize")
+	local team = player:GetAttribute("BattleTeam")
+	local state = {
+		running = ground ~= nil and ground:GetAttribute("BattleRunning") == true,
+		size = if type(size) == "number" then size else nil,
+		scores = scores,
+		team = if type(team) == "string" and team ~= "" then team else nil,
+		teams = battleTeams,
+		colors = battleConfig.Colors,
+	}
+	menu:setBattleState(state)
+	hud:setBattle(if state.running then state else nil)
+end
+local groundWatch: RBXScriptConnection? = nil
+local function watchGround()
+	if groundWatch then
+		groundWatch:Disconnect()
+		groundWatch = nil
+	end
+	local ground = workspace:FindFirstChild("TrainingGround")
+	if ground then
+		groundWatch = ground.AttributeChanged:Connect(function(name: string)
+			if string.sub(name, 1, 6) == "Battle" then
+				syncBattle()
+			end
+		end)
+	end
+	syncBattle()
+end
+workspace.ChildAdded:Connect(function(child)
+	if child.Name == "TrainingGround" then
+		watchGround()
+	end
+end)
+workspace.ChildRemoved:Connect(function(child)
+	if child.Name == "TrainingGround" then
+		watchGround()
+	end
+end)
+player:GetAttributeChangedSignal("BattleTeam"):Connect(syncBattle)
+watchGround()
+task.spawn(function()
+	local r = Remotes:WaitForChild("Battle", 20)
+	if r and r:IsA("RemoteEvent") then
+		menu:setBattleSender(function(kind: string, value: any?)
+			r:FireServer(kind, value)
+		end)
+		r.OnClientEvent:Connect(function(kind: any, text: any)
+			if kind == "Notice" and type(text) == "string" then
+				hud:notice(text)
+				if menu.open then
+					menu:note(text, 4)
+				end
+			end
+		end)
+	end
+end)
+
 -- options kept from an earlier visit arrive as Player attributes
 for _, name in PlayerOptions.Names do
 	local function adopt()
@@ -787,6 +862,13 @@ local KICK: { [string]: Vector3 } = { -- pitch, yaw, roll in degrees at mid-rele
 local function registerHit(swing: Swing, result: RaycastResult)
 	local target = Sweep.findCombatant(result.Instance)
 	if not target or swing.hit[target] or target == player.Character then
+		return
+	end
+	-- a teammate in the battle: the blade passes through (the server refuses
+	-- such a hit anyway), and the swing goes on to whoever is behind them
+	local side = target:GetAttribute("BattleTeam")
+	local character = player.Character
+	if side ~= nil and character and side == character:GetAttribute("BattleTeam") then
 		return
 	end
 	local hum = target:FindFirstChildOfClass("Humanoid")

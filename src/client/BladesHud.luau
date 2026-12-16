@@ -35,6 +35,10 @@
 --   hud:finisher(name)               our empowered combo finisher landed
 --   hud:finisherTaken(name)          an empowered finisher landed on us
 --   hud:notice(text)                 a small passing line above the bars
+--   hud:setBattle(state?)            the team battle's scoreboard at the top
+--                                    centre (on touch, stacked at the top left
+--                                    under the menu button), shown only while
+--                                    one runs (see Battle below; nil hides it)
 --   hud:setCombos(list)              the named combos for the controls panel
 --                                    ({ { name, sequence = { attack, ... } } })
 --   hud:destroy()
@@ -74,6 +78,16 @@ export type State = {
 }
 
 export type Combo = { name: string, sequence: { string } }
+
+-- The team battle as the scoreboard shows it: the first two teams, left and
+-- right, each in its colour with its kills; our own side marked YOU.
+export type Battle = {
+	running: boolean?, -- false hides the board, as nil does
+	teams: { string }?, -- default { "Red", "Blue" }
+	colors: { [string]: Color3 }?,
+	scores: { [string]: number }?,
+	team: string?, -- the side we fight for
+}
 
 export type Keys = { Attack: string, Stab: string, Parry: string, Feint: string, Help: string }
 
@@ -125,6 +139,11 @@ BladesHud.Travel = TRAVEL
 local BRACKET_RADIUS = 22
 local CHEVRON_TIP = 13
 local CLUSTER_HALF = 150 -- half the widest word shown round the crosshair
+local BOARD_SIDE = 172 -- the battle scoreboard: two sides and the gap between
+local BOARD_GAP = 16
+local BOARD_H = 36
+local BOARD_STACK_GAP = 6 -- between the sides when stacked (touch)
+local BOARD_TOUCH_TOP = 34 -- on touch: below the menu's corner button (BladesMenu, 16 + 26 tall)
 
 local function make(className: string, props: { [string]: any }, children: { Instance }?): any
 	local inst: any = Instance.new(className)
@@ -640,6 +659,76 @@ function BladesHud.new(roots: { full: Instance, safe: Instance? }): any
 		Parent = vitals,
 	})
 
+	-- battle scoreboard at the top centre, while a team battle runs ----------------
+	local board = make("Frame", {
+		Name = "Battle",
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 16),
+		Size = UDim2.fromOffset(2 * BOARD_SIDE + BOARD_GAP, BOARD_H),
+		BackgroundTransparency = 1,
+		Visible = false,
+		Parent = safe,
+	})
+	self.battleBoard = board
+	self.battleScale = make("UIScale", { Parent = board })
+	self.battleShown = false
+	self.battleSides = {}
+	for i = 1, 2 do
+		local sideStroke = stroke(COLOURS.ironEdge, 1, 0.2, true)
+		local side = make("Frame", {
+			Name = "Side" .. i,
+			Size = UDim2.fromOffset(BOARD_SIDE, BOARD_H),
+			BackgroundColor3 = COLOURS.iron,
+			BackgroundTransparency = 0.28,
+			Parent = board,
+		}, { corner(UDim.new(0, 4)), sideStroke })
+		local strip = make("Frame", {
+			Name = "Strip",
+			Size = UDim2.fromOffset(5, BOARD_H),
+			BackgroundColor3 = COLOURS.parchment,
+			Parent = side,
+		}, { corner(UDim.new(0, 3)) })
+		local teamName = label({
+			Name = "Team",
+			Size = UDim2.fromOffset(68, BOARD_H),
+			FontFace = SERIF,
+			TextSize = 17,
+			Text = "",
+			Parent = side,
+		})
+		local you = label({
+			Name = "You",
+			Size = UDim2.fromOffset(32, BOARD_H),
+			FontFace = SANS_BOLD,
+			TextSize = 14,
+			TextColor3 = COLOURS.brass,
+			Text = "YOU",
+			Visible = false,
+			Parent = side,
+		})
+		local score = label({
+			Name = "Score",
+			Size = UDim2.fromOffset(44, BOARD_H),
+			FontFace = SERIF,
+			TextSize = 22,
+			Text = "0",
+			Parent = side,
+		})
+		self.battleSides[i] = { frame = side, stroke = sideStroke, strip = strip, name = teamName, you = you, score = score }
+	end
+	self.battleVs = label({
+		Name = "Vs",
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.fromScale(0.5, 0),
+		Size = UDim2.fromOffset(BOARD_GAP, BOARD_H),
+		FontFace = SERIF,
+		TextSize = 17,
+		TextColor3 = COLOURS.parchmentDim,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		Text = ":",
+		Parent = board,
+	})
+
 	-- controls panel and the hint that brings it back ------------------------------
 	local rowH, gap, pad, titleH = 20, 3, 9, 20
 	local help = make("Frame", {
@@ -773,6 +862,7 @@ function BladesHud:layout(viewport: Vector2)
 	self.vitalsScale.Scale = s
 	self.helpScale.Scale = s
 	self.hintScale.Scale = s
+	self.battleScale.Scale = s
 	self:setInputMode(self.inputMode) -- margins grow with the scale
 end
 
@@ -787,6 +877,35 @@ function BladesHud:setControls(keys: Keys)
 		self.helpRows[i].cap.Text = table.concat(parts, " / ")
 	end
 	self:_hintText()
+end
+
+-- The scoreboard's two sides: side by side, the right one mirrored (its strip,
+-- name and YOU at the outer edge, the score by the middle), or stacked, both
+-- read from the left.
+function BladesHud:_placeBattle(stacked: boolean)
+	local board = self.battleBoard
+	board.Size = if stacked
+		then UDim2.fromOffset(BOARD_SIDE, 2 * BOARD_H + BOARD_STACK_GAP)
+		else UDim2.fromOffset(2 * BOARD_SIDE + BOARD_GAP, BOARD_H)
+	self.battleVs.Visible = not stacked
+	for i, side in self.battleSides do
+		local mirror = i == 2 and not stacked
+		local f = side.frame
+		if stacked then
+			f.AnchorPoint, f.Position = Vector2.zero, UDim2.fromOffset(0, (i - 1) * (BOARD_H + BOARD_STACK_GAP))
+		else
+			f.AnchorPoint, f.Position = Vector2.new(if mirror then 1 else 0, 0), UDim2.fromScale(if mirror then 1 else 0, 0)
+		end
+		local function x(offset: number, width: number): UDim2
+			return if mirror then UDim2.new(1, -offset - width, 0, 0) else UDim2.fromOffset(offset, 0)
+		end
+		local align = if mirror then Enum.TextXAlignment.Right else Enum.TextXAlignment.Left
+		side.strip.Position = x(0, 5)
+		side.name.Position, side.name.TextXAlignment = x(12, 68), align
+		side.you.Position, side.you.TextXAlignment = x(82, 32), align
+		side.score.Position = x(BOARD_SIDE - 10 - 44, 44)
+		side.score.TextXAlignment = if mirror then Enum.TextXAlignment.Left else Enum.TextXAlignment.Right
+	end
 end
 
 -- on touch the hint is a button to tap; elsewhere it names the key
@@ -810,6 +929,17 @@ function BladesHud:setInputMode(mode: string)
 	local v, h, hint = self.vitals, self.help, self.helpHint
 	local s = self.scale or 1
 	local edge, bottom, top = math.floor(16 * s + 0.5), math.floor(22 * s + 0.5), math.floor(30 * s + 0.5)
+	-- the battle scoreboard: the top centre; on touch the bars have that, and
+	-- it stands stacked in the top-left corner, under the menu button
+	self:_placeBattle(touch)
+	if touch then
+		self.battleBoard.AnchorPoint = Vector2.zero
+		self.battleBoard.Position = UDim2.fromOffset(edge, edge + math.floor(BOARD_TOUCH_TOP * s + 0.5))
+	else
+		self.battleBoard.AnchorPoint = Vector2.new(0.5, 0)
+		self.battleBoard.Position = UDim2.new(0.5, 0, 0, edge)
+	end
+	local boardBottom = if self.battleShown and not touch then edge + math.floor((BOARD_H + 8) * s + 0.5) else 0
 	if touch then
 		v.AnchorPoint, v.Position = Vector2.new(0.5, 0), UDim2.new(0.5, 0, 0, top)
 		self.status.AnchorPoint, self.status.Position = Vector2.new(0.5, 0), UDim2.new(0.5, 26, 1, 4)
@@ -829,8 +959,12 @@ function BladesHud:setInputMode(mode: string)
 	local helpTop, helpBottom = edge, edge
 	if touch then
 		helpTop = top + math.floor(84 * s + 0.5)
-	elseif edge + h.Size.X.Offset * s > area.X / 2 - v.Size.X.Offset / 2 * s - 8 then
-		helpBottom = bottom + math.floor(90 * s + 0.5)
+	else
+		if edge + h.Size.X.Offset * s > area.X / 2 - v.Size.X.Offset / 2 * s - 8 then
+			helpBottom = bottom + math.floor(90 * s + 0.5)
+		end
+		-- and below the scoreboard, should it be tall enough to reach it
+		helpTop = math.max(helpTop, boardBottom)
 	end
 	if not touch then
 		h.AnchorPoint, h.Position = Vector2.new(0, 1), UDim2.new(0, edge, 1, -helpBottom)
@@ -1053,6 +1187,37 @@ end
 function BladesHud:notice(text: string)
 	self.noticeLabel.Text = text
 	self:_play("notice", 2.5)
+end
+
+-- The battle scoreboard: shown while a battle runs, hidden for nil.
+function BladesHud:setBattle(state: Battle?)
+	local on = state ~= nil and state.running ~= false
+	self.battleBoard.Visible = on
+	if on and state then
+		local teams = state.teams or { "Red", "Blue" }
+		local scores = state.scores or {}
+		for i, side in self.battleSides do
+			local team = teams[i]
+			side.frame.Visible = team ~= nil
+			if team then
+				local colour = (state.colors and state.colors[team]) or COLOURS.parchment
+				local mine = state.team == team
+				side.strip.BackgroundColor3 = colour
+				side.name.Text = string.upper(team)
+				side.name.TextColor3 = colour:Lerp(COLOURS.parchment, 0.25) -- a shade lighter: read on iron
+				local kills = scores[team]
+				side.score.Text = tostring(if type(kills) == "number" then math.max(0, math.floor(kills + 0.5)) else 0)
+				side.you.Visible = mine
+				side.stroke.Color = if mine then COLOURS.brass else COLOURS.ironEdge
+				side.stroke.Thickness = if mine then 2 else 1
+				side.stroke.Transparency = if mine then 0 else 0.2
+			end
+		end
+	end
+	if on ~= self.battleShown then
+		self.battleShown = on
+		self:setInputMode(self.inputMode) -- the controls panel keeps clear of it
+	end
 end
 
 -- Per frame -----------------------------------------------------------------------

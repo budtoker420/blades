@@ -127,6 +127,15 @@ local BASE = {
 	riposteWindow = 0.6,
 	weapon = "Greatsword",
 }
+-- a battle in progress, as BladesClient hands it over (the widest scores)
+local BATTLE = {
+	running = true,
+	teams = { "Red", "Blue" },
+	colors = { Red = Color3.fromRGB(205, 62, 55), Blue = Color3.fromRGB(58, 112, 214) },
+	scores = { Red = 188, Blue = 999 },
+	team = "Blue",
+}
+
 local function state(over)
 	local s = table.clone(BASE)
 	for k, v in over or {} do
@@ -305,6 +314,7 @@ function Tests.run()
 					hud:finisher("Executioner")
 					hud:hurt(0, 30, 100)
 					hud:notice("hit rejected: too far")
+					hud:setBattle(BATTLE)
 					hud:update(state({ disarmedLeft = 1.2, health = 40, stamina = 0 }), 0.05)
 					task.wait()
 					task.wait()
@@ -348,13 +358,35 @@ function Tests.run()
 					expect.falsy(overlaps(compass, hint), "compass vs hint " .. rs(compass) .. " " .. rs(hint))
 					expect.falsy(overlaps(vitals, help), "vitals vs panel " .. rs(vitals) .. " " .. rs(help))
 					expect.falsy(overlaps(vitals, hint), "vitals vs hint " .. rs(vitals) .. " " .. rs(hint))
+					-- the battle scoreboard: top centre (touch: top left, under the
+					-- menu button), clear of everything
+					expect.truthy(hud.battleBoard.Visible, "scoreboard shown")
+					local board = rect(hud.battleBoard)
+					expect.truthy(inside(board, area), "scoreboard in the safe area " .. rs(board) .. " in " .. rs(area))
+					if mode == "Touch" then
+						expect.truthy(board.x1 < (area.x0 + area.x1) / 2, "scoreboard on the left " .. rs(board))
+						local button = { x0 = area.x0, y0 = area.y0, x1 = area.x0 + (16 + 96) * s, y1 = area.y0 + (16 + 26) * s + 1, name = "MenuButton" }
+						expect.falsy(overlaps(board, button), "scoreboard under the menu button " .. rs(board))
+					else
+						expect.truthy(math.abs((board.x0 + board.x1) / 2 - (area.x0 + area.x1) / 2) <= 1, "scoreboard centred " .. rs(board))
+					end
+					expect.truthy(board.y1 < (area.y0 + area.y1) / 2, "scoreboard at the top " .. rs(board))
+					for _, other in { compass, vitals, help, hint } do
+						expect.falsy(overlaps(board, other), "scoreboard vs " .. rs(other) .. " " .. rs(board))
+					end
+					for _, side in hud.battleSides do
+						local n, y, sc = textRect(side.name), rect(side.you), rect(side.score)
+						expect.falsy(overlaps(rect(side.name), sc) or overlaps(y, sc) or overlaps(rect(side.name), y), "scoreboard " .. side.frame.Name .. " words apart")
+						expect.truthy(n.x1 - n.x0 > 0, "team named")
+					end
+					expect.truthy(14 * s >= 10, "scoreboard text >= 10 px")
 					if mode == "Touch" then
 						-- thumbstick (bottom-left) and jump button (bottom-right) zones
 						local h, w = sz[2].Y, sz[2].X
 						local stick = { x0 = 0, y0 = h * 0.55, x1 = w * 0.4, y1 = h, name = "thumbstick" }
 						local jump = { x0 = w - 200, y0 = h - 200, x1 = w, y1 = h, name = "jump" }
 						-- (the panel opens over them only when tapped open)
-						for _, r in { vitals, hint } do
+						for _, r in { vitals, hint, board } do
 							expect.falsy(overlaps(r, stick), rs(r) .. " under the thumbstick")
 							expect.falsy(overlaps(r, jump), rs(r) .. " under the jump button")
 						end
@@ -730,6 +762,52 @@ function Tests.run()
 			step({}, 0.1)
 		end
 		expect.falsy(hud.noticeLabel.Visible, "gone")
+	end)
+
+	test("battle scoreboard: shown while a battle runs, kills in team colours, our side marked", function()
+		expect.falsy(hud.battleBoard.Visible, "hidden with no battle")
+		hud:setBattle({ running = true, teams = { "Red", "Blue" }, colors = BATTLE.colors, scores = { Red = 3, Blue = 7.4 }, team = "Red" })
+		expect.truthy(hud.battleBoard.Visible, "shown")
+		local red, blue = hud.battleSides[1], hud.battleSides[2]
+		expect.eq(red.name.Text, "RED", "left: the first team")
+		expect.eq(blue.name.Text, "BLUE", "right: the second")
+		expect.eq(red.score.Text, "3", "red's kills")
+		expect.eq(blue.score.Text, "7", "blue's kills, whole")
+		expect.colour(red.strip.BackgroundColor3, BATTLE.colors.Red, "red strip")
+		expect.colour(blue.strip.BackgroundColor3, BATTLE.colors.Blue, "blue strip")
+		expect.colour(red.name.TextColor3, BATTLE.colors.Red:Lerp(C.parchment, 0.25), "red name in its colour")
+		expect.truthy(red.you.Visible and not blue.you.Visible, "our side says YOU")
+		expect.colour(red.stroke.Color, C.brass, "our side trimmed in brass")
+		expect.truthy(contrast(red.name.TextColor3, C.iron) >= 3 and contrast(blue.name.TextColor3, C.iron) >= 3, "team names read on iron")
+		-- the score moves, we change sides, then watch
+		hud:setBattle({ running = true, colors = BATTLE.colors, scores = { Red = 4, Blue = 8 }, team = "Blue" })
+		expect.eq(red.score.Text, "4", "updated")
+		expect.truthy(blue.you.Visible and not red.you.Visible, "now Blue")
+		hud:setBattle({ running = true, colors = BATTLE.colors, scores = {} })
+		expect.truthy(not red.you.Visible and not blue.you.Visible, "watching: nobody's YOU")
+		expect.eq(red.score.Text, "0", "no score yet: 0")
+		-- over: gone
+		hud:setBattle({ running = false })
+		expect.falsy(hud.battleBoard.Visible, "running false hides it")
+		hud:setBattle({ running = true, colors = BATTLE.colors, scores = {} })
+		hud:setBattle(nil)
+		expect.falsy(hud.battleBoard.Visible, "nil hides it")
+		-- touch: the two sides stacked, both read from the left; back side by
+		-- side, the right one mirrored, on a keyboard
+		hud:setBattle(BATTLE)
+		hud:setInputMode("Touch")
+		task.wait()
+		local r1, r2 = rect(red.frame), rect(blue.frame)
+		expect.truthy(r2.y0 >= r1.y1 and math.abs(r1.x0 - r2.x0) < 1, "touch: stacked " .. rs(r1) .. " " .. rs(r2))
+		expect.eq(blue.score.TextXAlignment, Enum.TextXAlignment.Right, "touch: the score at the right of both")
+		expect.falsy(hud.battleVs.Visible, "no middle mark when stacked")
+		hud:setInputMode("KeyboardAndMouse")
+		task.wait()
+		r1, r2 = rect(red.frame), rect(blue.frame)
+		expect.truthy(r2.x0 >= r1.x1 and math.abs(r1.y0 - r2.y0) < 1, "keyboard: side by side " .. rs(r1) .. " " .. rs(r2))
+		expect.truthy(rect(blue.score).x0 < rect(blue.name).x0, "the right side mirrored: its score by the middle")
+		expect.truthy(hud.battleVs.Visible, "middle mark")
+		hud:setBattle(nil)
 	end)
 
 	test("controls panel fades away and comes back on the key", function()

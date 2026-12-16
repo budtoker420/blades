@@ -199,7 +199,7 @@ function Tests.run()
 
 	-- a menu with recorders for everything it sends
 	local function newMenu(parent, hud, extra)
-		local rec = { sent = {}, saved = {}, applied = {}, touch = {}, opened = {} }
+		local rec = { sent = {}, saved = {}, applied = {}, touch = {}, opened = {}, battle = {} }
 		local deps = {
 			parent = parent,
 			config = P,
@@ -231,6 +231,9 @@ function Tests.run()
 		end)
 		menu:setSettingsSaver(function(values)
 			table.insert(rec.saved, table.clone(values))
+		end)
+		menu:setBattleSender(function(kind, value)
+			table.insert(rec.battle, { kind = kind, value = value })
 		end)
 		return menu, rec
 	end
@@ -1091,6 +1094,153 @@ function Tests.run()
 		end
 	end)
 
+	-- Battle ----------------------------------------------------------------------------------
+
+	test("battle: the size stepper keeps to Config.Battle's range and follows the server until touched", function()
+		local B = P.Battle
+		expect.truthy(B and B.Teams and B.Colors, "Config.Battle")
+		local bc = Menu.battleConfig(P)
+		expect.eq(bc.min, B.MinTeamSize, "min")
+		expect.eq(bc.max, B.MaxTeamSize, "max")
+		expect.eq(bc.default, B.TeamSize, "default")
+		local none = Menu.battleConfig({})
+		expect.truthy(#none.teams == 2 and none.min <= none.default and none.default <= none.max, "fallbacks without Config.Battle")
+		local root, safe = viewport(Vector2.new(1920, 1080))
+		local menu = newMenu(safe)
+		local ok, err = pcall(function()
+			menu:setOpen(true)
+			menu:setTab("Battle")
+			expect.truthy(menu.pages.Battle.Visible and not menu.pages.Loadout.Visible, "the Battle page shows")
+			expect.eq(menu.battleSize, B.TeamSize, "starts at the default")
+			expect.eq(menu.sizeValue.Text, tostring(B.TeamSize), "read-out")
+			-- the server's size is taken while the player has not picked one
+			menu:setBattleState({ running = false, size = 6, scores = {} })
+			expect.eq(menu.battleSize, 6, "follows BattleSize")
+			menu:setBattleState({ running = false, size = 99, scores = {} })
+			expect.eq(menu.battleSize, B.MaxTeamSize, "clamped")
+			for _ = 1, 20 do
+				menu:stepBattleSize(-1)
+			end
+			expect.eq(menu.battleSize, B.MinTeamSize, "no lower than the minimum")
+			expect.falsy(menu.sizeDown.enabled, "minus greyed at the minimum")
+			expect.truthy(menu.sizeUp.enabled, "plus still on")
+			for _ = 1, 20 do
+				menu:stepBattleSize(1)
+			end
+			expect.eq(menu.battleSize, B.MaxTeamSize, "no higher than the maximum")
+			expect.falsy(menu.sizeUp.enabled, "plus greyed at the maximum")
+			menu:stepBattleSize(-2)
+			menu:setBattleState({ running = false, size = 3, scores = {} })
+			expect.eq(menu.battleSize, B.MaxTeamSize - 2, "once picked, the player's size stays")
+			expect.eq(menu.sizeValue.Text, tostring(B.MaxTeamSize - 2), "read-out follows")
+		end)
+		menu:destroy()
+		root:Destroy()
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
+	test("battle: start, stop, join and leave are sent once each, refused when they could do nothing", function()
+		local root, safe = viewport(Vector2.new(1920, 1080))
+		local menu, rec = newMenu(safe)
+		local ok, err = pcall(function()
+			local B = P.Battle
+			local gap = (B.Cooldown or 1) + 0.15
+			menu:setOpen(true)
+			menu:setTab("Battle")
+			local function wait()
+				menu:update(gap)
+			end
+			-- nothing running: Stop, Join and Leave do nothing, Start goes
+			menu:setBattleState({ running = false, scores = {} })
+			expect.truthy(string.find(menu.battleLine.Text, "No battle", 1, true), "says no battle: " .. menu.battleLine.Text)
+			expect.truthy(menu.startButton.enabled and not menu.stopButton.enabled, "start on, stop off")
+			for _, j in menu.joinButtons do
+				expect.falsy(j.enabled, "join off with no battle")
+			end
+			expect.falsy(menu.leaveButton.enabled, "leave off")
+			expect.falsy(menu:battleRequest("Stop"), "stop refused")
+			expect.falsy(menu:battleRequest("Join", "Red"), "join refused")
+			expect.truthy(string.find(menu.status.Text, "Start a battle first", 1, true), "told: " .. menu.status.Text)
+			expect.falsy(menu:battleRequest("Leave"), "leave refused")
+			expect.eq(#rec.battle, 0, "nothing sent")
+			menu.battleSizeTouched = true
+			menu.battleSize = 5
+			expect.truthy(menu:battleRequest("Start", menu.battleSize), "start sent")
+			expect.eq(#rec.battle, 1)
+			expect.eq(rec.battle[1].kind, "Start")
+			expect.eq(rec.battle[1].value, 5, "with the size")
+			-- too soon after: refused, and the player is told
+			menu:setBattleState({ running = true, size = 5, scores = { Red = 0, Blue = 0 } })
+			expect.falsy(menu:battleRequest("Join", "Blue"), "too soon")
+			expect.truthy(string.find(menu.status.Text, "One moment", 1, true), "told: " .. menu.status.Text)
+			wait()
+			-- running: Start off, Stop and Join on
+			expect.falsy(menu.startButton.enabled, "start off while running")
+			expect.truthy(menu.stopButton.enabled, "stop on")
+			expect.falsy(menu:battleRequest("Start", 5), "start refused while running")
+			expect.truthy(string.find(menu.battleLine.Text, "Red 0 : 0 Blue", 1, true), "score line: " .. menu.battleLine.Text)
+			expect.truthy(string.find(menu.battleLine.Text, "watching", 1, true), "not in it: " .. menu.battleLine.Text)
+			expect.truthy(menu:battleRequest("Join", "Blue"), "join sent")
+			expect.eq(rec.battle[#rec.battle].kind, "Join")
+			expect.eq(rec.battle[#rec.battle].value, "Blue")
+			-- the server puts us on Blue: marked, and Join Blue asks nothing more
+			menu:setBattleState({ running = true, size = 5, scores = { Red = 3, Blue = 7 }, team = "Blue" })
+			wait()
+			expect.truthy(string.find(menu.battleLine.Text, "Red 3 : 7 Blue", 1, true), "scores: " .. menu.battleLine.Text)
+			expect.truthy(string.find(menu.battleLine.Text, "You fight for Blue", 1, true), "our side: " .. menu.battleLine.Text)
+			local blue, red
+			for _, j in menu.joinButtons do
+				if j.team == "Blue" then
+					blue = j
+				elseif j.team == "Red" then
+					red = j
+				end
+			end
+			expect.truthy(blue and red, "a button per team")
+			expect.truthy(string.find(blue.button.Text, "you", 1, true), "our side marked: " .. blue.button.Text)
+			expect.truthy(red.enabled, "the other side can still be joined")
+			expect.truthy(menu.leaveButton.enabled, "leave on")
+			local n = #rec.battle
+			expect.falsy(menu:battleRequest("Join", "Blue"), "already on Blue")
+			expect.eq(#rec.battle, n, "nothing sent")
+			expect.truthy(menu:battleRequest("Leave"), "leave sent")
+			expect.eq(rec.battle[#rec.battle].kind, "Leave")
+			wait()
+			menu:setBattleState({ running = true, size = 5, scores = { Red = 3, Blue = 7 } })
+			expect.truthy(menu:battleRequest("Stop"), "stop sent")
+			expect.eq(rec.battle[#rec.battle].kind, "Stop")
+			expect.eq(rec.battle[#rec.battle].value, nil, "no value")
+			-- the team colours are on the join buttons
+			menu:setBattleState({ running = true, scores = {} })
+			for _, j in menu.joinButtons do
+				local c = B.Colors[j.team]
+				local want = c:Lerp(Menu.Colours.parchment, 0.3)
+				local got = j.stroke.Color
+				expect.truthy(math.abs(got.R - want.R) + math.abs(got.G - want.G) + math.abs(got.B - want.B) < 0.03, j.team .. " in its colour")
+			end
+			-- nil state: nothing running
+			menu:setBattleState(nil)
+			expect.falsy(menu.battle.running, "nil: not running")
+			-- no battle remote: the tab says the server is unavailable, sends nothing
+			menu:setBattleSender(nil)
+			wait()
+			menu:update(5)
+			expect.truthy(string.find(menu.status.Text, "unavailable", 1, true), "told: " .. menu.status.Text)
+			expect.falsy(menu.startButton.enabled, "start greyed without the server")
+			local m = #rec.battle
+			expect.falsy(menu:battleRequest("Start", 4), "refused")
+			expect.eq(#rec.battle, m, "nothing sent without the remote")
+			table.insert(notes, "battle line: " .. Menu.battleText(P, { running = true, size = 4, scores = { Red = 12, Blue = 9 }, team = "Red" }))
+		end)
+		menu:destroy()
+		root:Destroy()
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
 	-- Layout ----------------------------------------------------------------------------------
 
 	local SIZES = {
@@ -1109,6 +1259,7 @@ function Tests.run()
 				local ok, err = pcall(function()
 					hud:setInputMode(mode)
 					hud:notice("hit rejected: too far")
+					hud:setBattle({ running = true, teams = P.Battle.Teams, colors = P.Battle.Colors, scores = { Red = 12, Blue = 9 }, team = "Red" })
 					hud:update({ alive = true, health = 40, maxHealth = 100, stamina = 0, staminaMax = 100, disarmedLeft = 1.2, weapon = "Greatsword" }, 0.05)
 					menu:setInputMode(mode)
 					menu:setOpen(true)
@@ -1123,7 +1274,9 @@ function Tests.run()
 					expect.truthy(inside(panel, area), "panel in the safe area " .. rs(panel) .. " in " .. rs(area))
 					expect.falsy(overlaps(panel, bars), "panel clear of the bars " .. rs(panel) .. " " .. rs(bars))
 					expect.truthy(menu.panel.AbsoluteSize.Y >= 0.5 * (sz[2].Y - sz[3][2] - sz[3][4]) - 90 * s, "the panel uses the room there is")
-					for _, tab in { "Loadout", "Options" } do
+					-- a battle on, and us in it: the longest the battle line gets
+					menu:setBattleState({ running = true, size = P.Battle.MaxTeamSize, scores = { Red = 123, Blue = 99 }, team = "Blue" })
+					for _, tab in { "Loadout", "Options", "Battle" } do
 						menu:setTab(tab)
 						task.wait()
 						local pageRect = rect(menu.pages[tab])
@@ -1164,6 +1317,24 @@ function Tests.run()
 								local tr, tg = rect(c.title), rect(c.tag)
 								expect.falsy(overlaps(tr, tg), c.title.Text .. " title clear of its tag")
 							end
+						elseif tab == "Battle" then
+							for _, h in { menu.battleHeading, menu.sizeHeading, menu.joinHeading } do
+								local r = rect(h)
+								r.x1 = r.x0 + h.TextBounds.X
+								table.insert(items, r)
+							end
+							for _, o in { menu.battleLine, menu.sizeValue, menu.sizeNote, menu.battleNote } do
+								table.insert(items, rect(o))
+							end
+							local buttons = { menu.sizeDown, menu.sizeUp, menu.startButton, menu.stopButton, menu.leaveButton }
+							for _, j in menu.joinButtons do
+								table.insert(buttons, j)
+							end
+							expect.eq(#menu.joinButtons, #P.Battle.Teams, "a join button per team")
+							for _, b in buttons do
+								table.insert(items, rect(b.button))
+								expect.truthy(b.button.AbsoluteSize.Y >= 25, b.button.Name .. " big enough to press")
+							end
 						else
 							for _, name in O.Names do
 								local sl = menu.sliders[name]
@@ -1181,9 +1352,21 @@ function Tests.run()
 								expect.falsy(overlaps(a, items[j]), `{tab} {rs(a)} vs {rs(items[j])}`)
 							end
 						end
-						-- every text fits and is big enough to read
+						-- every text fits and is big enough to read: this page's, and
+						-- what is outside the pages
+						local function onPage(d: Instance): boolean
+							if d:IsDescendantOf(menu.pages[tab]) then
+								return true
+							end
+							for _, pg in menu.pages do
+								if d:IsDescendantOf(pg) then
+									return false
+								end
+							end
+							return true
+						end
 						for _, d in menu.panel:GetDescendants() do
-							if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text ~= "" and d.Visible and d:IsDescendantOf(menu.pages[tab]) or ((d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text ~= "" and d.Visible and not d:IsDescendantOf(menu.pages.Loadout) and not d:IsDescendantOf(menu.pages.Options)) then
+							if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text ~= "" and d.Visible and onPage(d) then
 								expect.truthy(d.TextFits, `{d:GetFullName()} text fits ("{d.Text}" in {d.AbsoluteSize})`)
 								expect.truthy(d.TextSize * s >= 11, `{d.Name} text {d.TextSize * s} px >= 11`)
 							end
@@ -1197,6 +1380,7 @@ function Tests.run()
 					expect.truthy(inside(cb, area), "menu button in the safe area " .. rs(cb))
 					expect.falsy(overlaps(cb, bars), "menu button clear of the bars")
 					expect.falsy(overlaps(cb, rect(hud.helpHint)), "menu button clear of the controls hint")
+					expect.falsy(overlaps(cb, rect(hud.battleBoard)), "menu button clear of the battle scoreboard " .. rs(cb) .. " " .. rs(rect(hud.battleBoard)))
 					expect.truthy(menu.cornerButton.TextFits, "menu button text fits")
 					if mode == "Touch" then
 						local h, w = sz[2].Y, sz[2].X

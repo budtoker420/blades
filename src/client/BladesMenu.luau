@@ -12,6 +12,11 @@
 --            one), a read-out and a reset each. Applied live through
 --            onOptions; sent to the server (Settings remote) at most once
 --            every SaveGap seconds and when the menu closes.
+--   BATTLE   the team battle (Config.Battle): bots per team, start and stop
+--            it, join a side or leave, and a line that says how it stands.
+--            Requests go to the server (Battle remote) at most once per
+--            Config.Battle.Cooldown; what is so comes back through
+--            setBattleState (the TrainingGround's and our own attributes).
 -- Drawn in the HUD's style (iron, parchment, brass; frames, strokes and
 -- built-in fonts only) and scaled the same way. Everything that moves is
 -- advanced by update(dt), never by its own clock, so an Edit-mode test drives
@@ -29,6 +34,10 @@
 --   })
 --   menu:setLoadoutSender(fn?)  fn(kind, target: Model?, value): target nil = own
 --   menu:setSettingsSaver(fn?)  fn({ DirectionSensitivity, FieldOfView })
+--   menu:setBattleSender(fn?)   fn(kind, value?): ("Start", teamSize) /
+--                               ("Stop") / ("Join", team) / ("Leave")
+--   menu:setBattleState(state?) { running, size?, scores = { [team] = kills },
+--                               team? (the side we fight for) }
 --   menu:setOpen(bool) / menu:toggle() / menu.open
 --   menu:adopt(name, value)     a stored value from the server (ignored once
 --                               the player has changed that option)
@@ -313,6 +322,49 @@ function BladesMenu.sinkKeys(combat: Instance?): { [EnumItem]: { Enum.KeyCode } 
 	return out
 end
 
+-- The team battle --------------------------------------------------------------------------
+
+export type BattleState = { running: boolean, size: number?, scores: { [string]: number }, team: string? }
+
+-- Config.Battle with every field the menu reads, filled in when missing.
+function BladesMenu.battleConfig(config: any): any
+	local B = (config and config.Battle) or {}
+	local min = if type(B.MinTeamSize) == "number" then B.MinTeamSize else 1
+	local max = if type(B.MaxTeamSize) == "number" then math.max(B.MaxTeamSize, min) else math.max(8, min)
+	return {
+		teams = if type(B.Teams) == "table" and #B.Teams > 0 then B.Teams else { "Red", "Blue" },
+		colors = if type(B.Colors) == "table" then B.Colors else {},
+		min = min,
+		max = max,
+		default = math.clamp(if type(B.TeamSize) == "number" then B.TeamSize else 4, min, max),
+		cooldown = if type(B.Cooldown) == "number" then B.Cooldown else 1,
+	}
+end
+
+-- The line that says how the battle stands (pure).
+function BladesMenu.battleText(config: any, state: BattleState): string
+	if not state.running then
+		return "No battle running. Choose how many bots a side, then start one."
+	end
+	local teams = BladesMenu.battleConfig(config).teams
+	local function score(team: string): number
+		return math.floor((state.scores[team] or 0) + 0.5)
+	end
+	local tally
+	if #teams == 2 then
+		tally = string.format("%s %d : %d %s", teams[1], score(teams[1]), score(teams[2]), teams[2])
+	else
+		local parts = {}
+		for _, team in teams do
+			table.insert(parts, string.format("%s %d", team, score(team)))
+		end
+		tally = table.concat(parts, ", ")
+	end
+	local size = if state.size then string.format(", %d a side", state.size) else ""
+	local who = if state.team then "You fight for " .. state.team .. "." else "You are watching: join a side to fight."
+	return string.format("Battle on%s.  %s.  %s", size, tally, who)
+end
+
 -- Construction ---------------------------------------------------------------------------
 
 local OPTION_TEXT = {
@@ -363,6 +415,12 @@ function BladesMenu.new(deps: any): any
 	self.hold = nil :: any -- a held arrow key / d-pad / stick: { dir, wait }
 	self.noteUntil = 0
 	self.listAt = -math.huge
+	self.battleCfg = BladesMenu.battleConfig(self.config)
+	self.battle = { running = false, size = nil, scores = {}, team = nil } :: BattleState
+	self.battleSize = self.battleCfg.default -- the size Start asks for
+	self.battleSizeTouched = false
+	self.lastBattleSend = -math.huge
+	self.battleSent = 0
 
 	local root = make("Frame", {
 		Name = "BladesMenu",
@@ -415,7 +473,7 @@ function BladesMenu.new(deps: any): any
 
 	-- header: tabs, close
 	self.tabs = {}
-	for i, name in { "Loadout", "Options" } do
+	for i, name in { "Loadout", "Options", "Battle" } do
 		local b = button({
 			Name = "Tab" .. name,
 			Position = UDim2.fromOffset(PAD + (i - 1) * 128, 8),
@@ -479,7 +537,7 @@ function BladesMenu.new(deps: any): any
 			Parent = panel,
 		})
 	end
-	self.pages = { Loadout = page("Loadout"), Options = page("Options") }
+	self.pages = { Loadout = page("Loadout"), Options = page("Options"), Battle = page("Battle") }
 
 	self.status = label({
 		Name = "Status",
@@ -495,6 +553,7 @@ function BladesMenu.new(deps: any): any
 
 	self:_buildLoadout()
 	self:_buildOptions()
+	self:_buildBattle()
 
 	-- input: the menu's keys, and a sink for everything combat binds
 	local ctxParent = deps.contextParent
@@ -553,6 +612,7 @@ function BladesMenu.new(deps: any): any
 	self:setInputMode("KeyboardAndMouse")
 	self:layout()
 	self:_paintOptions()
+	self:_paintBattle()
 	return self
 end
 
@@ -1009,6 +1069,213 @@ function BladesMenu:_save()
 	self.saveSettings(table.clone(self.values))
 end
 
+-- Battle tab -----------------------------------------------------------------------------------
+
+local BATTLE_BUTTON_W = 180
+local BATTLE_BUTTON_H = 34
+
+function BladesMenu:_buildBattle()
+	local pageFrame = self.pages.Battle
+	local B = self.battleCfg
+	local function heading(name: string, text: string): TextLabel
+		return label({ Name = name, Size = UDim2.fromOffset(300, 24), FontFace = SERIF, TextSize = 17, TextColor3 = COLOURS.brass, Text = text, Parent = pageFrame })
+	end
+	local function action(name: string, text: string, width: number?): any
+		local s = stroke(COLOURS.brassDim, 1, 0.3)
+		local b = button({
+			Name = name,
+			Size = UDim2.fromOffset(width or BATTLE_BUTTON_W, BATTLE_BUTTON_H),
+			BackgroundColor3 = COLOURS.ironEdge,
+			BackgroundTransparency = 0.45,
+			TextSize = 17,
+			Text = text,
+			Parent = pageFrame,
+		}, { corner(3), s })
+		return { button = b, stroke = s, enabled = true }
+	end
+	self.battleHeading = heading("BattleHeading", "Team battle")
+	self.battleLine = label({
+		Name = "BattleState",
+		Size = UDim2.fromOffset(300, 22),
+		TextSize = 17,
+		TextColor3 = COLOURS.parchment,
+		Text = "",
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = pageFrame,
+	})
+	self.sizeHeading = heading("SizeHeading", "Bots per team")
+	self.sizeDown = action("SizeDown", "-", 44)
+	self.sizeValue = label({
+		Name = "SizeValue",
+		Size = UDim2.fromOffset(48, BATTLE_BUTTON_H),
+		FontFace = SERIF,
+		TextSize = 19,
+		TextColor3 = COLOURS.brass,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		Text = "",
+		Parent = pageFrame,
+	})
+	self.sizeUp = action("SizeUp", "+", 44)
+	self.sizeNote = label({
+		Name = "SizeNote",
+		Size = UDim2.fromOffset(300, BATTLE_BUTTON_H),
+		TextSize = 15,
+		TextColor3 = COLOURS.ash,
+		Text = string.format("%d to %d a side; used when a battle starts.", B.min, B.max),
+		Parent = pageFrame,
+	})
+	self.startButton = action("Start", "Start battle")
+	self.stopButton = action("Stop", "Stop battle")
+	self.joinHeading = heading("JoinHeading", "Join the fight")
+	self.joinButtons = {}
+	for _, team in B.teams do
+		local j = action("Join" .. team, "Join " .. team)
+		j.team = team
+		table.insert(self.joinButtons, j)
+		table.insert(self.connections, j.button.Activated:Connect(function()
+			self:battleRequest("Join", team)
+		end))
+	end
+	self.leaveButton = action("Leave", "Leave")
+	self.battleNote = label({
+		Name = "BattleNote",
+		Size = UDim2.fromOffset(300, 44),
+		TextSize = 15,
+		TextColor3 = COLOURS.ash,
+		TextWrapped = true,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		Text = "Joining takes the place of one of that side's bots. Teammates' blades pass through each other.",
+		Parent = pageFrame,
+	})
+	table.insert(self.connections, self.sizeDown.button.Activated:Connect(function()
+		self:stepBattleSize(-1)
+	end))
+	table.insert(self.connections, self.sizeUp.button.Activated:Connect(function()
+		self:stepBattleSize(1)
+	end))
+	table.insert(self.connections, self.startButton.button.Activated:Connect(function()
+		self:battleRequest("Start", self.battleSize)
+	end))
+	table.insert(self.connections, self.stopButton.button.Activated:Connect(function()
+		self:battleRequest("Stop")
+	end))
+	table.insert(self.connections, self.leaveButton.button.Activated:Connect(function()
+		self:battleRequest("Leave")
+	end))
+end
+
+-- One more (+1) or one fewer (-1) bot a side for the next Start.
+function BladesMenu:stepBattleSize(steps: number)
+	local B = self.battleCfg
+	self.battleSizeTouched = true
+	self.battleSize = math.clamp(self.battleSize + steps, B.min, B.max)
+	self:_paintBattle()
+end
+
+-- What the server says is so: whether a battle runs, its size, the kills of
+-- each team and the side we fight for (nil: not in it).
+function BladesMenu:setBattleState(state: any)
+	local s = if type(state) == "table" then state else {}
+	local scores = {}
+	if type(s.scores) == "table" then
+		for team, v in s.scores do
+			if type(v) == "number" then
+				scores[team] = v
+			end
+		end
+	end
+	local size = if type(s.size) == "number" and s.size == s.size then s.size else nil
+	self.battle = {
+		running = s.running == true,
+		size = size,
+		scores = scores,
+		team = if type(s.team) == "string" and s.team ~= "" then s.team else nil,
+	}
+	-- the stepper follows the server's size until the player picks one
+	if size and not self.battleSizeTouched then
+		self.battleSize = math.clamp(round(size), self.battleCfg.min, self.battleCfg.max)
+	end
+	self:_paintBattle()
+end
+
+-- Asks the server for a battle change; refused here, with a word in the
+-- status line, when it could do nothing or comes too soon after the last.
+function BladesMenu:battleRequest(kind: string, value: any?): boolean
+	local st = self.battle
+	if not self.sendBattle then
+		self:note("The battle server is unavailable.")
+		return false
+	end
+	if kind == "Start" and st.running then
+		self:note("A battle is already running: stop it first to start a new one.")
+		return false
+	elseif kind == "Stop" and not st.running then
+		self:note("No battle is running.")
+		return false
+	elseif kind == "Join" then
+		if not st.running then
+			self:note("Start a battle first, then join a side.")
+			return false
+		elseif st.team == value then
+			self:note("You already fight for " .. tostring(value) .. ".")
+			return false
+		end
+	elseif kind == "Leave" and not st.team then
+		self:note("You are not in the battle.")
+		return false
+	end
+	-- the server takes one request per Cooldown; a little more, for the trip
+	if self.now - self.lastBattleSend < self.battleCfg.cooldown + 0.1 then
+		self:note("One moment: one battle request a second.")
+		return false
+	end
+	self.lastBattleSend = self.now
+	self.battleSent += 1
+	self.sendBattle(kind, value)
+	if kind == "Start" then
+		self:note(string.format("Starting a battle, %d a side...", value))
+	elseif kind == "Stop" then
+		self:note("Stopping the battle...")
+	elseif kind == "Join" then
+		self:note("Joining " .. tostring(value) .. "...")
+	else
+		self:note("Leaving the battle...")
+	end
+	return true
+end
+
+function BladesMenu:_paintBattle()
+	if not self.battleLine then
+		return
+	end
+	local st, B = self.battle, self.battleCfg
+	local usable = self.sendBattle ~= nil
+	self.battleLine.Text = BladesMenu.battleText(self.config, st)
+	self.sizeValue.Text = tostring(self.battleSize)
+	local function paint(a: any, enabled: boolean, colour: Color3?, marked: boolean?)
+		a.enabled = enabled
+		a.button.TextColor3 = if not enabled then COLOURS.ash elseif marked then COLOURS.brass else colour or COLOURS.parchment
+		a.button.BackgroundTransparency = if marked then 0.1 else 0.45
+		a.stroke.Color = if marked then COLOURS.brass else colour or COLOURS.brassDim
+		a.stroke.Thickness = if marked then 2 else 1
+		a.stroke.Transparency = if enabled or marked then 0.1 else 0.6
+	end
+	paint(self.sizeDown, self.battleSize > B.min)
+	paint(self.sizeUp, self.battleSize < B.max)
+	paint(self.startButton, usable and not st.running)
+	paint(self.stopButton, usable and st.running)
+	for _, j in self.joinButtons do
+		local mine = st.team == j.team
+		j.button.Text = if mine then "On " .. j.team .. " (you)" else "Join " .. j.team
+		local colour = B.colors[j.team]
+		paint(j, usable and st.running and not mine, if typeof(colour) == "Color3" then colour:Lerp(COLOURS.parchment, 0.3) else nil, mine)
+	end
+	paint(self.leaveButton, usable and st.team ~= nil)
+	if not usable and self.tab == "Battle" and self.now >= self.noteUntil then
+		self.status.Text = "Battle: the battle server is unavailable."
+	end
+end
+
 -- Wiring -----------------------------------------------------------------------------------
 
 function BladesMenu:setLoadoutSender(fn: any)
@@ -1019,6 +1286,11 @@ end
 function BladesMenu:setSettingsSaver(fn: any)
 	self.saveSettings = fn
 	self:_paintOptions()
+end
+
+function BladesMenu:setBattleSender(fn: any)
+	self.sendBattle = fn
+	self:_paintBattle()
 end
 
 function BladesMenu:note(text: string, seconds: number?)
@@ -1040,6 +1312,9 @@ function BladesMenu:setTab(name: string)
 	if name ~= "Options" then
 		self.drag, self.hold = nil, nil
 	end
+	if name == "Battle" then
+		self:_paintBattle()
+	end
 	self:_selectFirst()
 end
 
@@ -1048,7 +1323,10 @@ function BladesMenu:_selectFirst()
 	if not self.open or self.inputMode ~= "Gamepad" then
 		return
 	end
-	local first = if self.tab == "Options" then self.sliders[self.opt.Names[1]].track else (self.fighterButtons[1] or self.weaponCards[1].button)
+	local first = if self.tab == "Options"
+		then self.sliders[self.opt.Names[1]].track
+		elseif self.tab == "Battle" then self.startButton.button
+		else (self.fighterButtons[1] or self.weaponCards[1].button)
 	pcall(function()
 		GuiService.SelectedObject = first
 	end)
@@ -1070,6 +1348,7 @@ function BladesMenu:setOpen(open: boolean)
 		self:setTab(self.tab)
 		self:_paintLoadout()
 		self:_paintOptions()
+		self:_paintBattle()
 		if self.inputMode == "Touch" and self.deps.touchControls then
 			self.touchWas = self.deps.touchControls(false)
 		end
@@ -1225,6 +1504,9 @@ function BladesMenu:update(dt: number)
 			self:refreshFighters()
 		end
 		self:_paintLoadout()
+		if self.tab == "Battle" then
+			self:_paintBattle()
+		end
 	end
 end
 
@@ -1392,6 +1674,41 @@ function BladesMenu:_layoutPages()
 	self.saveNote.Size = UDim2.fromOffset(cw, 44)
 	y += 48
 	self.pages.Options.CanvasSize = UDim2.fromOffset(0, y)
+	-- battle
+	y = 0
+	local bw2, bh = BATTLE_BUTTON_W, BATTLE_BUTTON_H
+	self.battleHeading.Position = UDim2.fromOffset(0, y)
+	y += 28
+	self.battleLine.Position = UDim2.fromOffset(0, y)
+	self.battleLine.Size = UDim2.fromOffset(cw, 22)
+	y += 38
+	self.sizeHeading.Position = UDim2.fromOffset(0, y)
+	y += 30
+	self.sizeDown.button.Position = UDim2.fromOffset(0, y)
+	self.sizeValue.Position = UDim2.fromOffset(52, y)
+	self.sizeUp.button.Position = UDim2.fromOffset(108, y)
+	self.sizeNote.Position = UDim2.fromOffset(168, y)
+	self.sizeNote.Size = UDim2.fromOffset(math.max(0, cw - 168), bh)
+	y += bh + 12
+	-- a row of buttons, wrapping when the page is narrow
+	local function row(list: { any })
+		local perRow = math.max(1, math.floor((cw + 10) / (bw2 + 10)))
+		for i, a in list do
+			local col, r = (i - 1) % perRow, (i - 1) // perRow
+			a.button.Position = UDim2.fromOffset(col * (bw2 + 10), y + r * (bh + 8))
+		end
+		y += math.ceil(#list / perRow) * (bh + 8) + 8
+	end
+	row({ self.startButton, self.stopButton })
+	self.joinHeading.Position = UDim2.fromOffset(0, y)
+	y += 30
+	local joins = table.clone(self.joinButtons)
+	table.insert(joins, self.leaveButton)
+	row(joins)
+	self.battleNote.Position = UDim2.fromOffset(0, y)
+	self.battleNote.Size = UDim2.fromOffset(cw, 44)
+	y += 48
+	self.pages.Battle.CanvasSize = UDim2.fromOffset(0, y)
 end
 
 function BladesMenu:destroy()
