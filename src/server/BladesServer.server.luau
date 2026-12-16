@@ -907,7 +907,7 @@ local function beginDuel(a: Model, b: Model, player: Player?, level: string?, le
 		local traits = BotBrain.skilled(BotBrain.personality(BotBrain.seedOf(model.Name)), own and D.Levels and D.Levels[own])
 		-- fight at the weapon's own measure: a longer weapon stands further off
 		traits = table.clone(traits)
-		traits.range += (info.geom.tip - Weapons.geometry(Config.DefaultWeapon).tip) * 0.85
+		traits.range += (info.geom.tip - 2.9415) * 0.85 -- personalities' ranges were set for a 2.94-stud blade
 		local rng = Random.new()
 		info.bot = {
 			base = traits,
