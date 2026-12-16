@@ -425,6 +425,276 @@ function Tests.run()
 		expect.eq(#B.lineSpots(center, Vector3.zero, -2, 4), 0, "negative")
 	end)
 
+	-- Team helpers -----------------------------------------------------------------------
+
+	local function flatGap(a, b)
+		return ((a - b) * Vector3.new(1, 0, 1)).Magnitude
+	end
+	-- the point `r` from `o` at bearing `deg` from +X (bearingOffset's sense)
+	local function at(deg, r, o)
+		return (o or Vector3.zero) + CFrame.Angles(0, math.rad(deg), 0) * Vector3.new(r, 0, 0)
+	end
+	-- steer's sideways direction for a bot at pos facing opp
+	local function sideOf(pos, opp)
+		local dir = ((opp - pos) * Vector3.new(1, 0, 1)).Unit
+		return Vector3.new(-dir.Z, 0, dir.X)
+	end
+
+	-- The line walks on at its pace, waits for its slowest, never steps back.
+	test("advanceFront walks on, holds at the slowest + slack, never goes back", function()
+		expect.near(B.advanceFront(4, {}, 0.5, 2, 2.5), 5, "no members: just walks")
+		expect.near(B.advanceFront(4, { 10, 12 }, 0.5, 2, 2.5), 5, "members ahead: walks")
+		-- slowest at 3.5 holds it at 6
+		expect.near(B.advanceFront(5.5, { 3.5, 9 }, 1, 2, 2.5), 6, "held at slowest + slack")
+		expect.near(B.advanceFront(6, { 3.5, 9 }, 1, 2, 2.5), 6, "stays held")
+		expect.near(B.advanceFront(10, { 1 }, 1, 2, 2.5), 10, "never back")
+		expect.near(B.advanceFront(4, { 10 }, 0, 2, 2.5), 4, "no time")
+		-- stepped: it never passes slowest + slack while the slowest crawls
+		local front = 0
+		for i = 1, 100 do
+			local slowest = i * 0.01
+			front = B.advanceFront(front, { slowest, 50 }, 0.05, 3, 2)
+			expect.truthy(front <= slowest + 2 + 1e-9, "ahead of slowest " .. i)
+		end
+		expect.near(front, 1 + 2, "rides at slowest + slack")
+	end)
+
+	-- Proportional to the way left, capped at speed, still when there.
+	test("seek caps, slows near the goal and stops there", function()
+		local far = B.seek(Vector3.zero, Vector3.new(20, 7, 0), 6)
+		expect.near(far.Magnitude, 6, "capped")
+		expect.near(far.X, 6, "toward the goal")
+		expect.eq(far.Y, 0, "flat")
+		local near = B.seek(Vector3.zero, Vector3.new(0, 0, -1), 6)
+		expect.near(near.Magnitude, B.RangeGain, "gain x 1 stud")
+		expect.near(near.Z, -B.RangeGain, "direction")
+		expect.eq(B.seek(Vector3.zero, Vector3.new(B.RangeSlack * 0.9, 0, 0), 6), Vector3.zero, "within slack")
+		expect.eq(B.seek(Vector3.new(1, 2, 3), Vector3.new(1, 9, 3), 6), Vector3.zero, "same spot, other height")
+		-- stepped toward it, it arrives and stops
+		local p = Vector3.new(10, 0, -4)
+		for _ = 1, 200 do
+			p += B.seek(p, Vector3.zero, 5) * 0.05
+		end
+		expect.truthy(flatGap(p, Vector3.zero) <= B.RangeSlack + 1e-6, "arrived")
+	end)
+
+	-- Counterclockwise from above is positive; matches CFrame.Angles and steer's side.
+	test("bearingOffset sign, wrap and zero input", function()
+		local x = Vector3.new(1, 0, 0)
+		expect.near(B.bearingOffset(x, Vector3.new(0, 0, -1)), 90, "+X to -Z")
+		expect.near(B.bearingOffset(x, Vector3.new(0, 0, 1)), -90, "+X to +Z")
+		expect.near(B.bearingOffset(x, Vector3.new(-1, 0, 0)), 180, "behind is +180")
+		expect.near(B.bearingOffset(x, Vector3.new(-1, 0, 1e-9)), -180, "just past behind", 1e-4)
+		expect.near(B.bearingOffset(x, Vector3.new(3, 9, 0)), 0, "height ignored")
+		expect.eq(B.bearingOffset(Vector3.zero, x), 0, "zero ref")
+		expect.eq(B.bearingOffset(x, Vector3.new(0, 5, 0)), 0, "straight up is zero length")
+		local rng = Random.new(3)
+		for i = 1, 50 do
+			local ref = Vector3.new(rng:NextNumber(-1, 1), 0, rng:NextNumber(-1, 1))
+			local deg = rng:NextNumber(-179, 179)
+			local v = CFrame.Angles(0, math.rad(deg), 0) * ref
+			expect.near(B.bearingOffset(ref, v), deg, "CFrame yaw " .. i, 1e-4)
+			expect.near(B.bearingOffset(v, ref), -deg, "antisymmetric " .. i, 1e-4)
+		end
+		-- a positive circle (steer) raises the bearing as seen from the opponent
+		local opp = Vector3.new(2, 0, -3)
+		local pos = at(30, 5, opp)
+		local moved = pos + sideOf(pos, opp) * 0.01
+		expect.truthy(B.bearingOffset(x, moved - opp) > B.bearingOffset(x, pos - opp), "circle sign")
+	end)
+
+	test("slotAngles are centred, ascending, symmetric and fit round", function()
+		local function same(list, want, what)
+			expect.eq(#list, #want, what .. " count")
+			for i, w in want do
+				expect.near(list[i], w, what .. " " .. i)
+			end
+		end
+		same(B.slotAngles(1, 110), { 0 }, "one")
+		same(B.slotAngles(2, 110), { -55, 55 }, "two")
+		same(B.slotAngles(3, 110), { -110, 0, 110 }, "three")
+		same(B.slotAngles(4, 110), { -135, -45, 45, 135 }, "four clamped to 90")
+		expect.eq(#B.slotAngles(0, 110), 0, "none")
+		expect.eq(#B.slotAngles(-3, 110), 0, "negative")
+		for n = 1, 9 do
+			local a = B.slotAngles(n, 110)
+			local sum = 0
+			for i, v in a do
+				sum += v
+				expect.near(v, -a[n + 1 - i], "symmetric " .. n)
+				expect.truthy(v >= -180 and v <= 180, "within +-180 " .. n)
+				if i > 1 then
+					expect.truthy(v > a[i - 1], "ascending " .. n)
+				end
+			end
+			expect.near(sum, 0, "centred " .. n)
+		end
+	end)
+
+	-- The nearest get slots in the order they stand; the far one waits.
+	test("assignSlots: nearest get slots in bearing order, the rest are reserves", function()
+		local opp = Vector3.new(4, 0, 4)
+		local x = Vector3.new(1, 0, 0)
+		local pos = { at(40, 6, opp), at(-30, 5, opp), at(0, 9, opp), at(10, 5.5, opp) }
+		local s = B.assignSlots(opp, x, pos, 110, 3)
+		expect.near(s[1], 110, "highest bearing, highest slot")
+		expect.near(s[2], -110, "lowest bearing, lowest slot")
+		expect.eq(s[3], nil, "farthest is a reserve")
+		expect.near(s[4], 0, "middle")
+		local two = B.assignSlots(opp, x, pos, 110, 2)
+		expect.eq(two[1], nil, "max 2: the third nearest waits")
+		expect.near(two[2], -55, "max 2: lower")
+		expect.near(two[4], 55, "max 2: upper")
+		local none = B.assignSlots(opp, x, pos, 110, 0)
+		for i = 1, 4 do
+			expect.eq(none[i], nil, "max 0 " .. i)
+		end
+		expect.eq(next(B.assignSlots(opp, x, {}, 110, 2)), nil, "empty")
+		local lone = B.assignSlots(opp, x, { opp }, 110, 2)
+		expect.near(lone[1], 0, "one on the enemy's spot")
+		local zeroRef = B.assignSlots(opp, Vector3.zero, { at(10, 5, opp), at(20, 5, opp) }, 110, 2)
+		expect.truthy(zeroRef[1] and zeroRef[2], "zero ref still assigns")
+		-- never crosses: slot order follows bearing order
+		local rng = Random.new(11)
+		for trial = 1, 40 do
+			local ps = {}
+			for i = 1, 5 do
+				ps[i] = at(rng:NextNumber(-179, 179), rng:NextNumber(3, 8), opp)
+			end
+			local ref = Vector3.new(rng:NextNumber(-1, 1), 0, rng:NextNumber(-1, 1))
+			local got = B.assignSlots(opp, ref, ps, 110, 3)
+			local given = 0
+			for i = 1, 5 do
+				if got[i] then
+					given += 1
+					for j = 1, 5 do
+						if got[j] and j ~= i then
+							local bi, bj = B.bearingOffset(ref, ps[i] - opp), B.bearingOffset(ref, ps[j] - opp)
+							if bi < bj then
+								expect.truthy(got[i] < got[j], "order kept " .. trial)
+							end
+						end
+					end
+				else
+					-- a reserve is no nearer than any slotted one
+					for j = 1, 5 do
+						if got[j] then
+							expect.truthy(flatGap(ps[i], opp) >= flatGap(ps[j], opp) - 1e-9, "reserve farther " .. trial)
+						end
+					end
+				end
+			end
+			expect.eq(given, 3, "three slotted " .. trial)
+		end
+	end)
+
+	-- Walks a bot round opp by steer's circle and returns its final bearing.
+	local function circleTo(startDeg, slotDeg, onStep)
+		local opp, ref, r = Vector3.new(-3, 0, 6), Vector3.new(0, 0, 1), 5
+		local pos = opp + CFrame.Angles(0, math.rad(startDeg), 0) * ref * r
+		for _ = 1, 300 do
+			local c = B.slotCircle(pos, opp, ref, slotDeg, 2.5, 6)
+			pos += sideOf(pos, opp) * c * 0.05
+			pos = opp + (pos - opp).Unit * r
+			if onStep then
+				onStep(B.bearingOffset(ref, pos - opp))
+			end
+		end
+		return B.bearingOffset(ref, pos - opp)
+	end
+
+	test("slotCircle converges to its slot from either side", function()
+		expect.near(circleTo(0, 60), 60, "from below", 2.5)
+		expect.near(circleTo(120, 60), 60, "from above", 2.5)
+		expect.near(circleTo(-150, 100), 100, "far round", 2.5)
+		expect.near(circleTo(100, -100), -100, "past behind", 2.5)
+	end)
+
+	test("slotCircle takes the short way round", function()
+		-- 170 to -170 is 20 degrees through the back, not 340 through the front
+		local least = 180
+		local final = circleTo(170, -170, function(b)
+			least = math.min(least, math.abs(b))
+		end)
+		expect.near(math.abs(final), 170, "arrived", 2.5)
+		expect.truthy(least > 160, "stayed round the back")
+		local ref, opp = Vector3.new(1, 0, 0), Vector3.zero
+		expect.truthy(B.slotCircle(at(170, 5), opp, ref, -170, 2.5, 6) > 0, "up through 180")
+		expect.truthy(B.slotCircle(at(-170, 5), opp, ref, 170, 2.5, 6) < 0, "down through -180")
+		expect.truthy(B.slotCircle(at(10, 5), opp, ref, -60, 2.5, 6) < 0, "down")
+	end)
+
+	test("slotCircle speed: gain x arc left, capped, zero when there", function()
+		local ref, opp = Vector3.new(1, 0, 0), Vector3.zero
+		expect.near(B.slotCircle(at(0, 5), opp, ref, 10, 2.5, 6), 2.5 * math.rad(10) * 5, "gain x error x distance")
+		expect.near(B.slotCircle(at(0, 5), opp, ref, -10, 2.5, 6), -2.5 * math.rad(10) * 5, "negative")
+		expect.near(B.slotCircle(at(0, 5), opp, ref, 90, 2.5, 6), 6, "capped")
+		expect.eq(B.slotCircle(at(31, 5), opp, ref, 30, 2.5, 6), 0, "within tolerance")
+		expect.eq(B.slotCircle(opp, opp, ref, 30, 2.5, 6), 0, "on the enemy's spot")
+		expect.eq(B.slotCircle(at(0, 5), opp, Vector3.zero, 0, 2.5, 6), 0, "zero ref, slot 0")
+	end)
+
+	test("flankPush: nothing in front, away from one behind, harder when closer", function()
+		local pos, target = Vector3.new(0, 2, 0), Vector3.new(0, 0, -5) -- facing -Z
+		local function push(others)
+			return B.flankPush(pos, target, others, 70, 9, 10)
+		end
+		expect.eq(push({}), Vector3.zero, "none")
+		expect.eq(push({ Vector3.new(1, 0, -4), Vector3.new(-3, 0, -3) }), Vector3.zero, "in front")
+		expect.eq(push({ Vector3.new(0, 0, 10) }), Vector3.zero, "out of range")
+		local back = push({ Vector3.new(0, 0, 4) })
+		expect.near(back.Z, -(1 - 4 / 9) * 10, "straight away, weighted by closeness")
+		expect.near(back.X, 0, "no sideways")
+		expect.eq(back.Y, 0, "flat")
+		local closer = push({ Vector3.new(0, 0, 2) })
+		expect.truthy(closer.Magnitude > back.Magnitude, "closer pushes harder")
+		local side = push({ Vector3.new(4, 0, 0) })
+		expect.truthy(side.X < 0, "away from a side one")
+		expect.near(side.Magnitude, (1 - 4 / 9) * (90 - 70) / 110 * 10, "weighted by how far outside the arc")
+		expect.truthy(side.Magnitude < back.Magnitude, "behind counts more than beside")
+		local many = push({ Vector3.new(0, 0, 1), Vector3.new(0.5, 0, 1), Vector3.new(-0.5, 0, 1) })
+		expect.near(many.Magnitude, 10, "capped at speed")
+		expect.eq(B.flankPush(pos, pos, { Vector3.new(0, 0, 4) }, 70, 9, 10), Vector3.zero, "target on its spot")
+		expect.eq(push({ pos }), Vector3.zero, "enemy on its spot")
+	end)
+
+	test("localOdds counts itself and allies against enemies in range", function()
+		local pos = Vector3.zero
+		expect.eq(B.localOdds(pos, {}, {}, 12), 1, "alone")
+		local allies = { Vector3.new(5, 0, 0), Vector3.new(0, 30, 11), Vector3.new(20, 0, 0) }
+		local enemies = { Vector3.new(-6, 0, 0), Vector3.new(0, 0, 8), Vector3.new(3, 0, 3), Vector3.new(0, 0, -13) }
+		-- 1 + 2 allies - 3 enemies
+		expect.eq(B.localOdds(pos, allies, enemies, 12), 0, "even")
+		expect.eq(B.localOdds(pos, {}, enemies, 12), -2, "outnumbered")
+		expect.eq(B.localOdds(pos, allies, {}, 12), 3, "numbers")
+	end)
+
+	test("retreatPush heads for the allies' middle", function()
+		local pos = Vector3.new(0, 4, 0)
+		expect.eq(B.retreatPush(pos, {}, 3), Vector3.zero, "no allies")
+		local v = B.retreatPush(pos, { Vector3.new(10, 0, 2), Vector3.new(10, 0, -2) }, 3)
+		expect.near(v.X, 3, "toward the middle at speed")
+		expect.near(v.Z, 0, "middle")
+		expect.eq(v.Y, 0, "flat")
+		expect.eq(B.retreatPush(pos, { Vector3.new(1.5, 0, 0), Vector3.new(0.5, 9, 0) }, 3), Vector3.zero, "already there")
+	end)
+
+	test("spacingPush keeps teammates' room", function()
+		local pos = Vector3.new(0, 1, 0)
+		expect.eq(B.spacingPush(pos, {}, 4.5, 2), Vector3.zero, "none")
+		expect.eq(B.spacingPush(pos, { Vector3.new(5, 0, 0) }, 4.5, 2), Vector3.zero, "far enough")
+		local one = B.spacingPush(pos, { Vector3.new(0, 0, 3) }, 4.5, 2)
+		expect.near(one.Z, -(1 - 3 / 4.5) * 2, "away, the harder the closer")
+		expect.eq(one.Y, 0, "flat")
+		local same = B.spacingPush(pos, { Vector3.new(0, 6, 0) }, 4.5, 2)
+		expect.near(same.X, 2, "same spot pushes along +X")
+		local both = B.spacingPush(pos, { Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0) }, 4.5, 2)
+		expect.near(both.Magnitude, 0, "squeezed evenly: balanced")
+		local crowd = B.spacingPush(pos, { Vector3.new(0.5, 0, 0), Vector3.new(0.5, 0, 0.5), Vector3.new(0.5, 0, -0.5) }, 4.5, 2)
+		expect.near(crowd.Magnitude, 2, "capped at speed")
+		expect.truthy(crowd.X < 0, "away from the crowd")
+	end)
+
 	-- Smooth motion ----------------------------------------------------------------------
 
 	-- Easing is frame-rate independent: ten small steps land where one big one does.

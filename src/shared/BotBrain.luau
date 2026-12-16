@@ -496,6 +496,222 @@ function BotBrain.lineSpots(center: Vector3, facing: Vector3, count: number, spa
 	return spots
 end
 
+-- Team helpers (BattleTactics plans with these). All on the ground plane:
+-- heights are ignored and every velocity returned has Y = 0.
+
+-- An angle in degrees wrapped into (-180, 180].
+local function wrap180(deg: number): number
+	local a = deg % 360
+	return if a > 180 then a - 360 else a
+end
+
+-- The line's front (studs advanced from where it started) walks on at
+-- `speed` (studs/s), but never gets more than `slack` ahead of its least
+-- advanced member (`progress`: each member's studs advanced), so the line
+-- waits for its stragglers. It never moves back. No members: it just walks.
+function BotBrain.advanceFront(front: number, progress: { number }, dt: number, speed: number, slack: number): number
+	local want = front + speed * math.max(dt, 0)
+	if #progress > 0 then
+		local slowest = math.huge
+		for _, p in progress do
+			slowest = math.min(slowest, p)
+		end
+		want = math.min(want, slowest + slack)
+	end
+	return math.max(front, want)
+end
+
+-- Flat velocity toward `goal`: RangeGain studs/s per stud off it, at most
+-- `speed`; zero once within RangeSlack (close enough, no dithering).
+function BotBrain.seek(pos: Vector3, goal: Vector3, speed: number): Vector3
+	local off = (goal - pos) * FLAT
+	local d = off.Magnitude
+	if d <= BotBrain.RangeSlack then
+		return Vector3.zero
+	end
+	return off / d * math.min(d * BotBrain.RangeGain, math.max(speed, 0))
+end
+
+-- Signed angle in degrees from flat direction `ref` to flat direction `v`, in
+-- (-180, 180]. Positive turns counterclockwise seen from above (a turn about
+-- +Y by the right-hand rule, +X toward -Z: CFrame.Angles(0, rad, 0)). A bot
+-- circling with a positive `circle` (steer) raises its bearing as seen from
+-- its opponent. Either one of zero length: 0.
+function BotBrain.bearingOffset(ref: Vector3, v: Vector3): number
+	local a, b = ref * FLAT, v * FLAT
+	if a.Magnitude < 1e-6 or b.Magnitude < 1e-6 then
+		return 0
+	end
+	local cross = a.Z * b.X - a.X * b.Z
+	local dot = a.X * b.X + a.Z * b.Z
+	return wrap180(math.deg(math.atan2(cross, dot)))
+end
+
+-- The slot bearings (degrees from the reference direction) for `count`
+-- fighters round one enemy, `spread` apart, centred on 0, ascending:
+-- 1 -> {0}, 2 -> {-spread/2, spread/2}, 3 -> {-spread, 0, spread}... The
+-- spread shrinks to 360 / count when that many would not fit round it.
+function BotBrain.slotAngles(count: number, spread: number): { number }
+	local angles = {}
+	count = math.floor(count)
+	if count <= 0 then
+		return angles
+	end
+	local s = math.clamp(spread, 0, 360 / count)
+	for i = 1, count do
+		table.insert(angles, (i - (count + 1) / 2) * s)
+	end
+	return angles
+end
+
+-- Who stands where round one enemy at `oppPos`. `positions` are the fighters
+-- on it; `ref` the flat direction from the enemy that slot 0 lies along (the
+-- planner passes the way toward its attackers' middle). The `max` nearest
+-- get slots, handed out in the order they already stand round it (by
+-- bearing, ascending), so none has to cross another to reach its own; the
+-- rest get nil: reserves. The list returned lines up with `positions`.
+function BotBrain.assignSlots(oppPos: Vector3, ref: Vector3, positions: { Vector3 }, spread: number, max: number): { number? }
+	local slots: { number? } = {}
+	local n = #positions
+	local k = math.clamp(math.floor(max), 0, n)
+	if k == 0 then
+		return slots
+	end
+	local order = {}
+	local dist = {}
+	for i, p in positions do
+		order[i] = i
+		dist[i] = ((p - oppPos) * FLAT).Magnitude
+	end
+	table.sort(order, function(a, b)
+		if dist[a] ~= dist[b] then
+			return dist[a] < dist[b]
+		end
+		return a < b
+	end)
+	local chosen = {}
+	local bearing = {}
+	for j = 1, k do
+		local i = order[j]
+		chosen[j] = i
+		bearing[i] = BotBrain.bearingOffset(ref, positions[i] - oppPos)
+	end
+	table.sort(chosen, function(a, b)
+		if bearing[a] ~= bearing[b] then
+			return bearing[a] < bearing[b]
+		end
+		return a < b
+	end)
+	local angles = BotBrain.slotAngles(k, spread)
+	for j, i in chosen do
+		slots[i] = angles[j]
+	end
+	return slots
+end
+
+BotBrain.SlotTolerance = 2 -- degrees: this close to its slot is there
+
+-- The circling speed (steer's `circle`: positive along `side`) that carries
+-- `pos` round `opp` to the bearing `slotDeg` from `ref` (as seen from the
+-- opponent, the bearing of pos - opp). Takes the short way round; the
+-- further off, the faster: gain x the error in radians x the distance (the
+-- arc still to walk), up to maxSpeed. Zero within SlotTolerance.
+function BotBrain.slotCircle(pos: Vector3, opp: Vector3, ref: Vector3, slotDeg: number, gain: number, maxSpeed: number): number
+	local from = (pos - opp) * FLAT
+	local d = from.Magnitude
+	if d < 1e-6 then
+		return 0
+	end
+	local err = wrap180(slotDeg - BotBrain.bearingOffset(ref, from))
+	if math.abs(err) <= BotBrain.SlotTolerance then
+		return 0
+	end
+	return math.sign(err) * math.min(math.max(maxSpeed, 0), gain * math.abs(math.rad(err)) * d)
+end
+
+-- Extra velocity away from enemies at its side or back. Each of `others`
+-- (enemies but its target) within `radius` and more than `arc` degrees off
+-- the way to `target` pushes it straight away from itself, the harder the
+-- closer (1 - d / radius) and the further round behind ((angle - arc) /
+-- (180 - arc)); the sum times `speed`, capped at `speed`. One on the very
+-- same spot gives no direction and is left out, as is everything when the
+-- target is on its spot too.
+function BotBrain.flankPush(pos: Vector3, target: Vector3, others: { Vector3 }, arc: number, radius: number, speed: number): Vector3
+	local ahead = (target - pos) * FLAT
+	if ahead.Magnitude < 1e-6 or arc >= 180 or radius <= 0 then
+		return Vector3.zero
+	end
+	local sum = Vector3.zero
+	for _, o in others do
+		local off = (o - pos) * FLAT
+		local d = off.Magnitude
+		if d > 1e-6 and d < radius then
+			local angle = math.abs(BotBrain.bearingOffset(ahead, off))
+			if angle > arc then
+				sum -= off / d * ((1 - d / radius) * (angle - arc) / (180 - arc))
+			end
+		end
+	end
+	local v = sum * speed
+	if v.Magnitude > speed then
+		v = v.Unit * speed
+	end
+	return v
+end
+
+-- The odds where it stands: itself and its `allies` (not counting itself)
+-- within `radius`, less the `enemies` within it.
+function BotBrain.localOdds(pos: Vector3, allies: { Vector3 }, enemies: { Vector3 }, radius: number): number
+	local odds = 1
+	for _, a in allies do
+		if ((a - pos) * FLAT).Magnitude <= radius then
+			odds += 1
+		end
+	end
+	for _, e in enemies do
+		if ((e - pos) * FLAT).Magnitude <= radius then
+			odds -= 1
+		end
+	end
+	return odds
+end
+
+-- Flat velocity toward the middle of its `allies` at `speed`: falling back on
+-- its team when outnumbered. Zero with no allies or within 2 studs of it.
+function BotBrain.retreatPush(pos: Vector3, allies: { Vector3 }, speed: number): Vector3
+	if #allies == 0 then
+		return Vector3.zero
+	end
+	local sum = Vector3.zero
+	for _, a in allies do
+		sum += a
+	end
+	local off = (sum / #allies - pos) * FLAT
+	if off.Magnitude <= 2 then
+		return Vector3.zero
+	end
+	return off.Unit * speed
+end
+
+-- Room between teammates: away from each mate closer than `want`, at (1 -
+-- d / want) x speed, summed and capped at `speed`. A mate on the very same
+-- spot pushes along +X (so two stacked bots part).
+function BotBrain.spacingPush(pos: Vector3, mates: { Vector3 }, want: number, speed: number): Vector3
+	local sum = Vector3.zero
+	for _, m in mates do
+		local off = (pos - m) * FLAT
+		local d = off.Magnitude
+		if d < want then
+			local away = if d > 1e-6 then off / d else Vector3.xAxis
+			sum += away * ((1 - d / want) * speed)
+		end
+	end
+	if sum.Magnitude > speed then
+		sum = sum.Unit * math.max(speed, 0)
+	end
+	return sum
+end
+
 -- Fighting ---------------------------------------------------------------------------
 
 -- Share of its release at which a plain strike's blade first reaches a
