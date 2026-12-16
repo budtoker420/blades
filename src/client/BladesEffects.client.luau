@@ -2,13 +2,33 @@
 -- Sound and impact effects for the combat prototype.
 -- Hooks only shared signals, never the other scripts:
 --   * each combatant's BladeAction / BladeStart attributes: a swing whoosh is
---     scheduled for the start of release (BladeStart + windup, server time);
---   * the Feedback remote: Hit / Kill / Parried play an impact sound and a
---     particle burst at the contact point.
--- Audio uses the Audio API: per voice an AudioPlayer wired to an AudioEmitter.
--- The engine's camera AudioListener (SoundService.DefaultListenerLocation =
--- Camera) hears them; one is only created here if the engine will not.
--- Idle cost is zero: no per-frame work, everything is pooled and reused.
+--     scheduled so its loudest moment meets the middle of the release
+--     (BladeStart + windup, server time); an attack pulled back in its windup
+--     plays a feint rustle;
+--   * the Feedback remote: Hit / Kill / Parried / Disarmed play layered
+--     impact sounds and a particle burst at the contact point. A hit sounds
+--     by attack (stab or strike) and by the target's armour; a kill is
+--     heavier and the body is heard landing; a chamber grinds where a parry
+--     rings;
+--   * each combatant's movement: footsteps, jumps and landings carry the
+--     mover's armour (plate clanks and rattles, leather creaks).
+-- Armour is read from the character's Armor attribute at the moment of each
+-- event (Sounds.materialOf), so a set changed at run time is heard at once.
+-- Footsteps: players keep Roblox's default footstep sound as the plain step
+-- and armour layers go on top of it (the licensed library has no clean single
+-- footstep to replace it with); bots and dummies, which get no default step,
+-- get a plain footfall from here.
+-- Every asset id, and what each armour plays for each event, lives in
+-- ReplicatedStorage.Blades.Sounds (src/shared/Sounds.luau).
+-- Audio uses the Audio API: per voice an AudioPlayer wired through an
+-- AudioEqualizer (dulls distant fights) to an AudioEmitter. The engine's
+-- camera AudioListener (SoundService.DefaultListenerLocation = Camera) hears
+-- them; one is only created here if the engine will not.
+-- Each variant is measured once from its waveform (AudioPlayer:
+-- GetWaveformAsync): plays skip its lead-in silence, whooshes are timed by
+-- its peak, and variants of one cue are levelled to the same loudness.
+-- Everything is pooled and reused; the only per-frame work is the footstep
+-- check over combatants within earshot.
 -- Gore (see the Gore section) dresses the server's dismemberment: stump
 -- spurts, severed-limb trails, thuds and pools, ground splats, sever sound.
 
@@ -30,95 +50,11 @@ local FeedbackRemote = Blades:WaitForChild("Remotes"):WaitForChild("Feedback") :
 local Actions: { [string]: any } = Config.Actions :: any
 
 -- Sounds ----------------------------------------------------------------------
--- Every id below is a Pro Sound Effects library sound, published free on the
--- Creator Store by the ProSoundEffects account. Leave a cue's ids empty to
--- keep that cue silent. pitch = random PlaybackSpeed range per play, range =
--- distance in studs from full volume to silence (InverseTapered roll-off).
--- gore = true: the cue is only built when GORE is on.
-type Cue = { ids: { number }, volume: number, pitch: NumberRange, range: NumberRange, voices: number, gore: boolean? }
-
--- Dedicated sever sound: put its asset id(s) here once one is picked and
--- confirmed to load. While empty, the Sever cue reuses the meat chop.
-local SEVER_SOUND_IDS: { number } = {}
-
-local SOUNDS: { [string]: Cue } = {
-	-- "Swish Med High End Sharp Swords Fast Punches"
-	WhooshStrike = {
-		ids = { 9126013811, 9126014008, 9126013382 },
-		volume = 0.75,
-		pitch = NumberRange.new(0.93, 1.05),
-		range = NumberRange.new(6, 80),
-		voices = 3,
-	},
-	-- "Swish Big Fat Short", pitched down: the overhead is the heavy one
-	WhooshHeavy = {
-		ids = { 9119691136, 9119691083 },
-		volume = 0.85,
-		pitch = NumberRange.new(0.8, 0.9),
-		range = NumberRange.new(6, 90),
-		voices = 2,
-	},
-	-- "Swish High End Thin Sharp Thick", pitched up: short and sharp
-	WhooshStab = {
-		ids = { 9119699897, 9119700022 },
-		volume = 0.7,
-		pitch = NumberRange.new(1.05, 1.18),
-		range = NumberRange.new(6, 70),
-		voices = 2,
-	},
-	-- "Meat Chop Big Meaty Impacts"
-	Hit = {
-		ids = { 9116483131, 9116481644 },
-		volume = 1.1,
-		pitch = NumberRange.new(0.92, 1.08),
-		range = NumberRange.new(8, 140),
-		voices = 3,
-	},
-	-- same chop, lower and louder, layered with KillSpurt
-	Kill = {
-		ids = { 9116483131, 9116481644 },
-		volume = 1.4,
-		pitch = NumberRange.new(0.78, 0.86),
-		range = NumberRange.new(10, 160),
-		voices = 1,
-	},
-	-- "Blood Spurt 1"
-	KillSpurt = {
-		ids = { 9113464462 },
-		volume = 0.9,
-		pitch = NumberRange.new(0.92, 1.05),
-		range = NumberRange.new(8, 120),
-		voices = 2,
-	},
-	-- "Sword Impact 102" / "Sword Impact 202" (Weapons - Knives & Swords)
-	Parry = {
-		ids = { 9119747120, 9119747138 },
-		volume = 1.1,
-		pitch = NumberRange.new(0.94, 1.08),
-		range = NumberRange.new(10, 180),
-		voices = 3,
-	},
-	-- Gore cues ----------------------------------------------------------
-	-- a limb coming off, layered on Kill + KillSpurt: the dedicated sound if
-	-- SEVER_SOUND_IDS has one, else the meat chop pitched up into a sharp crack
-	Sever = {
-		ids = if #SEVER_SOUND_IDS > 0 then SEVER_SOUND_IDS else { 9116483131, 9116481644 },
-		volume = if #SEVER_SOUND_IDS > 0 then 1.1 else 0.95,
-		pitch = if #SEVER_SOUND_IDS > 0 then NumberRange.new(0.94, 1.06) else NumberRange.new(1.22, 1.36),
-		range = NumberRange.new(8, 140),
-		voices = 2,
-		gore = true,
-	},
-	-- a severed limb hitting the ground: the meat chop pitched far down, soft
-	LimbThud = {
-		ids = { 9116483131, 9116481644 },
-		volume = 0.8,
-		pitch = NumberRange.new(0.52, 0.62),
-		range = NumberRange.new(6, 90),
-		voices = 2,
-		gore = true,
-	},
-}
+-- The cues (asset ids, volumes, pitch and range) are in Sounds.Cues; this
+-- script decides which cues each event layers, and how loud.
+local Sounds = require(Blades:WaitForChild("Sounds"))
+type Cue = Sounds.Cue
+local CUES: { [string]: Cue } = Sounds.Cues
 
 local WHOOSH_FOR_ACTION: { [string]: string } = {
 	Right = "WhooshStrike",
@@ -129,9 +65,44 @@ local WHOOSH_FOR_ACTION: { [string]: string } = {
 	-- Parry has no whoosh
 }
 
--- A release that should have started longer ago than this is skipped
--- (attribute arrived very late, or the swing was already under way).
+-- A whoosh is loudest this far into the release (share of its length), where
+-- the blade moves fastest.
+local WHOOSH_PEAK_AT = 0.4
+-- A whoosh whose peak would come later than this past its moment (attribute
+-- arrived very late) is skipped.
 local WHOOSH_LATE_LIMIT = 0.12
+
+-- Footsteps: one every STRIDE studs walked on the ground, for combatants
+-- within STEP_EARSHOT studs of the camera. Faster than STEP_TELEPORT studs in
+-- one frame is a teleport, not a step.
+local STRIDE = 3.6
+local STEP_EARSHOT = 60
+local STEP_TELEPORT = 4
+-- slower than this (studs/s) is standing still
+local STEP_MIN_SPEED = 2
+-- a landing after less time in the air than this is not heard
+local MIN_AIRTIME = 0.25
+-- a body hitting the ground: this far below the root part
+local FEET = Vector3.new(0, 2.6, 0)
+
+-- The local player's own swings, hits and parries: a little louder, and never
+-- dulled by distance.
+local SELF_GAIN = 1.2
+-- Distance dulling: the high band falls from 0 dB at TONE_NEAR studs from the
+-- camera to TONE_CUT dB at TONE_FAR, so a fight across the map sounds far off.
+local TONE_NEAR, TONE_FAR, TONE_CUT = 30, 150, -14
+
+-- The body's armour (or cloth) answers a hit this long after the blade lands.
+local REACT_DELAY = 0.05
+-- A killed (non-dummy) body is heard landing this long after the blow.
+local BODY_FALL_DELAY = 0.6
+-- A cancelled windup is not a feint when its fighter was hurt this recently.
+local FEINT_HURT_GRACE = 0.25
+
+-- Before a variant has been measured: its peak is assumed this far in.
+local DEFAULT_PEAK = 0.12
+-- A clipped play (Cue.clip) fades out over its last this many seconds.
+local CLIP_FADE = 0.08
 
 -- Voices ----------------------------------------------------------------------
 -- Attachments under Terrain sit at plain world positions without a part.
@@ -140,13 +111,33 @@ local fxHost = workspace.Terrain
 type Voice = {
 	anchor: Attachment,
 	audio: AudioPlayer,
+	tone: AudioEqualizer,
 	emitter: AudioEmitter,
 	startedAt: number,
 	follow: Model?,
+	fade: Tween?, -- the fade-out of a clipped play
 }
+-- One asset of a cue, with what its waveform says about it.
+type Variant = {
+	id: number,
+	voices: { Voice },
+	onset: number, -- seconds of lead-in before its first transient
+	peakAt: number, -- seconds to its loudest moment
+	hits: { number }, -- seconds to each transient (scatter cues start at one)
+	loudness: number?, -- measured RMS, nil until measured
+	gain: number, -- levels it against the cue's other variants
+}
+type Bank = { name: string, cue: Cue, variants: { Variant }, last: number? }
 
-local banks: { [string]: { { Voice } } } = {}
+local banks: { [string]: Bank } = {}
 local allVoices: { Voice } = {}
+
+local function wire(from: Instance, to: Instance, parent: Instance)
+	local w = Instance.new("Wire")
+	w.SourceInstance = from
+	w.TargetInstance = to
+	w.Parent = parent
+end
 
 local function newVoice(id: number, cue: Cue): Voice
 	local anchor = Instance.new("Attachment")
@@ -155,77 +146,240 @@ local function newVoice(id: number, cue: Cue): Voice
 	audio.Asset = "rbxassetid://" .. id
 	audio.Volume = cue.volume
 	audio.Parent = anchor
+	local tone = Instance.new("AudioEqualizer")
+	tone.Parent = anchor
 	local emitter = Instance.new("AudioEmitter")
 	emitter.DistanceAttenuationMode = Enum.DistanceAttenuationMode.InverseTapered
 	emitter.DistanceAttenuationBounds = cue.range
 	emitter.Parent = anchor
-	local wire = Instance.new("Wire")
-	wire.SourceInstance = audio
-	wire.TargetInstance = emitter
-	wire.Parent = anchor
+	wire(audio, tone, anchor)
+	wire(tone, emitter, anchor)
 	anchor.Parent = fxHost
-	local voice: Voice = { anchor = anchor, audio = audio, emitter = emitter, startedAt = 0, follow = nil }
+	local voice: Voice =
+		{ anchor = anchor, audio = audio, tone = tone, emitter = emitter, startedAt = 0, follow = nil, fade = nil }
 	table.insert(allVoices, voice)
 	return voice
 end
 
-for name, cue in SOUNDS do
+for name, cue in CUES do
 	if cue.gore and not GORE then
 		continue
 	end
-	local bank = {}
+	local bank: Bank = { name = name, cue = cue, variants = {}, last = nil }
 	for _, id in cue.ids do
-		local list = {}
-		for _ = 1, cue.voices do
-			table.insert(list, newVoice(id, cue))
+		local variant: Variant =
+			{ id = id, voices = {}, onset = 0, peakAt = DEFAULT_PEAK, hits = {}, loudness = nil, gain = 1 }
+		for _ = 1, math.max(cue.voices, 1) do
+			table.insert(variant.voices, newVoice(id, cue))
 		end
-		table.insert(bank, list)
+		table.insert(bank.variants, variant)
 	end
-	banks[name] = bank
+	if #bank.variants > 0 then
+		banks[name] = bank
+	end
 end
+
+-- Measures every variant once its asset has loaded, then levels each cue's
+-- variants to their median loudness. Until then plays use the defaults.
+local function measure(variant: Variant)
+	local audio = variant.voices[1].audio
+	local waited = 0
+	while not audio.IsReady do
+		if waited > 30 then
+			return
+		end
+		waited += task.wait(0.25)
+	end
+	local length = math.min(audio.TimeLength, 4)
+	if length <= 0 then
+		return
+	end
+	local ok, wave = pcall(function()
+		return audio:GetWaveformAsync(NumberRange.new(0, length), math.floor(length * 8000))
+	end)
+	if not ok or typeof(wave) ~= "table" then
+		return
+	end
+	local env = Sounds.envelope(wave, length)
+	if env then
+		variant.onset = env.onset
+		variant.peakAt = env.peakAt
+		variant.loudness = env.loudness
+		variant.hits = env.hits
+	end
+end
+
+task.spawn(function()
+	for _, bank in banks do
+		local levels: { number } = {}
+		for _, variant in bank.variants do
+			measure(variant)
+			if variant.loudness then
+				table.insert(levels, variant.loudness)
+			end
+		end
+		local reference = Sounds.median(levels)
+		if reference then
+			for _, variant in bank.variants do
+				if variant.loudness then
+					variant.gain = Sounds.levelGain(variant.loudness, reference)
+				end
+			end
+		end
+	end
+end)
 
 local function randomIn(r: NumberRange): number
 	return r.Min + (r.Max - r.Min) * math.random()
 end
 
--- Plays a cue at a fixed point, or riding on a model's root part if follow is
--- given. Takes an idle voice of a random variant, else steals the oldest.
-local function play(name: string, at: Vector3, follow: Model?)
+local function idleVoice(variant: Variant): Voice?
+	for _, v in variant.voices do
+		if not v.audio.IsPlaying then
+			return v
+		end
+	end
+	return nil
+end
+
+-- The next variant of a cue: random, never the one played last; a variant
+-- with a free voice is preferred over cutting one off.
+local function pickVariant(bank: Bank): Variant
+	local variants = bank.variants
+	local index = Sounds.pick(#variants, bank.last)
+	if not idleVoice(variants[index]) then
+		for i, variant in variants do
+			if i ~= bank.last and idleVoice(variant) then
+				index = i
+				break
+			end
+		end
+	end
+	bank.last = index
+	return variants[index]
+end
+
+type PlayOpts = {
+	volume: number?, -- multiplier on the cue's volume
+	pitch: number?, -- multiplier on the random pitch
+	speed: number?, -- exact PlaybackSpeed (replaces the random pitch)
+	skip: number?, -- seconds of the sample (past its trim) to start into
+	follow: Model?, -- place it at this model's root part instead of `at`
+	near: boolean?, -- the local player's own: louder, never dulled
+	variant: Variant?, -- this variant (from pickVariant) rather than a new pick
+}
+
+local function cameraDistance(at: Vector3): number
+	local camera = workspace.CurrentCamera
+	return if camera then (camera.CFrame.Position - at).Magnitude else 0
+end
+
+-- Plays a cue at a point (or at a model's root part). Takes an idle voice of
+-- the variant, else cuts off its oldest.
+local function play(name: string, at: Vector3, opts: PlayOpts?)
 	local bank = banks[name]
-	if not bank or #bank == 0 then
+	if not bank then
 		return
 	end
-	local list = bank[math.random(#bank)]
-	local voice: Voice? = nil
-	for _, v in list do
-		if not v.audio.IsPlaying then
-			voice = v
-			break
-		end
-		if not voice or v.startedAt < voice.startedAt then
-			voice = v
+	local o: PlayOpts = opts or {}
+	local cue = bank.cue
+	local root = o.follow and o.follow:FindFirstChild("HumanoidRootPart")
+	local where = if root and root:IsA("BasePart") then root.Position else at
+	local distance = cameraDistance(where)
+	if distance > cue.range.Max + 5 then
+		return -- out of earshot: keep the voice free
+	end
+	local variant = o.variant or pickVariant(bank)
+	local voice = idleVoice(variant)
+	if not voice then
+		for _, v in variant.voices do
+			if not voice or v.startedAt < (voice :: Voice).startedAt then
+				voice = v
+			end
 		end
 	end
 	if not voice then
 		return
 	end
-	local cue = SOUNDS[name]
 	local audio = voice.audio
 	audio:Stop()
-	audio.TimePosition = 0
-	audio.PlaybackSpeed = randomIn(cue.pitch)
-	local root = follow and follow:FindFirstChild("HumanoidRootPart")
+	if voice.fade then
+		voice.fade:Cancel()
+		voice.fade = nil
+	end
+	-- where in the sample to start: a random transient (scatter), the first
+	-- one (trim), or the top
+	local start = 0
+	if cue.scatter then
+		local hits = variant.hits
+		if #hits > 0 then
+			start = math.max(hits[math.random(#hits)] - 0.01, 0)
+		elseif cue.clip and audio.TimeLength > cue.clip then
+			start = math.random() * (audio.TimeLength - cue.clip)
+		end
+	elseif cue.trim then
+		start = math.max(variant.onset - 0.01, 0)
+	end
+	start += o.skip or 0
+	local speed = o.speed or randomIn(cue.pitch) * (o.pitch or 1)
+	audio.PlaybackSpeed = speed
+	local gain = variant.gain * (o.volume or 1) * (if o.near then SELF_GAIN else 1)
+	local volume = math.min(cue.volume * gain, 3)
+	audio.Volume = volume
+	local clip = cue.clip
+	if clip then
+		-- play only a slice, fading its last CLIP_FADE out so it does not click
+		audio.PlaybackRegion = NumberRange.new(start, start + clip)
+		local startedAt = os.clock()
+		task.delay(math.max(clip - CLIP_FADE, 0) / speed, function()
+			if voice.startedAt ~= startedAt or not audio.IsPlaying then
+				return
+			end
+			local tween = TweenService:Create(audio, TweenInfo.new(CLIP_FADE / speed), { Volume = 0 })
+			voice.fade = tween
+			tween:Play()
+		end)
+		voice.startedAt = startedAt
+	end
+	audio.TimePosition = start
+	-- distant fights lose their top end
+	local dull = 0
+	if not o.near then
+		dull = math.clamp((distance - TONE_NEAR) / (TONE_FAR - TONE_NEAR), 0, 1)
+	end
+	voice.tone.HighGain = TONE_CUT * dull
+	voice.tone.MidGain = TONE_CUT * 0.3 * dull
 	-- AudioEmitter.PositionType is not enabled in the engine yet, so the voice
 	-- is placed once at the source; the cues are too short to need following.
-	if root and root:IsA("BasePart") then
-		voice.follow = follow
-		voice.anchor.WorldPosition = root.Position
-	else
-		voice.follow = nil
-		voice.anchor.WorldPosition = at
+	voice.follow = if root then o.follow else nil
+	voice.anchor.WorldPosition = where
+	if not clip then
+		voice.startedAt = os.clock()
 	end
-	voice.startedAt = os.clock()
 	audio:Play()
+end
+
+-- Plays a list of Sounds layers together; opts.volume / opts.pitch multiply
+-- each layer's own.
+local function playLayers(layers: { Sounds.Layer }?, at: Vector3, opts: PlayOpts?)
+	if not layers then
+		return
+	end
+	local o: PlayOpts = opts or {}
+	for _, layer in layers do
+		play(layer.cue, at, {
+			volume = (layer.volume or 1) * (o.volume or 1),
+			pitch = (layer.pitch or 1) * (o.pitch or 1),
+			follow = o.follow,
+			near = o.near,
+		})
+	end
+end
+
+-- What a character's armour plays (Sounds.Material, None when unarmoured or
+-- an unknown set), read now so a set changed at run time counts at once.
+local function materialSounds(character: Instance?): Sounds.MaterialSounds
+	return Sounds.Material[Sounds.materialOf(character)] or Sounds.Material.None
 end
 
 local function releaseFollowers(model: Model)
@@ -1133,6 +1287,7 @@ local function onLimb(inst: Instance)
 	end
 	if age < 0.75 then
 		play("Sever", part.Position)
+		play("FleshSlash", part.Position, { volume = 0.8, pitch = 0.9 })
 		local rig = acquireLimbRig()
 		if rig then
 			rig.busy = true
@@ -1180,11 +1335,62 @@ local function rootOf(model: any): BasePart?
 	return if root and root:IsA("BasePart") then root :: BasePart else nil
 end
 
-FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, _target, _damage, worldPosition)
-	if kind ~= "Hit" and kind ~= "Kill" and kind ~= "Parried" then
+-- os.clock() of the last hit, kill, flinch or disarm each model took (so a
+-- windup cancelled by being hurt is not taken for a feint)
+local lastHurt: { [Instance]: number } = setmetatable({}, { __mode = "k" }) :: any
+
+local function isModel(v: any): boolean
+	return typeof(v) == "Instance" and v:IsA("Model")
+end
+
+-- A blade landing on a body: the target's armour (read now) picks the layers
+-- for a stab or a strike (Sounds.Material[...].Hit); a kill adds the heavier
+-- Sounds.Kill layers on top; the body reacts a beat later (React).
+local function playHit(attacker: any, target: any, at: Vector3, kill: boolean, near: boolean)
+	local mat = materialSounds(if isModel(target) then target else nil)
+	local stab = isModel(attacker) and attacker:GetAttribute("BladeAction") == "Stab"
+	local layers = mat.Hit[if stab then "Stab" else "Strike"] or mat.Hit.Strike
+	playLayers(layers, at, { volume = if kill then 1.15 else 1, near = near })
+	if kill then
+		playLayers(Sounds.Kill, at, { near = near })
+	end
+	local root = rootOf(target)
+	if root then
+		task.delay(REACT_DELAY, function()
+			if root.Parent then
+				playLayers(mat.React, root.Position, { near = target == player.Character })
+			end
+		end)
+	end
+end
+
+-- The body of a real kill landing (dummies reset instead of falling): what
+-- falls depends on the armour worn at the moment of the kill.
+local function playBodyFall(target: any, at: Vector3)
+	if not isModel(target) or target:GetAttribute("IsDummy") then
 		return
 	end
-	if typeof(worldPosition) ~= "Vector3" then
+	local mat = materialSounds(target)
+	task.delay(BODY_FALL_DELAY, function()
+		local root = rootOf(target)
+		playLayers(mat.Fall, if root then root.Position - FEET * 0.5 else at)
+	end)
+end
+
+FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, _damage, worldPosition, how)
+	if kind ~= "Hit" and kind ~= "Kill" and kind ~= "Parried" and kind ~= "Disarmed" and kind ~= "Flinched" then
+		return
+	end
+	if kind ~= "Parried" and typeof(target) == "Instance" then
+		lastHurt[target] = os.clock()
+	end
+	if typeof(worldPosition) ~= "Vector3" or kind == "Flinched" then
+		return
+	end
+	local me = player.Character
+	local near = me ~= nil and (attacker == me or target == me)
+	if kind == "Disarmed" then
+		play("Disarm", worldPosition, { near = near })
 		return
 	end
 	-- spray away from the attacker, roughly level
@@ -1198,14 +1404,21 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, _target, _damage, 
 		dir = camera and camera.CFrame.LookVector or Vector3.zAxis
 	end
 	if kind == "Parried" then
-		play("Parry", worldPosition)
+		if how == "Chamber" then
+			-- head-on: a lower, harder strike and the blades grinding along
+			play("ParryClash", worldPosition, { pitch = 0.86, volume = 1.15, near = near })
+			play("ChamberScrape", worldPosition, { near = near })
+		else
+			play("ParryClash", worldPosition, { near = near })
+			play("ParryRing", worldPosition, { near = near })
+		end
 		sparkBurst(worldPosition, -dir)
 	elseif kind == "Hit" then
-		play("Hit", worldPosition)
+		playHit(attacker, target, worldPosition, false, near)
 		bloodBurst(worldPosition, dir, false)
 	else
-		play("Kill", worldPosition)
-		play("KillSpurt", worldPosition)
+		playHit(attacker, target, worldPosition, true, near)
+		playBodyFall(target, worldPosition)
 		bloodBurst(worldPosition, dir, true)
 		if GORE then
 			splashGround(worldPosition, dir)
@@ -1213,9 +1426,53 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, _target, _damage, 
 	end
 end)
 
--- Swings: whoosh at release ---------------------------------------------------
-type Tracked = { token: number, conns: { RBXScriptConnection } }
+-- Swings: whoosh at release, rustle on a feint ----------------------------------
+type Tracked = {
+	token: number,
+	conns: { RBXScriptConnection },
+	action: string,
+	start: number,
+	lastPos: Vector3?, -- root position last frame (footsteps)
+	walked: number, -- studs walked since the last footstep
+	airborneAt: number?, -- os.clock() the fighter left the ground
+}
 local tracked: { [Model]: Tracked } = {}
+
+local function alive(model: Model): BasePart?
+	local root = rootOf(model)
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if not root or (hum and hum.Health <= 0) then
+		return nil
+	end
+	return root
+end
+
+-- An attack dropped during its windup (to nothing, or into a parry) is a
+-- feint, unless its fighter was just hurt (a flinch cancels the same way).
+local function checkFeint(model: Model, entry: Tracked, prevAction: string, prevStart: number, action: string)
+	local prev = Actions[prevAction]
+	if not prev or prev.kind == "Parry" or (action ~= "" and action ~= "Parry") then
+		return
+	end
+	local into = workspace:GetServerTimeNow() - prevStart
+	if into > prev.windup + 0.1 then
+		return -- past the windup: the swing ended or was stopped, not feinted
+	end
+	local seenAt = os.clock()
+	task.delay(0.08, function()
+		local hurt = lastHurt[model]
+		if tracked[model] ~= entry or (hurt and hurt > seenAt - FEINT_HURT_GRACE) then
+			return
+		end
+		local root = alive(model)
+		if not root then
+			return
+		end
+		local near = model == player.Character
+		play("FeintCloth", root.Position, { follow = model, near = near })
+		play("FeintShing", root.Position, { follow = model, near = near })
+	end)
+end
 
 local function onSwingStart(model: Model)
 	local entry = tracked[model]
@@ -1229,34 +1486,59 @@ local function onSwingStart(model: Model)
 	if typeof(action) ~= "string" or typeof(startedAt) ~= "number" or startedAt <= 0 then
 		return
 	end
+	local prevAction, prevStart = entry.action, entry.start
+	entry.action, entry.start = action, startedAt
+	if prevAction ~= "" and prevAction ~= action then
+		checkFeint(model, entry, prevAction, prevStart, action)
+	end
 	local cfg = Actions[action]
+	local mine = model == player.Character
+	if cfg and cfg.kind ~= "Parry" and workspace:GetServerTimeNow() - startedAt < cfg.windup * 0.6 then
+		-- a fresh attack (not a stopped one, whose start moves back): the
+		-- wearer's armour stirs as the blade is drawn back
+		local root = alive(model)
+		if root then
+			playLayers(materialSounds(model).Windup, root.Position, { follow = model, near = mine })
+		end
+	end
 	local cueName = WHOOSH_FOR_ACTION[action]
-	if not cfg or not cueName then
+	local bank = cueName and banks[cueName]
+	if not cfg or not bank then
 		return
 	end
-	local untilRelease = startedAt + cfg.windup - workspace:GetServerTimeNow()
-	if model == player.Character then
+	-- the variant and its speed are fixed now, so its peak can be timed
+	local variant = pickVariant(bank)
+	local speed = randomIn(bank.cue.pitch)
+	local trim = if bank.cue.trim then math.max(variant.onset - 0.01, 0) else 0
+	local peakIn = math.max(variant.peakAt - trim, 0) / speed -- real seconds from play to peak
+	local startAt = startedAt + cfg.windup + WHOOSH_PEAK_AT * cfg.release - peakIn
+	if mine then
 		-- our own swing began on this client half a round trip before the
 		-- server stamped BladeStart; release here is that much earlier
-		untilRelease -= player:GetNetworkPing() * 0.5
+		startAt -= player:GetNetworkPing() * 0.5
 	end
-	if untilRelease < -WHOOSH_LATE_LIMIT then
+	local untilStart = startAt - workspace:GetServerTimeNow()
+	if untilStart < -(peakIn + WHOOSH_LATE_LIMIT) then
 		return
 	end
-	task.delay(math.max(untilRelease, 0), function()
+	task.delay(math.max(untilStart, 0), function()
 		if tracked[model] ~= entry or entry.token ~= token then
-			return -- untracked, or a newer action replaced this one
+			return -- untracked, or a newer action (or a feint) replaced this one
 		end
-		local root = rootOf(model)
-		local hum = model:FindFirstChildOfClass("Humanoid")
-		if not root or (hum and hum.Health <= 0) then
+		local root = alive(model)
+		if not root then
 			return
 		end
-		local camera = workspace.CurrentCamera
-		if camera and (camera.CFrame.Position - root.Position).Magnitude > SOUNDS[cueName].range.Max then
-			return -- out of earshot
-		end
-		play(cueName, root.Position, model)
+		-- late: start into the sample to stay in step, but never past its peak
+		local late = math.max(workspace:GetServerTimeNow() - startAt, 0) * speed
+		local skip = math.min(late, math.max(variant.peakAt - trim - 0.03, 0))
+		play(cueName :: string, root.Position, {
+			follow = model,
+			near = mine,
+			variant = variant,
+			speed = speed,
+			skip = skip,
+		})
 	end)
 end
 
@@ -1281,7 +1563,17 @@ local function track(inst: Instance)
 	if tracked[model] then
 		return
 	end
-	local entry: Tracked = { token = 0, conns = {} }
+	local action = model:GetAttribute("BladeAction")
+	local start = model:GetAttribute("BladeStart")
+	local entry: Tracked = {
+		token = 0,
+		conns = {},
+		action = if typeof(action) == "string" then action else "",
+		start = if typeof(start) == "number" then start else 0,
+		lastPos = nil,
+		walked = STRIDE * 0.5,
+		airborneAt = nil,
+	}
 	tracked[model] = entry
 	table.insert(
 		entry.conns,
@@ -1289,6 +1581,32 @@ local function track(inst: Instance)
 			onSwingStart(model)
 		end)
 	)
+	-- jumps and landings carry the jumper's armour (Roblox's default jump and
+	-- land sounds stay underneath for players)
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if hum then
+		table.insert(
+			entry.conns,
+			hum.StateChanged:Connect(function(old, new)
+				local root = rootOf(model)
+				if not root or hum.Health <= 0 then
+					return
+				end
+				if new == Enum.HumanoidStateType.Jumping then
+					entry.airborneAt = os.clock()
+					playLayers(materialSounds(model).Jump, root.Position)
+				elseif new == Enum.HumanoidStateType.Freefall then
+					entry.airborneAt = entry.airborneAt or os.clock()
+				elseif new == Enum.HumanoidStateType.Landed and old == Enum.HumanoidStateType.Freefall then
+					local airborne = entry.airborneAt
+					entry.airborneAt = nil
+					if airborne and os.clock() - airborne > MIN_AIRTIME then
+						playLayers(materialSounds(model).Land, root.Position - FEET)
+					end
+				end
+			end)
+		)
+	end
 	table.insert(
 		entry.conns,
 		model.Destroying:Connect(function()
@@ -1302,3 +1620,68 @@ CollectionService:GetInstanceRemovedSignal("Combatant"):Connect(untrack)
 for _, model in CollectionService:GetTagged("Combatant") do
 	track(model)
 end
+
+-- Footsteps ----------------------------------------------------------------------
+-- One footfall per STRIDE studs walked on the ground, by the walker's armour
+-- (Sounds.Material[...].Step). Players already have Roblox's default footstep
+-- sound, so they only get the armour layers; bots and dummies, moved by the
+-- server and silent otherwise, get Sounds.BotStep under them.
+local AIRBORNE: { [Enum.HumanoidStateType]: boolean } = {
+	[Enum.HumanoidStateType.Jumping] = true,
+	[Enum.HumanoidStateType.Freefall] = true,
+	[Enum.HumanoidStateType.FallingDown] = true,
+	[Enum.HumanoidStateType.Ragdoll] = true,
+	[Enum.HumanoidStateType.Swimming] = true,
+	[Enum.HumanoidStateType.Climbing] = true,
+	[Enum.HumanoidStateType.Seated] = true,
+	[Enum.HumanoidStateType.Dead] = true,
+}
+
+local function onGround(model: Model): boolean
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 then
+		return false
+	end
+	return not AIRBORNE[hum:GetState()]
+end
+
+local function footstep(model: Model, at: Vector3)
+	local feet = at - FEET
+	if not Players:GetPlayerFromCharacter(model) then
+		playLayers(Sounds.BotStep, feet)
+	end
+	playLayers(materialSounds(model).Step, feet)
+end
+
+RunService.Heartbeat:Connect(function(dt)
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+	local eye = camera.CFrame.Position
+	for model, entry in tracked do
+		local root = rootOf(model)
+		if not root then
+			entry.lastPos = nil
+			continue
+		end
+		local pos = root.Position
+		local last = entry.lastPos
+		entry.lastPos = pos
+		if not last or (pos - eye).Magnitude > STEP_EARSHOT then
+			continue
+		end
+		local moved = ((pos - last) * Vector3.new(1, 0, 1)).Magnitude
+		if moved > STEP_TELEPORT or moved < STEP_MIN_SPEED * dt or not onGround(model) then
+			-- standing (or teleported, or airborne): the first step after
+			-- setting off comes half a stride in
+			entry.walked = STRIDE * 0.5
+			continue
+		end
+		entry.walked += moved
+		if entry.walked >= STRIDE then
+			entry.walked -= STRIDE
+			footstep(model, pos)
+		end
+	end
+end)
