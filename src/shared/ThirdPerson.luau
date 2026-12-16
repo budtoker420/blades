@@ -109,6 +109,7 @@ local LIFT_STRIDE = 0.1 -- ...this much per stud the foot travels
 local SWAY = 0.02 -- torso roll over the planted foot, radians per stud of sweep
 local WALK_FULL = 1.2 -- studs/s at which the sway is fully in
 local WALK_EASE = 0.12 -- seconds; the sway eases in and out
+local BOB = 0.08 -- studs: most the walk dips the body (see bodyOf)
 -- Motion of an anchored root, as drawn
 local FLAT = Vector3.new(1, 0, 1)
 local VEL_SMOOTH = 0.08 -- seconds; eases the stepped MoveVelocity
@@ -321,12 +322,16 @@ local function bodyOf(tg: Targets, pitch: number, memory: Memory?, gait: Gait?):
 	local legYaw = -tg.yaw * LEG_FOLLOW
 	-- the body drops until the lower sole is on the ground (with a walk, the
 	-- planted foot: the swinging one is lifted)
-	local drop = if gait
-		then math.max(
-			0,
-			math.min(legRise(stance.X, legYaw, gait.legs[1]), legRise(stance.Y, legYaw, gait.legs[2]))
-		)
-		else 2 * (1 - math.cos(math.min(-stance.X, stance.Y)))
+	local drop = 2 * (1 - math.cos(math.min(-stance.X, stance.Y)))
+	if gait then
+		-- rigid legs: a long step can only touch down if the body dips, twice a
+		-- cycle, which reads as bouncing; only BOB of that dip is let through
+		-- (softly) and the foot at the end of its step sits a little off the
+		-- ground instead, as a heel or toe would
+		local stand = math.max(0, math.min(legRise(stance.X, legYaw, Vector3.zero), legRise(stance.Y, legYaw, Vector3.zero)))
+		local walk = math.max(0, math.min(legRise(stance.X, legYaw, gait.legs[1]), legRise(stance.Y, legYaw, gait.legs[2])))
+		drop = stand + BOB * math.tanh((walk - stand) / BOB)
+	end
 	local torso = torsoFrame(tg.yaw, tg.lean, tg.roll, drop)
 	local sword = tg.sword
 	local shift = solveShift(torso, sword)

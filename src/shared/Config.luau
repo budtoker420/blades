@@ -207,9 +207,11 @@ Config.Movement = {
 	Parried = { Scale = 0.55, Time = 0.7 }, -- own swing parried or chambered
 	Hit = { Scale = 0.6, Time = 0.4 }, -- taking a hit, flinched or not
 	Disarmed = { Scale = 0.5 }, -- for Stamina.DisarmTime
-	-- by the angle between moving and facing: sideways x Strafe, backwards x Back
-	Strafe = 0.9,
-	Back = 0.75,
+	-- by the angle between moving and facing, at all times (not only while
+	-- attacking): sideways x Strafe, backwards x Back, blended in between.
+	-- Mordhau's backpedal is markedly slow and its strafe somewhat slow.
+	Strafe = 0.75,
+	Back = 0.6,
 	-- release lunge: a half-sine speed pulse over the start of release when
 	-- moving forward (Mordhau: same for every weapon since patch 19, at most 120 cm)
 	Lunge = { Time = 0.18, Scale = 1.8, MinForward = 0.5 },
