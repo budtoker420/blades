@@ -169,6 +169,38 @@ function Tests.run()
 			expect.eq(pieces and pieces:GetAttribute("Set"), "Hunter", "pieces folder says Hunter")
 			keep:Destroy()
 		end)
+
+		test("in a team battle a player wears the team's armour; their own choice waits for afterwards", function()
+			local B = P.Battle
+			expect.truthy(B and B.Armor, "Config.Battle.Armor")
+			for _, team in B.Teams do
+				local set = B.Armor[team]
+				expect.truthy(set and P.Armor[set], team .. " wears a known set")
+				expect.eq(L.teamArmor(team, P), set, team .. "'s set")
+				expect.eq(L.wornArmor("Plate", team, P), set, team .. " wins over one's own choice")
+				expect.eq(L.wornArmor(nil, team, P), set, team .. " over none")
+			end
+			expect.eq(L.teamArmor(nil, P), nil, "no team")
+			expect.eq(L.teamArmor("Green", P), nil, "unknown team")
+			expect.eq(L.wornArmor("Plate", nil, P), "Plate", "out of a battle: one's own")
+			expect.eq(L.wornArmor("Plate", "Green", P), "Plate", "an unknown team changes nothing")
+			expect.eq(L.wornArmor("", nil, P), nil, "chosen none")
+			expect.eq(L.wornArmor("Mithril", nil, P), nil, "unknown set")
+			-- asking for armour mid-battle is remembered, not worn
+			local me, d = dummy("Me5"), dummy("Dummy5")
+			CollectionService:AddTag(d, "Combatant")
+			local keep = Instance.new("Folder")
+			keep:SetAttribute("BattleTeam", B.Teams[1])
+			expect.truthy(L.apply(me, keep, "Armor", nil, "Plate", P), "own armour asked for in a battle")
+			expect.eq(me:GetAttribute("Armor"), nil, "not put on")
+			expect.eq(keep:GetAttribute("Armor"), "Plate", "but remembered")
+			expect.truthy(L.apply(me, keep, "Armor", nil, "", P), "none asked for in a battle")
+			expect.eq(keep:GetAttribute("Armor"), "", "remembered as none")
+			expect.falsy(L.apply(me, keep, "Armor", nil, "Mithril", P), "an unknown set is still refused")
+			expect.truthy(L.apply(me, keep, "Armor", d, "Plate", P), "a dummy is dressed as before")
+			expect.eq(d:GetAttribute("Armor"), "Plate", "on the dummy")
+			keep:Destroy()
+		end)
 	end)
 
 	folder:Destroy()

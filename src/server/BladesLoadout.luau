@@ -81,23 +81,47 @@ function Loadout.apply(own: Model?, keep: Instance?, what: any, asked: any, valu
 		end
 		return true
 	elseif what == "Armor" then
-		if value == "" or value == nil then
-			Armor.unequip(model)
-			if mine and keep then
-				keep:SetAttribute("Armor", "")
-			end
-			return true
-		end
-		if type(value) ~= "string" or type(P.Armor) ~= "table" or not P.Armor[value] then
+		local none = value == "" or value == nil
+		if not none and (type(value) ~= "string" or type(P.Armor) ~= "table" or not P.Armor[value]) then
 			return false
 		end
-		Armor.equip(model, value)
+		-- in a team battle one's own character wears the team's armour: the
+		-- choice is only remembered, for when the battle is over
+		local teamSet = if mine and keep then Loadout.teamArmor(keep:GetAttribute("BattleTeam"), P) else nil
+		if not teamSet then
+			if none then
+				Armor.unequip(model)
+			else
+				Armor.equip(model, value)
+			end
+		end
 		if mine and keep then
-			keep:SetAttribute("Armor", value)
+			keep:SetAttribute("Armor", if none then "" else value)
 		end
 		return true
 	end
 	return false
+end
+
+-- The armour set a team fights in (Config.Battle.Armor), or nil when `team`
+-- is no team or its set is unknown.
+function Loadout.teamArmor(team: any, P: any): string?
+	local sets = type(P.Battle) == "table" and P.Battle.Armor
+	local set = if typeof(team) == "string" and type(sets) == "table" then sets[team] else nil
+	if type(set) == "string" and type(P.Armor) == "table" and P.Armor[set] then
+		return set
+	end
+	return nil
+end
+
+-- The armour a player's character should wear: their team's while they fight
+-- in a battle, else their own choice. nil: none.
+function Loadout.wornArmor(chosen: any, team: any, P: any): string?
+	local set = Loadout.teamArmor(team, P) or chosen
+	if type(set) ~= "string" or set == "" or type(P.Armor) ~= "table" or not P.Armor[set] then
+		return nil
+	end
+	return set
 end
 
 -- Running -------------------------------------------------------------------------
@@ -182,11 +206,11 @@ local function save(player: Player)
 	end
 end
 
--- The armour a player chose goes back on with every new character (their
--- weapon is put back by BladesServer).
+-- The armour a player chose (or their team's, in a battle) goes back on with
+-- every new character (their weapon is put back by BladesServer).
 local function dress(player: Player, character: Model)
-	local set = player:GetAttribute("Armor")
-	if type(set) ~= "string" or set == "" or not (Config.Armor and Config.Armor[set]) then
+	local set = Loadout.wornArmor(player:GetAttribute("Armor"), player:GetAttribute("BattleTeam"), Config)
+	if not set then
 		return
 	end
 	character:WaitForChild("HumanoidRootPart", 10)
@@ -237,6 +261,19 @@ function Loadout.start()
 		task.spawn(load, player)
 		player.CharacterAdded:Connect(function(character)
 			dress(player, character)
+		end)
+		-- joining a battle puts on the team's armour; leaving it, one's own again
+		player:GetAttributeChangedSignal("BattleTeam"):Connect(function()
+			local character = player.Character
+			if not character or not character.Parent then
+				return
+			end
+			local set = Loadout.wornArmor(player:GetAttribute("Armor"), player:GetAttribute("BattleTeam"), Config)
+			if set then
+				Armor.equip(character, set)
+			else
+				Armor.unequip(character)
+			end
 		end)
 		if player.Character then
 			task.spawn(dress, player, player.Character)

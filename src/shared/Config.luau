@@ -344,7 +344,9 @@ Config.Battle = {
 	Level = "Normal", -- Config.Dummy.Levels: how well battle bots fight
 	Template = "Dummy2", -- the training dummy battle bots are cloned from
 	Weapons = { "Longsword", "Greatsword", "Battleaxe", "Messer" }, -- dealt out at random
-	Armor = { Red = "Leather", Blue = "Hunter" }, -- what each team's bots wear (Config.Armor sets), so the sides read apart
+	-- what each team wears (Config.Armor sets), so the sides read apart; a
+	-- joined player too, their own choice going back on when they leave
+	Armor = { Red = "Leather", Blue = "Hunter" },
 	Ahead = 22, -- studs in front of the player who starts it: the field's centre
 	Gap = 30, -- studs between the two team lines at the start
 	Spacing = 5, -- studs between neighbours in a line
