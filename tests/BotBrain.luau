@@ -86,11 +86,12 @@ function Tests.run()
 	local SM, W = mods.SM, mods.W
 	local lines, passed, failed = {}, 0, 0
 
+	-- a test may return a note (what it measured), shown on its PASS line
 	local function test(name, fn)
 		local ok, err = pcall(fn)
 		if ok then
 			passed += 1
-			table.insert(lines, "[PASS] " .. name)
+			table.insert(lines, "[PASS] " .. name .. (if typeof(err) == "string" then " | " .. err else ""))
 		else
 			failed += 1
 			table.insert(lines, "[FAIL] " .. name .. " | " .. tostring(err))
@@ -453,6 +454,468 @@ function Tests.run()
 		expect.truthy(writes > 3, "some updates (" .. writes .. ")")
 		expect.truthy(writes <= 4 * 15 + 2, "at most ~15 a second (" .. writes .. ")")
 		expect.truthy(sent == Vector3.zero, "ends on zero, got " .. tostring(sent))
+	end)
+
+	-- Holding range against a moving opponent ------------------------------------------------
+	-- A bot reads the opponent's footwork (trackVelocity) and steps with them
+	-- (steer's follow term), so a player can neither walk out of its range
+	-- nor walk it down any more easily than they could another player. A
+	-- player walks Movement.WalkSpeed ahead, x Back backwards and x Strafe
+	-- sideways; a bot walks WalkSpeed x moveScale x its intent's speed under
+	-- the same rules (CombatRules.moveStep).
+
+	local FRAME = 1 / 60
+	local FLAT = Vector3.new(1, 0, 1)
+	local M = P.Movement
+	local WALK = M.WalkSpeed
+	local function flatDist(a, b)
+		return ((a - b) * FLAT).Magnitude
+	end
+
+	-- reads of a steady walk, one position a frame from t = 0 for `seconds`
+	local function readWalk(hz, seconds, at)
+		local dt = 1 / hz
+		local seen, last = Vector3.zero, nil
+		for k = 0, math.round(seconds * hz) do
+			local pos = at(k * dt)
+			seen = B.trackVelocity(seen, last, pos, dt, B.OppVelTime)
+			last = pos
+		end
+		return seen, last
+	end
+
+	test("trackVelocity settles on a steady walk, flat", function()
+		local walk = Vector3.new(WALK * M.Back, 0, -WALK * 0.3)
+		local seen = readWalk(60, 1, function(t)
+			return walk * t + Vector3.new(0, math.sin(t * 9), 0) -- bobbing up and down
+		end)
+		expect.near((seen - walk).Magnitude, 0, "read after 1 s", 0.05)
+		expect.eq(seen.Y, 0, "Y")
+		-- a moment after a step starts it is read only in part
+		local early = readWalk(60, 0.1, function(t)
+			return walk * t
+		end)
+		local share = early.Magnitude / walk.Magnitude
+		expect.truthy(share > 0.25 and share < 0.75, string.format("share read after 0.1 s %.2f", share))
+		return string.format("error after 1 s %.3f, share after 0.1 s %.2f", (seen - walk).Magnitude, share)
+	end)
+
+	test("trackVelocity: a teleport starts the read over; no last position reads zero", function()
+		local walk = Vector3.new(0, 0, 12)
+		local seen, last = readWalk(60, 1, function(t)
+			return walk * t
+		end)
+		expect.truthy(seen.Magnitude > 11, "walking first")
+		local jumped = B.trackVelocity(seen, last, last + Vector3.new(B.OppVelJump + 1, 0, 0), FRAME, B.OppVelTime)
+		expect.truthy(jumped == Vector3.zero, "teleport reads zero, got " .. tostring(jumped))
+		local fresh = B.trackVelocity(Vector3.new(5, 0, 5), nil, Vector3.new(3, 0, 3), FRAME, B.OppVelTime)
+		expect.truthy(fresh == Vector3.zero, "nil last reads zero, got " .. tostring(fresh))
+	end)
+
+	-- A curving walk at strafe speed: the read at 0.5 s barely depends on the frame rate.
+	test("trackVelocity is roughly frame-rate independent", function()
+		local speed = WALK * M.Strafe
+		local function at(t)
+			return Vector3.new(3 * math.cos(speed / 3 * t), 0, 3 * math.sin(speed / 3 * t))
+		end
+		local a, b = readWalk(60, 0.5, at), readWalk(30, 0.5, at)
+		local diff = (a - b).Magnitude
+		expect.truthy(diff < 0.05 * speed, string.format("60 Hz vs 30 Hz differ by %.3f studs/s", diff))
+		return string.format("60 Hz vs 30 Hz: %.3f studs/s apart", diff)
+	end)
+
+	-- At exactly its range the distance term is zero: what is left is the follow.
+	test("steer follows an opponent backing off at range", function()
+		local back = WALK * M.Back
+		local v = B.steer(ctx({ opp = Vector3.new(0, 0, -4.5), speed = WALK, oppVel = Vector3.new(0, 0, -back) }))
+		expect.truthy(v.Z < 0, "walks toward them")
+		expect.near(-v.Z, back * B.FollowOut, "follow share of their step out", 1e-4)
+		expect.near(v.X, 0, "straight at them", 1e-6)
+	end)
+
+	test("steer gives ground to an opponent walking in at range", function()
+		local v = B.steer(ctx({ opp = Vector3.new(0, 0, -4.5), speed = WALK, oppVel = Vector3.new(0, 0, 10) }))
+		expect.truthy(v.Z > 0, "backs off")
+		expect.near(v.Z, 10 * B.FollowIn, "follow share of their step in", 1e-4)
+		-- never faster than its own walk
+		local fast = B.steer(ctx({ opp = Vector3.new(0, 0, -4.5), speed = 7, oppVel = Vector3.new(0, 0, WALK) }))
+		expect.near(fast.Magnitude, 7, "capped at its speed", 1e-4)
+	end)
+
+	test("steer: an opponent walking sideways adds no radial walk", function()
+		local side = Vector3.new(WALK * M.Strafe, 0, 0)
+		local still = B.steer(ctx({ opp = Vector3.new(0, 0, -4.5), speed = WALK, oppVel = side }))
+		expect.near(still.Magnitude, 0, "stands", 1e-6)
+		local circling = B.steer(ctx({ opp = Vector3.new(0, 0, -4.5), speed = WALK, oppVel = side, circle = 1.5 }))
+		expect.near(circling.Z, 0, "no radial part while circling", 1e-6)
+		expect.near(circling.Magnitude, 1.5, "just the circling", 1e-4)
+	end)
+
+	-- A step that already mends the distance is not followed: the distance term alone answers.
+	test("steer does not follow a step that already mends the distance", function()
+		local gain = B.RangeGain
+		-- inside range (1 stud), they back off: it only backs off itself, by the distance term
+		local inside = B.steer(ctx({ opp = Vector3.new(0, 0, -3.5), speed = WALK, oppVel = Vector3.new(0, 0, -5) }))
+		expect.near(inside.Z, (1 - B.RangeSlack) * gain, "inside: no follow", 1e-4)
+		-- outside range (1.5 studs), they walk in: it only closes by the distance term
+		local outside = B.steer(ctx({ opp = Vector3.new(0, 0, -6), speed = WALK, oppVel = Vector3.new(0, 0, 5) }))
+		expect.near(-outside.Z, (1.5 - B.RangeSlack) * gain, "outside: no follow", 1e-4)
+		-- the same steps the other way round are followed
+		local chase = B.steer(ctx({ opp = Vector3.new(0, 0, -6), speed = WALK, oppVel = Vector3.new(0, 0, -5) }))
+		expect.near(-chase.Z, math.min(WALK, (1.5 - B.RangeSlack) * gain + 5 * B.FollowOut), "outside, backing off: followed", 1e-4)
+	end)
+
+	-- ctx.follow (against a bot: FollowBot) replaces both shares.
+	test("steer: ctx.follow overrides the follow shares both ways", function()
+		local f = B.FollowBot
+		expect.truthy(f > 0 and f < B.FollowIn, "a bot is followed less than a player")
+		local out = B.steer(ctx({ opp = Vector3.new(0, 0, -4.5), speed = WALK, follow = f, oppVel = Vector3.new(0, 0, -8) }))
+		expect.near(-out.Z, 8 * f, "out", 1e-4)
+		local inn = B.steer(ctx({ opp = Vector3.new(0, 0, -4.5), speed = WALK, follow = f, oppVel = Vector3.new(0, 0, 8) }))
+		expect.near(inn.Z, 8 * f, "in", 1e-4)
+		local none = B.steer(ctx({ opp = Vector3.new(0, 0, -4.5), speed = WALK, follow = 0, oppVel = Vector3.new(0, 0, -8) }))
+		expect.near(none.Magnitude, 0, "follow 0: distance only", 1e-6)
+	end)
+
+	-- ctx.followIn (FollowInSwing while the opponent swings) is the share of a
+	-- step in that it matches; a step away is followed as before.
+	test("steer: followIn caps giving ground, beats follow, leaves a step away alone", function()
+		local f = B.FollowInSwing
+		expect.truthy(f >= 0 and f < B.FollowBot and f < B.FollowIn, "gives less ground than otherwise")
+		local at = Vector3.new(0, 0, -4.5)
+		local inn = B.steer(ctx({ opp = at, speed = WALK, followIn = f, oppVel = Vector3.new(0, 0, 10) }))
+		expect.near(inn.Z, 10 * f, "a step in: followIn", 1e-4)
+		local over = B.steer(ctx({ opp = at, speed = WALK, follow = B.FollowBot, followIn = f, oppVel = Vector3.new(0, 0, 10) }))
+		expect.near(over.Z, 10 * f, "followIn over follow", 1e-4)
+		local out = B.steer(ctx({ opp = at, speed = WALK, followIn = f, oppVel = Vector3.new(0, 0, -8) }))
+		expect.near(-out.Z, 8 * B.FollowOut, "a step away: FollowOut", 1e-4)
+		local outBot = B.steer(ctx({ opp = at, speed = WALK, follow = B.FollowBot, followIn = f, oppVel = Vector3.new(0, 0, -8) }))
+		expect.near(-outBot.Z, 8 * B.FollowBot, "a step away from a bot: follow", 1e-4)
+	end)
+
+	test("steer: the gate still drops a mending step with followIn set", function()
+		local v = B.steer(ctx({ opp = Vector3.new(0, 0, -6), speed = WALK, followIn = B.FollowInSwing, oppVel = Vector3.new(0, 0, 5) }))
+		expect.near(-v.Z, (1.5 - B.RangeSlack) * B.RangeGain, "outside, walking in: distance only", 1e-4)
+		local w = B.steer(ctx({ opp = Vector3.new(0, 0, -3.5), speed = WALK, followIn = B.FollowInSwing, oppVel = Vector3.new(0, 0, -5) }))
+		expect.near(w.Z, (1 - B.RangeSlack) * B.RangeGain, "inside, backing off: distance only", 1e-4)
+	end)
+
+	-- Closed loop: one bot step as BladesServer makes it ("their footwork, read
+	-- a moment late"): read the opponent, steer, the movement rules facing the
+	-- opponent (a bot always faces them), ease, step. speed = its full walk;
+	-- pace = its intent's speed scale (slows only its walk back to range); the
+	-- rules cap the walk (backpedal, strafe, attack phases) as a player's.
+	local function newBot(pos, range, scale, circle, pace)
+		return {
+			pos = pos,
+			vel = Vector3.zero,
+			seen = Vector3.zero,
+			last = nil,
+			smooth = 1,
+			s = R.new(0, P),
+			range = range,
+			speed = WALK * scale,
+			pace = pace or 1,
+			circle = circle or 0,
+			follow = nil, -- FollowBot against a bot (BladesServer); nil against a player
+			followIn = nil, -- FollowInSwing while the opponent swings
+		}
+	end
+	local function botStep(bot, opp, t, dt, arena)
+		bot.seen = B.trackVelocity(bot.seen, bot.last, opp, dt, B.OppVelTime)
+		bot.last = opp
+		local vel = B.steer({
+			pos = bot.pos,
+			opp = opp,
+			center = arena.center,
+			radius = arena.radius,
+			range = bot.range,
+			speed = bot.speed,
+			pace = bot.pace,
+			circle = bot.circle,
+			follow = bot.follow,
+			followIn = bot.followIn,
+			oppVel = bot.seen,
+		})
+		local look = (opp - bot.pos) * FLAT
+		local forward = if vel.Magnitude > 0.1 and look.Magnitude > 1e-3 then look.Unit:Dot(vel.Unit) else nil
+		local mult, eased = R.moveStep(bot.smooth, bot.s, t, dt, P, forward, nil)
+		bot.smooth = eased
+		local cap = bot.speed * eased
+		if vel.Magnitude > cap then
+			vel = if cap > 1e-6 then vel.Unit * cap else Vector3.zero
+		end
+		local lunge = if eased > 1e-6 then mult / eased else 1
+		bot.vel = B.accelerate(bot.vel, vel, dt, B.MoveAccelTime)
+		local from = bot.pos
+		bot.pos = B.stepPosition(from, bot.vel * lunge, dt, arena.center, arena.radius, { opp }, B.MinSeparation)
+		local moved = B.flatVelocity(from, bot.pos, dt)
+		if bot.pos == from then
+			bot.vel = Vector3.zero -- a refused step starts again from rest
+		end
+		return moved
+	end
+	-- the one-on-one runs need room for a 2 s walk; the real arena is tested bot against bot
+	local WIDE = { center = Vector3.zero, radius = 40 }
+	-- the slowest a bot walks (its lowest moveScale at the slowest intent) and the fastest
+	local lowScale, slowIntent = math.huge, 1
+	for seed = 1, 200 do
+		lowScale = math.min(lowScale, B.personality(seed).moveScale)
+	end
+	for _, I in B.Intents do
+		slowIntent = math.min(slowIntent, I.speed)
+	end
+	local PACES = {
+		{ name = "slowest", scale = lowScale, pace = slowIntent },
+		{ name = "fastest", scale = 1, pace = 1 },
+	}
+
+	-- A bot is allowed a human reaction (about 0.3 s to read and get going):
+	-- from 1 s on it is within range + 1, from 1.5 s on within range + 0.7.
+	test("kite: a player backpedalling away cannot walk out of a bot's range", function()
+		local notes, held = {}, true
+		for _, pace in PACES do
+			local range = 4.5
+			local bot = newBot(Vector3.new(0, 0, 10), range, pace.scale, 0, pace.pace)
+			local player = Vector3.new(0, 0, 10 - range)
+			local away = Vector3.new(0, 0, -WALK * M.Back)
+			local peak, after1, after15, final, outUntil = 0, 0, 0, 0, 0
+			for frame = 1, 120 do
+				local t = frame * FRAME
+				player += away * FRAME
+				botStep(bot, player, t, FRAME, WIDE)
+				local d = flatDist(bot.pos, player)
+				peak = math.max(peak, d)
+				if t >= 1.0 - 1e-9 then
+					after1 = math.max(after1, d)
+				end
+				if t >= 1.5 - 1e-9 then
+					after15 = math.max(after15, d)
+				end
+				if d > range + 1.0 then
+					outUntil = t
+				end
+				final = d
+			end
+			local note = string.format(
+				"%s (%.1f studs/s, pace %.2f): peak %.2f, back within range + 1 at %.2f s, max %.2f from 1 s, max %.2f from 1.5 s, %.2f at 2 s",
+				pace.name, bot.speed, pace.pace, peak, outUntil, after1, after15, final
+			)
+			table.insert(notes, note)
+			held = held and after1 <= range + 1.0 and after15 <= range + 0.7
+		end
+		expect.truthy(held, table.concat(notes, "; "))
+		return table.concat(notes, "; ")
+	end)
+
+	-- A player walks straight at a bot (range 4.5, an intent's full pace) at
+	-- full walk for 1 s; they cannot walk through it. followIn as the server
+	-- passes it (FollowInSwing while the player swings). Returns the bot's
+	-- peak walk away, when it first walked away at `reach` or faster, and how
+	-- far it gave ground.
+	local function pushRun(scale, followIn, reach)
+		local range = 4.5
+		local bot = newBot(Vector3.new(0, 0, 10), range, scale)
+		bot.followIn = followIn
+		local player = Vector3.new(0, 0, 10 - range)
+		local reachedAt, peak = nil, 0
+		for frame = 1, 60 do
+			local t = frame * FRAME
+			player += Vector3.new(0, 0, WALK) * FRAME
+			local gap = (player - bot.pos) * FLAT
+			if gap.Magnitude < B.MinSeparation then
+				player = bot.pos + gap.Unit * B.MinSeparation
+			end
+			local moved = botStep(bot, player, t, FRAME, WIDE)
+			local away = moved:Dot(((bot.pos - player) * FLAT).Unit)
+			peak = math.max(peak, away)
+			if not reachedAt and away >= reach then
+				reachedAt = t
+			end
+		end
+		return peak, reachedAt, bot.pos.Z - 10
+	end
+
+	test("push: a bot backs off a player walking at it at its full backpedal speed", function()
+		local notes, quick, capped = {}, true, true
+		for _, scale in { lowScale, 1 } do
+			local backpedal = WALK * scale * M.Back
+			local peak, reachedAt = pushRun(scale, nil, 0.8 * backpedal)
+			local note = string.format("moveScale %.2f: backpedal %.2f, peak %.2f, 80%% reached at %s s", scale, backpedal, peak, if reachedAt then string.format("%.3f", reachedAt) else "never")
+			table.insert(notes, note)
+			quick = quick and reachedAt ~= nil and reachedAt <= 0.4
+			capped = capped and peak <= backpedal * 1.02
+		end
+		expect.truthy(quick, "80% of its backpedal within 0.4 s: " .. table.concat(notes, "; "))
+		expect.truthy(capped, "no faster than a player backpedals: " .. table.concat(notes, "; "))
+		return table.concat(notes, "; ")
+	end)
+
+	-- Walked at mid-swing, a bot holds its ground (to parry or chamber) and
+	-- gives ground clearly less than to a plain walk, yet its distance term
+	-- still backs it off: it is not rooted to the spot.
+	test("push while swinging: a bot gives less ground but still backs off", function()
+		local plain, _, plainGiven = pushRun(1, nil, math.huge)
+		local swing, _, swingGiven = pushRun(1, B.FollowInSwing, math.huge)
+		local note = string.format("peak walk away %.2f plain, %.2f under a swing; ground given in 1 s %.2f plain, %.2f under a swing", plain, swing, plainGiven, swingGiven)
+		expect.truthy(swing <= plain * 0.8, "clearly less: " .. note)
+		expect.truthy(swing >= 2 and swingGiven >= 1, "still backs off: " .. note)
+		return note
+	end)
+
+	test("step and stop: a bot follows a 2 stud step back to its range and settles", function()
+		local notes, settled = {}, true
+		for _, pace in PACES do
+			local range = 4.5
+			local bot = newBot(Vector3.new(0, 0, 10), range, pace.scale, 0, pace.pace)
+			local start = Vector3.new(0, 0, 10 - range)
+			local player = start
+			local stoppedAt, closest, lastOff = nil, math.huge, nil
+			for frame = 1, 240 do
+				local t = frame * FRAME
+				if not stoppedAt then
+					player -= Vector3.new(0, 0, WALK * M.Back) * FRAME
+					if flatDist(player, start) >= 2 then
+						player = start - Vector3.new(0, 0, 2)
+						stoppedAt = t
+					end
+				end
+				botStep(bot, player, t, FRAME, WIDE)
+				local d = flatDist(bot.pos, player)
+				if stoppedAt then
+					closest = math.min(closest, d)
+					if math.abs(d - range) > 0.3 then
+						lastOff = t
+					end
+				end
+			end
+			local settle = if lastOff then lastOff + FRAME - stoppedAt else 0
+			local overshoot = math.max(0, range - closest)
+			local final = flatDist(bot.pos, player)
+			local note = string.format("%s: settled %.3f s after the stop, overshoot %.3f, final %.2f", pace.name, settle, overshoot, final)
+			table.insert(notes, note)
+			settled = settled and settle <= 1.0 and overshoot < 0.5
+		end
+		expect.truthy(settled, table.concat(notes, "; "))
+		return table.concat(notes, "; ")
+	end)
+
+	-- Against a player a bot holds its own range; against another bot both
+	-- hold the mean, so neither keeps giving ground to the other.
+	test("measure: own range against a player, the mean of both against a bot", function()
+		expect.eq(B.measure(4.3), 4.3, "a player opponent")
+		expect.near(B.measure(4.0, 4.9), 4.45, "a bot opponent")
+		expect.eq(B.measure(4.0, 4.9), B.measure(4.9, 4.0), "both bots agree")
+		expect.eq(B.measure(4.6, 4.6), 4.6, "same ranges")
+	end)
+
+	-- Two bots duelling in the real arena from their start spots, 60 frames a
+	-- second. plan(i, t) gives bot i (1 = A, 2 = B) the range it wants and its
+	-- pace; the range is eased as BladesServer eases rangeNow. Circling is
+	-- small and changes side now and then. Returns a record a frame: the
+	-- distance, each bot's walk toward / away from the other (circling is
+	-- sideways), and how far each is from the centre.
+	local function pairRun(seconds, plan)
+		local arena = { center = Vector3.zero, radius = B.ArenaRadius }
+		local _, sa, sb = B.startSpots(Vector3.new(0, 0, B.StartGap / 2), Vector3.new(0, 0, -B.StartGap / 2), B.StartGap)
+		local a = newBot(sa, (plan(1, 0)), 0.97, 0.8)
+		local b = newBot(sb, (plan(2, 0)), 0.95, 0.6)
+		a.follow, b.follow = B.FollowBot, B.FollowBot -- each follows a bot
+		local ease = 1 - math.exp(-FRAME / 0.22)
+		local records = {}
+		for frame = 1, math.round(seconds / FRAME) do
+			local t = frame * FRAME
+			if frame == 240 or frame == 400 then
+				a.circle = -a.circle
+			end
+			if frame == 330 then
+				b.circle = -b.circle
+			end
+			for i, bot in { a, b } do
+				local want, pace = plan(i, t)
+				bot.range += (want - bot.range) * ease
+				bot.pace = pace
+			end
+			local ma = botStep(a, b.pos, t, FRAME, arena)
+			local mb = botStep(b, a.pos, t, FRAME, arena)
+			local dir = ((b.pos - a.pos) * FLAT).Unit
+			table.insert(records, {
+				t = t,
+				d = flatDist(a.pos, b.pos),
+				radial = math.max(math.abs(ma:Dot(dir)), math.abs(mb:Dot(dir))),
+				fromA = flatDist(a.pos, arena.center),
+				fromB = flatDist(b.pos, arena.center),
+			})
+		end
+		return records, arena.radius
+	end
+	-- what the records from `from` seconds on say
+	local function pairStats(records, from)
+		local st = { dMin = math.huge, dMax = -math.huge, fast = 0, frames = 0, radialSum = 0, peakRadial = 0, edge = 0 }
+		for _, r in records do
+			st.edge = math.max(st.edge, r.fromA, r.fromB)
+			if r.t >= from - 1e-9 then
+				st.dMin, st.dMax = math.min(st.dMin, r.d), math.max(st.dMax, r.d)
+				st.frames += 1
+				st.radialSum += r.radial
+				st.peakRadial = math.max(st.peakRadial, r.radial)
+				if r.radial >= 1.5 then
+					st.fast += 1
+				end
+			end
+		end
+		local last = records[#records]
+		st.final, st.fromA, st.fromB = last.d, last.fromA, last.fromB
+		st.note = string.format(
+			"from %.1f s: distance %.2f..%.2f (final %.2f, swing %.2f), radial walk >= 1.5 in %d/%d frames (mean %.2f, peak %.2f); furthest from the centre %.2f, A ends %.2f, B %.2f",
+			from, st.dMin, st.dMax, st.final, st.dMax - st.dMin, st.fast, st.frames, st.radialSum / math.max(st.frames, 1), st.peakRadial,
+			st.edge, st.fromA, st.fromB
+		)
+		return st
+	end
+
+	-- Two bots with different ranges each hold the measure (their mean) and
+	-- step with each other: neither runs away with the other, and the
+	-- distance comes to rest.
+	test("two bots holding the measure settle without a runaway", function()
+		local m = B.measure(4.0, 4.9)
+		local records, radius = pairRun(10, function()
+			return m, 1
+		end)
+		local st = pairStats(records, 7)
+		expect.truthy(st.edge <= radius + 1e-3, "both stay in the arena: " .. st.note)
+		expect.truthy(st.final >= 4.0 - 0.2 and st.final <= 4.9 + 0.2 and st.dMin >= 4.0 - 0.2 and st.dMax <= 4.9 + 0.2, "distance between the ranges: " .. st.note)
+		expect.truthy(st.dMax - st.dMin < 0.5, "distance at rest: " .. st.note)
+		expect.truthy(st.fast <= st.frames * 0.1, "no sustained radial walking: " .. st.note)
+		return st.note
+	end)
+
+	-- Their intents disagree for a while (one stalks, the other presses: a
+	-- chase), then both go back to the measure: the chase stops within 1 s.
+	test("two bots stop chasing once their intents agree again", function()
+		local m = B.measure(4.0, 4.9)
+		local Stalk, Press = B.Intents.Stalk, B.Intents.Press
+		local from, to = 3, 4.5
+		local records, radius = pairRun(10, function(i, t)
+			if t >= from and t < to then
+				if i == 1 then
+					return m + Stalk.range, Stalk.speed
+				end
+				return m + Press.range, Press.speed
+			end
+			return m, 1
+		end)
+		local chase = 0
+		for _, r in records do
+			if r.t >= from and r.t < to then
+				chase = math.max(chase, r.radial)
+			end
+		end
+		local st = pairStats(records, to + 1.0)
+		local note = string.format("chase peak radial walk %.2f; ", chase) .. st.note
+		expect.truthy(st.edge <= radius + 1e-3, "both stay in the arena: " .. note)
+		expect.truthy(st.fast == 0, "settled 1 s after the switch: " .. note)
+		return note
 	end)
 
 	-- Defence --------------------------------------------------------------------------

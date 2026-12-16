@@ -83,11 +83,14 @@ type Bot = {
 	rangeNow: number, -- eased fighting distance...
 	circleNow: number, -- ...and circling speed
 	backoffUntil: number, -- stepping out after being parried
+	dodgeUntil: number, -- stepping out of reach of a swing it saw coming
 	aimPhase: number,
 	circleSign: number,
 	circleFlipAt: number,
 	walkSmooth: number, -- eased walk speed scale (CombatRules.moveStep)
 	vel: Vector3, -- eased walk velocity, before the lunge (BotBrain.accelerate)
+	oppSeen: Vector3, -- the opponent's velocity as it reads their footwork (BotBrain.trackVelocity)...
+	oppLast: Vector3?, -- ...from where they were last step
 	sentVel: Vector3, -- MoveVelocity last written...
 	sentAt: number, -- ...and when
 	stats: { [string]: number },
@@ -855,6 +858,7 @@ local function resetBot(model: Model, info: Info, t: number)
 	end
 	markTeleport(model, t)
 	bot.vel, bot.sentVel, bot.sentAt = Vector3.zero, Vector3.zero, t
+	bot.oppSeen, bot.oppLast = Vector3.zero, nil
 	clearCombat(model, info, t)
 	bot.traits = BotBrain.vary(bot.base, bot.rng :: any, 0.2)
 	bot.plans = {}
@@ -874,6 +878,7 @@ local function resetBot(model: Model, info: Info, t: number)
 	bot.manip, bot.pitch, bot.sentPitch = nil, 0, 0
 	model:SetAttribute("LookPitch", 0)
 	bot.backoffUntil = 0
+	bot.dodgeUntil = 0
 	bot.walkSmooth = 1
 end
 
@@ -987,11 +992,14 @@ local function beginDuel(a: Model, b: Model, player: Player?, level: string?, le
 			rangeNow = traits.range,
 			circleNow = 0,
 			backoffUntil = 0,
+			dodgeUntil = 0,
 			aimPhase = rng:NextNumber() * 2 * math.pi,
 			circleSign = traits.circleDir,
 			circleFlipAt = t + 2 + rng:NextNumber() * 3,
 			walkSmooth = 1,
 			vel = Vector3.zero,
+			oppSeen = Vector3.zero,
+			oppLast = nil,
 			sentVel = Vector3.zero,
 			sentAt = t,
 			stats = newStats(),
@@ -1302,7 +1310,7 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 			end
 			-- footwork: also step out of reach until the blade has passed
 			if traits.dodge and rng:NextNumber() < traits.dodge then
-				bot.backoffUntil = math.max(bot.backoffUntil, BotBrain.hitEta(action, releaseAt, OP) + 0.05)
+				bot.dodgeUntil = math.max(bot.dodgeUntil, BotBrain.hitEta(action, releaseAt, OP) + 0.05)
 				bot.stats.dodges += 1
 			end
 		end
@@ -1548,25 +1556,53 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	-- the intent's distance and circling, eased so the bot shifts its weight
 	-- rather than snapping between them
 	local ease = 1 - math.exp(-stepDt / 0.22)
-	bot.rangeNow += (traits.range + stepRange - bot.rangeNow) * ease
+	local measure = BotBrain.measure(traits.range, if oinfo.bot then oinfo.bot.traits.range else nil)
+	bot.rangeNow += (measure + stepRange - bot.rangeNow) * ease
 	bot.circleNow += (traits.circleSpeed * circleScale - bot.circleNow) * ease
 	local circle = if bot.regen then traits.circleSpeed * bot.circleSign else bot.circleNow
 	-- walk speed follows a player's movement rules where CombatRules has them
 	-- (moveStep: attack phases, parried / hit slows, backpedal, lunge);
 	-- otherwise steer slows the bot down by its own phase
 	local moveStep = (Rules :: any).moveStep
+	-- their footwork, read a moment late: it steps with them instead of after them
+	bot.oppSeen = BotBrain.trackVelocity(bot.oppSeen, bot.oppLast, oRoot.Position, dt, BotBrain.OppVelTime)
+	bot.oppLast = oRoot.Position
+	local walk = if P.Movement then P.Movement.WalkSpeed else Config.Movement.WalkSpeed
+	-- its own strike or stab on its way: hold in so it lands, whatever the
+	-- intent's distance (a Stalk or a riposte would otherwise step back from it)
+	local own = s.action and P.Actions[s.action]
+	local ownPhase = if own then Rules.phaseOf(s, t, P) else nil
+	local swinging = own ~= nil
+		and (own.kind == "Strike" or own.kind == "Stab")
+		and not s.stopped
+		and (ownPhase == "Windup" or ownPhase == "Release")
+	-- theirs on its way: it stands to guard rather than give ground
+	local their = os_.action and OP.Actions[os_.action]
+	local theirPhase = if their then Rules.phaseOf(os_, t, OP) else nil
+	local theySwing = their ~= nil
+		and (their.kind == "Strike" or their.kind == "Stab")
+		and not os_.stopped
+		and (theirPhase == "Windup" or theirPhase == "Release")
 	local vel = BotBrain.steer({
 		pos = root.Position,
 		opp = oRoot.Position,
 		center = d.center,
 		radius = BotBrain.ArenaRadius,
-		range = if bot.regen
-			then BotBrain.SafeRange
-			elseif t < bot.pressUntil then traits.range - 0.5
-			elseif t < bot.backoffUntil then traits.range + 2.4
+		range = if swinging
+			then math.min(bot.rangeNow, traits.range - 0.3)
+			elseif bot.regen
+			then math.max(BotBrain.SafeRange, oinfo.geom.reach + 2) -- out of their reach, whatever they carry
+			elseif t < bot.pressUntil then measure - 0.5
+			elseif t < bot.backoffUntil then measure + 2.4
+			-- a dodge: just out of reach, never in from where its intent holds it
+			elseif t < bot.dodgeUntil then math.max(bot.rangeNow, measure + 1.2)
 			else bot.rangeNow,
-		speed = traits.moveSpeed * speedScale,
+		speed = walk * traits.moveScale,
+		pace = speedScale,
 		circle = circle,
+		oppVel = bot.oppSeen,
+		follow = if oinfo.bot then BotBrain.FollowBot else nil,
+		followIn = if theySwing then BotBrain.FollowInSwing else nil,
 		phase = if moveStep then nil else (Rules.phaseOf(s, t, P)),
 	})
 	local lunge = 1
@@ -1575,7 +1611,13 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		local forward = if vel.Magnitude > 0.1 and look.Magnitude > 1e-3 then look.Unit:Dot(vel.Unit) else nil
 		local mult, eased = moveStep(bot.walkSmooth, s, t, stepDt, P, forward, model:GetAttribute("Armor"))
 		bot.walkSmooth = eased
-		vel *= eased
+		-- the rules cap its walk, as they cap a player's WalkSpeed: backing off
+		-- as fast as it wants still tops out at the backpedal speed, but a
+		-- slow step is not slowed further
+		local cap = walk * traits.moveScale * eased
+		if vel.Magnitude > cap then
+			vel = if cap > 1e-6 then vel.Unit * cap else Vector3.zero
+		end
 		lunge = if eased > 1e-6 then mult / eased else 1
 	end
 	-- speed ramps toward the steer instead of stepping; the short lunge pulse
@@ -1598,9 +1640,12 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	end
 	local height = if y then y + BotBrain.RootHeight else from.Y
 	placeRoot(model, root, CFrame.new(p.X, height, p.Z) * CFrame.Angles(0, yaw, 0))
-	-- tell clients the motion actually made; blocked, it starts again from rest
+	-- tell clients the motion actually made; a refused step (no move at all)
+	-- starts again from rest. Not a merely slow one: easing up from rest, a
+	-- small correction is under StopSpeed for its first frames, and zeroing
+	-- it each frame left the bot stuck a little off its range
 	local moved = BotBrain.flatVelocity(from, p, stepDt)
-	if moved == Vector3.zero then
+	if p == from then
 		bot.vel = Vector3.zero
 	end
 	sendMove(model, bot, moved, t)

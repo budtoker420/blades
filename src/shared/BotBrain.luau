@@ -21,6 +21,25 @@ BotBrain.StartGap = 9 -- distance between the two start spots
 BotBrain.MinSeparation = 2.6 -- roots never get closer than this (bodies do not overlap)
 BotBrain.SafeRange = 7.5 -- where a tired bot backs off to (out of reach of a lunge)
 BotBrain.MoveAccelTime = 0.12 -- seconds: walk velocity eases toward the steer (time constant)
+-- Holding range (steer): the walk toward / away from the opponent is
+-- RangeGain x (distance off its range, less RangeSlack) plus a share of the
+-- speed the opponent is opening (or closing) the distance at, as the bot sees
+-- it (OppVelTime: how long its read of their footwork lags). A step of
+-- theirs that is already bringing the distance back to its range is not
+-- followed (else it overshoots when they stop).
+BotBrain.RangeGain = 3.5 -- 1/s: studs/s of walk per stud off range
+BotBrain.RangeSlack = 0.2 -- studs: this close to its range is close enough
+BotBrain.FollowOut = 1.0 -- share matched of a step away: it walks them down
+BotBrain.FollowIn = 0.85 -- share matched of a step in: it gives ground...
+-- ...but not while their strike or stab is coming: its mind is on its guard,
+-- and a player who steps in with a swing should find it there
+BotBrain.FollowInSwing = 0.2
+-- against another bot, both ways: two followers echo each other, so a drift
+-- they share fades with a time constant of (read + accel lag) / (1 - share):
+-- 1.8 s at 0.85, 0.55 s at this
+BotBrain.FollowBot = 0.5
+BotBrain.OppVelTime = 0.15 -- seconds (time constant)
+BotBrain.OppVelJump = 4 -- studs: a move longer than this in one step is a teleport, not a step
 BotBrain.MaxStepDt = 0.1 -- a longer frame (a hitch) moves and turns a bot this long at most
 BotBrain.StopSpeed = 0.05 -- studs/s: slower than this counts as standing still
 -- MoveVelocity attribute updates (clients animate the walk from it)
@@ -48,7 +67,7 @@ export type Traits = {
 	aimError: number, -- degrees of aim wobble
 	lowStamina: number, -- backs off below this...
 	recoverTo: number, -- ...until it has this much again
-	moveSpeed: number, -- studs/s
+	moveScale: number, -- share of Config.Movement.WalkSpeed: bots walk as fast as players
 	circleSpeed: number, -- studs/s sideways while in range
 	circleDir: number, -- +1 / -1
 	parryHabit: number, -- 0 guards early (nervous), 1 late: where an unread swing finds it
@@ -106,7 +125,7 @@ function BotBrain.personality(seed: number): Traits
 		aimError = range(3, 10),
 		lowStamina = range(22, 35),
 		recoverTo = range(55, 80),
-		moveSpeed = range(6, 8),
+		moveScale = range(0.94, 1.0),
 		circleSpeed = range(0.8, 2.2),
 		circleDir = if r:NextNumber() < 0.5 then -1 else 1,
 		parryHabit = range(0, 0.4), -- most fighters guard too soon rather than too late
@@ -231,27 +250,50 @@ export type SteerContext = {
 	radius: number,
 	range: number, -- distance to hold
 	speed: number, -- full move speed
+	-- how eagerly it closes the distance to `range`, 0 to 1 (an intent's
+	-- speed scale; nil = 1). Following the opponent's own steps is not scaled:
+	-- a cautious bot still keeps up with them
+	pace: number?,
 	circle: number, -- signed sideways speed
+	-- the opponent's horizontal velocity as the bot sees it (trackVelocity);
+	-- nil: it only reacts to the distance
+	oppVel: Vector3?,
+	follow: number?, -- share of oppVel it matches, both ways (nil = FollowOut / FollowIn)
+	followIn: number?, -- share of a step in it matches, over `follow` (FollowInSwing while they swing)
 	-- the bot's own phase (Idle / Windup / Release / Recovery) for a simple
 	-- slow-down; nil when the caller scales speed itself (CombatRules.moveStep)
 	phase: string?,
 }
 
--- Wanted horizontal velocity: close in to `range`, back off when nearer, drift
--- sideways, and keep off the arena edge.
+-- The distance a bot holds before its intent moves it in or out: its own
+-- range against a player, the mean of both ranges against another bot. Two
+-- bots that each hold their own range and step with each other never agree:
+-- the one that wants it longer keeps giving ground, the other keeps
+-- following, and they chase round the arena edge.
+function BotBrain.measure(own: number, theirs: number?): number
+	return if theirs then (own + theirs) / 2 else own
+end
+
+-- Wanted horizontal velocity: close in to `range`, back off when nearer,
+-- step with the opponent (follow them out as they back off, give ground as
+-- they come in), drift sideways, and keep off the arena edge.
 function BotBrain.steer(c: SteerContext): Vector3
 	local to = (c.opp - c.pos) * FLAT
 	local d = to.Magnitude
 	local dir = if d > 1e-3 then to / d else Vector3.new(0, 0, -1)
 	local side = Vector3.new(-dir.Z, 0, dir.X)
 	local gap = d - c.range
-	local radial = 0
-	if gap > 0.4 then
-		radial = math.min(1, gap / 1.5)
-	elseif gap < -0.4 then
-		radial = math.max(-1, gap / 1.5)
+	local off = math.sign(gap) * math.max(0, math.abs(gap) - BotBrain.RangeSlack)
+	-- how fast they are opening the distance (negative: closing it)
+	local opening = if c.oppVel then (c.oppVel * FLAT):Dot(dir) else 0
+	if opening * gap < 0 then
+		opening = 0 -- their step is already mending the distance
 	end
-	local v = dir * radial * c.speed + side * c.circle
+	local follow = if opening > 0
+		then c.follow or BotBrain.FollowOut
+		else c.followIn or c.follow or BotBrain.FollowIn
+	local radial = math.clamp(off * BotBrain.RangeGain * (c.pace or 1) + opening * follow, -c.speed, c.speed)
+	local v = dir * radial + side * c.circle
 	local fromC = (c.pos - c.center) * FLAT
 	local edge = fromC.Magnitude - (c.radius - 2.5)
 	if edge > 0 and fromC.Magnitude > 1e-3 then
@@ -299,6 +341,21 @@ function BotBrain.stepPosition(
 		end
 	end
 	return Vector3.new(p.X, pos.Y, p.Z)
+end
+
+-- The opponent's horizontal velocity as the bot sees it, from where they were
+-- (`last`, nil at first) and are now (`pos`) dt later: eased over tau, so a
+-- step is read a moment after it is taken and a single jerk barely shows. A
+-- jump longer than OppVelJump (a respawn, a teleport) starts the read over.
+function BotBrain.trackVelocity(seen: Vector3, last: Vector3?, pos: Vector3, dt: number, tau: number): Vector3
+	if not last or dt <= 0 then
+		return if last then seen * FLAT else Vector3.zero
+	end
+	local step = (pos - last) * FLAT
+	if step.Magnitude > BotBrain.OppVelJump then
+		return Vector3.zero
+	end
+	return BotBrain.accelerate(seen, step / dt, dt, tau)
 end
 
 -- The dt one movement step uses: a hitch is not made up in one jump.
