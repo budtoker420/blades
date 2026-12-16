@@ -1,0 +1,179 @@
+-- Run in Edit mode after importing assets/armor/plate.glb and leather.glb
+-- (File > Import 3D, into Workspace, any position or scale). Rebuilds
+-- ReplicatedStorage.Blades.Armor.<Set>.<Limb> from the imported MeshParts:
+-- each limb is a Model whose pivot is the limb's centre, so BladesArmor can
+-- pivot it onto the limb and weld. Safe to run again. The imported models in
+-- Workspace are left alone; delete them once this reports success.
+-- PIECES is generated from assets/armor/manifest.json (tools/blender/build_armor.py).
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local PIECES = {
+	{ set = "Plate", name = "Plate_Head_Brass", limb = "Head", material = "Metal", color = {176, 138, 62}, offset = {0.0, 0.059, -0.0066}, size = {1.578, 0.7235, 1.5267} },
+	{ set = "Plate", name = "Plate_Head_Etched", limb = "Head", material = "Metal", color = {92, 96, 104}, offset = {0.0009, 0.0569, -0.0528}, size = {1.5797, 0.9205, 1.7254} },
+	{ set = "Plate", name = "Plate_Head_Steel", limb = "Head", material = "Metal", color = {176, 181, 189}, offset = {0.0, 0.2449, -0.1831}, size = {1.56, 1.341, 2.0778} },
+	{ set = "Plate", name = "Plate_Head_Void", limb = "Head", material = "SmoothPlastic", color = {8, 8, 10}, offset = {0.0, 0.2767, -0.6335}, size = {1.334, 0.4665, 0.6322} },
+	{ set = "Plate", name = "Plate_LeftArm_Brass", limb = "Left Arm", material = "Metal", color = {176, 138, 62}, offset = {-0.0697, 0.191, -0.0}, size = {1.4706, 2.09, 1.4567} },
+	{ set = "Plate", name = "Plate_LeftArm_Etched", limb = "Left Arm", material = "Metal", color = {92, 96, 104}, offset = {-0.0, 0.2082, -0.0}, size = {1.4192, 2.0199, 1.4288} },
+	{ set = "Plate", name = "Plate_LeftArm_Mail", limb = "Left Arm", material = "Metal", color = {104, 108, 114}, offset = {0.0, 0.195, -0.0}, size = {1.0917, 1.63, 1.0917} },
+	{ set = "Plate", name = "Plate_LeftArm_Steel", limb = "Left Arm", material = "Metal", color = {176, 181, 189}, offset = {-0.0375, 0.213, -0.0}, size = {1.475, 2.5059, 1.6385} },
+	{ set = "Plate", name = "Plate_LeftLeg_Brass", limb = "Left Leg", material = "Metal", color = {176, 138, 62}, offset = {-0.1019, -0.1144, -0.3148}, size = {1.3162, 1.2332, 0.7297} },
+	{ set = "Plate", name = "Plate_LeftLeg_Etched", limb = "Left Leg", material = "Metal", color = {92, 96, 104}, offset = {-0.0, -0.0146, -0.1954}, size = {1.2246, 1.7559, 1.6231} },
+	{ set = "Plate", name = "Plate_LeftLeg_Mail", limb = "Left Leg", material = "Metal", color = {104, 108, 114}, offset = {0.0, 0.35, -0.0}, size = {1.092, 1.3, 1.092} },
+	{ set = "Plate", name = "Plate_LeftLeg_Steel", limb = "Left Leg", material = "Metal", color = {176, 181, 189}, offset = {-0.0451, -0.0639, -0.19}, size = {1.3698, 1.8877, 1.68} },
+	{ set = "Plate", name = "Plate_RightArm_Brass", limb = "Right Arm", material = "Metal", color = {176, 138, 62}, offset = {0.0697, 0.191, -0.0}, size = {1.4706, 2.09, 1.4567} },
+	{ set = "Plate", name = "Plate_RightArm_Etched", limb = "Right Arm", material = "Metal", color = {92, 96, 104}, offset = {0.0, 0.2082, -0.0}, size = {1.4192, 2.0199, 1.4288} },
+	{ set = "Plate", name = "Plate_RightArm_Mail", limb = "Right Arm", material = "Metal", color = {104, 108, 114}, offset = {0.0, 0.195, -0.0}, size = {1.0917, 1.63, 1.0917} },
+	{ set = "Plate", name = "Plate_RightArm_Steel", limb = "Right Arm", material = "Metal", color = {176, 181, 189}, offset = {0.0375, 0.213, -0.0}, size = {1.475, 2.5059, 1.6385} },
+	{ set = "Plate", name = "Plate_RightLeg_Brass", limb = "Right Leg", material = "Metal", color = {176, 138, 62}, offset = {0.1019, -0.1144, -0.3148}, size = {1.3162, 1.2332, 0.7297} },
+	{ set = "Plate", name = "Plate_RightLeg_Etched", limb = "Right Leg", material = "Metal", color = {92, 96, 104}, offset = {0.0, -0.0146, -0.1954}, size = {1.2246, 1.7559, 1.6231} },
+	{ set = "Plate", name = "Plate_RightLeg_Mail", limb = "Right Leg", material = "Metal", color = {104, 108, 114}, offset = {0.0, 0.35, -0.0}, size = {1.092, 1.3, 1.092} },
+	{ set = "Plate", name = "Plate_RightLeg_Steel", limb = "Right Leg", material = "Metal", color = {176, 181, 189}, offset = {0.0451, -0.0639, -0.19}, size = {1.3698, 1.8877, 1.68} },
+	{ set = "Plate", name = "Plate_Torso_Brass", limb = "Torso", material = "Metal", color = {176, 138, 62}, offset = {0.0, -0.1365, -0.0306}, size = {2.2462, 2.5133, 1.4873} },
+	{ set = "Plate", name = "Plate_Torso_Etched", limb = "Torso", material = "Metal", color = {92, 96, 104}, offset = {0.0, -0.0738, -0.0676}, size = {2.0907, 2.7116, 1.5637} },
+	{ set = "Plate", name = "Plate_Torso_Mail", limb = "Torso", material = "Metal", color = {104, 108, 114}, offset = {0.0, -1.0203, -0.0}, size = {2.0102, 0.8405, 1.0937} },
+	{ set = "Plate", name = "Plate_Torso_Steel", limb = "Torso", material = "Metal", color = {176, 181, 189}, offset = {0.0, -0.0782, -0.0792}, size = {2.222, 2.7364, 1.5784} },
+	{ set = "Plate", name = "Plate_Torso_Strap", limb = "Torso", material = "Leather", color = {70, 44, 26}, offset = {0.0, -0.5991, -0.0279}, size = {2.096, 0.1123, 1.2446} },
+	{ set = "Leather", name = "Leather_Head_Leather", limb = "Head", material = "Leather", color = {30, 27, 28}, offset = {0.0, 0.2582, 0.0094}, size = {1.478, 1.0836, 1.5211} },
+	{ set = "Leather", name = "Leather_Head_Red", limb = "Head", material = "Fabric", color = {128, 22, 24}, offset = {0.0, 0.243, 0.008}, size = {1.509, 1.0492, 1.5549} },
+	{ set = "Leather", name = "Leather_Head_Steel", limb = "Head", material = "Metal", color = {176, 181, 189}, offset = {0.0, 0.0811, -0.0}, size = {1.4529, 0.4946, 1.5134} },
+	{ set = "Leather", name = "Leather_Head_Strap", limb = "Head", material = "Leather", color = {70, 44, 26}, offset = {0.0008, 0.301, -0.0}, size = {1.4531, 0.1101, 1.5384} },
+	{ set = "Leather", name = "Leather_LeftArm_Brass", limb = "Left Arm", material = "Metal", color = {176, 138, 62}, offset = {-0.0, 0.1496, -0.0}, size = {1.1497, 0.0601, 1.1497} },
+	{ set = "Leather", name = "Leather_LeftArm_Leather", limb = "Left Arm", material = "Leather", color = {30, 27, 28}, offset = {-0.0576, 0.1325, -0.0}, size = {1.4153, 2.345, 1.418} },
+	{ set = "Leather", name = "Leather_LeftArm_Mail", limb = "Left Arm", material = "Metal", color = {104, 108, 114}, offset = {-0.5817, -0.68, -0.0}, size = {0.0349, 0.3806, 0.52} },
+	{ set = "Leather", name = "Leather_LeftArm_Red", limb = "Left Arm", material = "Fabric", color = {128, 22, 24}, offset = {-0.1034, 0.1447, -0.0}, size = {1.3167, 2.0937, 1.4516} },
+	{ set = "Leather", name = "Leather_LeftArm_Steel", limb = "Left Arm", material = "Metal", color = {176, 181, 189}, offset = {0.0, 0.2545, -0.0}, size = {1.3378, 1.9232, 1.4309} },
+	{ set = "Leather", name = "Leather_LeftArm_Strap", limb = "Left Arm", material = "Leather", color = {70, 44, 26}, offset = {0.1307, -0.8003, -0.0}, size = {0.9255, 0.0602, 1.1869} },
+	{ set = "Leather", name = "Leather_LeftLeg_Fur", limb = "Left Leg", material = "Fabric", color = {52, 48, 46}, offset = {-0.003, -0.325, 0.0047}, size = {1.3811, 0.23, 1.3859} },
+	{ set = "Leather", name = "Leather_LeftLeg_Leather", limb = "Left Leg", material = "Leather", color = {30, 27, 28}, offset = {0.0, -0.65, -0.14}, size = {1.2, 0.7, 1.48} },
+	{ set = "Leather", name = "Leather_LeftLeg_Patch", limb = "Left Leg", material = "Fabric", color = {98, 98, 104}, offset = {0.0, 0.2966, -0.0001}, size = {1.1907, 0.8968, 1.1917} },
+	{ set = "Leather", name = "Leather_LeftLeg_Red", limb = "Left Leg", material = "Fabric", color = {128, 22, 24}, offset = {0.0, 0.31, -0.0}, size = {1.18, 1.38, 1.18} },
+	{ set = "Leather", name = "Leather_LeftLeg_Steel", limb = "Left Leg", material = "Metal", color = {176, 181, 189}, offset = {-0.1322, -0.6699, -0.2699}, size = {0.9928, 0.3513, 0.6799} },
+	{ set = "Leather", name = "Leather_LeftLeg_Strap", limb = "Left Leg", material = "Leather", color = {70, 44, 26}, offset = {0.0, -0.6702, -0.0196}, size = {1.2283, 0.3013, 1.2675} },
+	{ set = "Leather", name = "Leather_RightArm_Brass", limb = "Right Arm", material = "Metal", color = {176, 138, 62}, offset = {0.0, 0.1496, -0.0}, size = {1.1497, 0.0601, 1.1497} },
+	{ set = "Leather", name = "Leather_RightArm_Leather", limb = "Right Arm", material = "Leather", color = {30, 27, 28}, offset = {0.0576, 0.1325, -0.0}, size = {1.4153, 2.345, 1.418} },
+	{ set = "Leather", name = "Leather_RightArm_Mail", limb = "Right Arm", material = "Metal", color = {104, 108, 114}, offset = {0.5817, -0.68, -0.0}, size = {0.0349, 0.3806, 0.52} },
+	{ set = "Leather", name = "Leather_RightArm_Red", limb = "Right Arm", material = "Fabric", color = {128, 22, 24}, offset = {0.1034, 0.1447, -0.0}, size = {1.3167, 2.0937, 1.4516} },
+	{ set = "Leather", name = "Leather_RightArm_Steel", limb = "Right Arm", material = "Metal", color = {176, 181, 189}, offset = {0.0, 0.2545, -0.0}, size = {1.3378, 1.9232, 1.4309} },
+	{ set = "Leather", name = "Leather_RightArm_Strap", limb = "Right Arm", material = "Leather", color = {70, 44, 26}, offset = {-0.1307, -0.8003, -0.0}, size = {0.9255, 0.0602, 1.1869} },
+	{ set = "Leather", name = "Leather_RightLeg_Fur", limb = "Right Leg", material = "Fabric", color = {52, 48, 46}, offset = {0.003, -0.325, 0.0047}, size = {1.3811, 0.23, 1.3859} },
+	{ set = "Leather", name = "Leather_RightLeg_Leather", limb = "Right Leg", material = "Leather", color = {30, 27, 28}, offset = {0.0, -0.65, -0.14}, size = {1.2, 0.7, 1.48} },
+	{ set = "Leather", name = "Leather_RightLeg_Patch", limb = "Right Leg", material = "Fabric", color = {98, 98, 104}, offset = {0.0, 0.2966, -0.0001}, size = {1.1907, 0.8968, 1.1917} },
+	{ set = "Leather", name = "Leather_RightLeg_Red", limb = "Right Leg", material = "Fabric", color = {128, 22, 24}, offset = {-0.0, 0.31, -0.0}, size = {1.18, 1.38, 1.18} },
+	{ set = "Leather", name = "Leather_RightLeg_Steel", limb = "Right Leg", material = "Metal", color = {176, 181, 189}, offset = {0.1322, -0.6699, -0.2699}, size = {0.9928, 0.3513, 0.6799} },
+	{ set = "Leather", name = "Leather_RightLeg_Strap", limb = "Right Leg", material = "Leather", color = {70, 44, 26}, offset = {-0.0, -0.6702, -0.0196}, size = {1.2283, 0.3013, 1.2675} },
+	{ set = "Leather", name = "Leather_Torso_Brass", limb = "Torso", material = "Metal", color = {176, 138, 62}, offset = {0.0, -0.7198, -0.0904}, size = {2.12, 1.2996, 1.4408} },
+	{ set = "Leather", name = "Leather_Torso_Leather", limb = "Torso", material = "Leather", color = {30, 27, 28}, offset = {0.0, -0.1613, -0.0346}, size = {2.09, 2.5226, 1.4691} },
+	{ set = "Leather", name = "Leather_Torso_Mail", limb = "Torso", material = "Metal", color = {104, 108, 114}, offset = {0.0, -0.61, -0.0}, size = {2.066, 1.4601, 1.156} },
+	{ set = "Leather", name = "Leather_Torso_Red", limb = "Torso", material = "Fabric", color = {128, 22, 24}, offset = {0.0, -0.1553, -0.043}, size = {2.1231, 2.5413, 1.523} },
+	{ set = "Leather", name = "Leather_Torso_Steel", limb = "Torso", material = "Metal", color = {176, 181, 189}, offset = {0.0, -0.1595, -0.0506}, size = {2.1248, 2.1703, 1.5176} },
+	{ set = "Leather", name = "Leather_Torso_Strap", limb = "Torso", material = "Leather", color = {70, 44, 26}, offset = {0.0, -0.63, -0.0}, size = {2.08, 0.26, 1.27} },
+}
+
+local LIMB = {
+	Head = Vector3.new(0, 1.5, 0),
+	Torso = Vector3.new(0, 0, 0),
+	["Right Arm"] = Vector3.new(1.5, 0, 0),
+	["Left Arm"] = Vector3.new(-1.5, 0, 0),
+	["Right Leg"] = Vector3.new(0.5, -2, 0),
+	["Left Leg"] = Vector3.new(-0.5, -2, 0),
+}
+
+-- imported MeshParts by name; the importer may add a suffix such as _mesh
+local found = {}
+for _, d in workspace:GetDescendants() do
+	if d:IsA("MeshPart") then
+		for _, piece in PIECES do
+			if d.Name == piece.name or string.sub(d.Name, 1, #piece.name + 1) == piece.name .. "_" then
+				found[piece.name] = d
+			end
+		end
+	end
+end
+
+local report, missing = {}, {}
+local root = ReplicatedStorage.Blades:FindFirstChild("Armor")
+if root then
+	root:Destroy()
+end
+root = Instance.new("Folder")
+root.Name = "Armor"
+
+local sets = {}
+for _, piece in PIECES do
+	sets[piece.set] = sets[piece.set] or {}
+	table.insert(sets[piece.set], piece)
+end
+
+for setName, pieces in sets do
+	-- the import's own frame, from the Torso and Right Arm steel/leather shells
+	local anchorPiece, anchor
+	for _, piece in pieces do
+		if found[piece.name] and piece.limb == "Torso" and not anchor then
+			anchorPiece, anchor = piece, found[piece.name]
+		end
+	end
+	if not anchor then
+		table.insert(missing, setName .. " (no imported parts found)")
+		continue
+	end
+	local want = Vector3.new(table.unpack(anchorPiece.size))
+	local scale = want.Magnitude / anchor.Size.Magnitude
+	local frame = anchor.CFrame * CFrame.new(-Vector3.new(table.unpack(anchorPiece.offset)) / scale) -- torso centre, imported space
+
+	local folder = Instance.new("Folder")
+	folder.Name = setName
+	local limbs, worst, count = {}, 0, 0
+	for _, piece in pieces do
+		local src = found[piece.name]
+		if not src then
+			table.insert(missing, piece.name)
+			continue
+		end
+		local size = Vector3.new(table.unpack(piece.size))
+		local home = LIMB[piece.limb] + Vector3.new(table.unpack(piece.offset))
+		-- where the import put it, in studs relative to the torso centre
+		local rel = frame:ToObjectSpace(src.CFrame)
+		local drift = (rel.Position * scale - home).Magnitude
+		local sizeErr = (src.Size * scale - size).Magnitude
+		local _, angle = rel:ToAxisAngle()
+		worst = math.max(worst, drift, sizeErr, math.abs(angle))
+		local part = src:Clone()
+		for _, child in part:GetChildren() do
+			if not child:IsA("SurfaceAppearance") then
+				child:Destroy()
+			end
+		end
+		part.Name = piece.name
+		part.Size = size
+		part.CFrame = CFrame.new(home)
+		part.Color = Color3.fromRGB(table.unpack(piece.color))
+		part.Material = Enum.Material[piece.material]
+		part.Anchored = true
+		part.CanCollide = false
+		part.CanTouch = false
+		part.CanQuery = false
+		part.Massless = true
+		part.CastShadow = true
+		local limb = limbs[piece.limb]
+		if not limb then
+			limb = Instance.new("Model")
+			limb.Name = piece.limb
+			limb.WorldPivot = CFrame.new(LIMB[piece.limb])
+			limb.Parent = folder
+			limbs[piece.limb] = limb
+		end
+		part.Parent = limb
+		count += 1
+	end
+	for name, limb in limbs do
+		limb.WorldPivot = CFrame.new(LIMB[name])
+	end
+	folder.Parent = root
+	table.insert(report, string.format("%s: %d/%d parts, import scale x%.3f, worst mismatch %.3f (want < 0.05)", setName, count, #pieces, scale, worst))
+end
+root.Parent = ReplicatedStorage.Blades
+game:GetService("ChangeHistoryService"):SetWaypoint("Install armour sets")
+if #missing > 0 then
+	table.insert(report, "MISSING: " .. table.concat(missing, ", "))
+end
+return table.concat(report, "\n")
