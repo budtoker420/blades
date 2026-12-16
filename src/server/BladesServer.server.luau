@@ -254,6 +254,13 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 	if outcome.flinched then
 		FeedbackRemote:FireAllClients("Flinched", attacker, target, 0, part.Position)
 	end
+	if outcome.wrongGuard then
+		-- the parry was in time and aimed, but held on the wrong side
+		local defender = Players:GetPlayerFromCharacter(target)
+		if defender then
+			FeedbackRemote:FireClient(defender, "WrongGuard", attacker, target, 0, part.Position)
+		end
+	end
 end
 
 ActionRemote.OnServerEvent:Connect(function(player, seq, input, pitch, claim)
@@ -262,6 +269,9 @@ ActionRemote.OnServerEvent:Connect(function(player, seq, input, pitch, claim)
 	end
 	if input ~= "Feint" and not Config.Actions[input] then
 		return
+	end
+	if not Rules.inputAllowed(input, Config) then
+		return -- the undirected parry is not a player's while guards are directional
 	end
 	if typeof(claim) ~= "string" or not CLAIMS[claim] then
 		claim = nil
@@ -487,7 +497,8 @@ local function defend(dummy: Model, info: Info, root: BasePart, t: number)
 		if roll < D.ParryChance then
 			-- centred on the expected hit: the block window is short
 			local hitAt = BotBrain.hitEta(os_.action :: string, releaseAt, Config)
-			table.insert(info.plans, { at = hitAt - BotBrain.parryLead(Config) + jitter, input = "Parry" })
+			local guard = BotBrain.chooseGuard(os_.action :: string, rng :: any, Config)
+			table.insert(info.plans, { at = hitAt - BotBrain.parryLead(Config) + jitter, input = guard })
 		elseif roll < D.ParryChance + D.ChamberChance and not info.rules.action then
 			table.insert(info.plans, { at = releaseAt - 0.05 + jitter, input = os_.action :: string })
 		end

@@ -43,6 +43,7 @@ export type State = {
 	parryLockUntil: number, -- no parry before this
 	parryFrom: number, -- the block window: hits in [parryFrom, parryUntil]
 	parryUntil: number, -- are parried (kept through a riposte)
+	parryGuard: string?, -- the parry action that owns the block window (what it stops)
 	parryEasy: boolean, -- the current parry costs no stamina
 	parrySuccessAt: number, -- last successful parry (riposte, easy parry)
 	queued: Queued?,
@@ -57,7 +58,8 @@ export type State = {
 }
 
 export type Result = { kind: string, action: string?, reason: string? }
-export type Outcome = { kind: string, flinched: boolean, disarmed: boolean, drain: number }
+-- wrongGuard: a parry was up and aimed, but its guard does not stop this attack
+export type Outcome = { kind: string, flinched: boolean, disarmed: boolean, drain: number, wrongGuard: boolean? }
 
 local NEVER = -1e9
 
@@ -78,6 +80,7 @@ function Rules.new(now: number, P: any): State
 		parryLockUntil = NEVER,
 		parryFrom = NEVER,
 		parryUntil = NEVER,
+		parryGuard = nil,
 		parryEasy = false,
 		parrySuccessAt = NEVER,
 		queued = nil,
@@ -197,6 +200,7 @@ local function begin(s: State, action: string, now: number, seq: number, P: any,
 	if cfg.kind == "Parry" then
 		s.parryFrom = now
 		s.parryUntil = now + cfg.windup + cfg.release
+		s.parryGuard = action
 		s.parryEasy = now - s.parrySuccessAt <= P.Stamina.EasyParryWindow
 	end
 end
@@ -604,6 +608,45 @@ function Rules.chambers(incoming: string, own: string, P: any): boolean
 	return a == "Strike" and b == "Strike" and incoming == own
 end
 
+-- Directional parrying (Config.Parry.Guards): whether the guard `guard` (a
+-- parry action) stops the attack `attack`. The plain "Parry", an unknown
+-- guard, or Directional off: it stops everything.
+function Rules.parryStops(guard: string?, attack: string?, P: any): boolean
+	local guards = P.Parry.Directional and P.Parry.Guards
+	local stops = guards and guard and guards[guard]
+	if not stops then
+		return true
+	end
+	return attack ~= nil and stops[attack] == true
+end
+
+-- The guards that stop `attack`, in name order (the plain "Parry" when
+-- parrying is not directional or no guard lists the attack).
+function Rules.guardsFor(attack: string, P: any): { string }
+	local out = {}
+	if P.Parry.Directional and P.Parry.Guards then
+		for guard, stops in P.Parry.Guards do
+			if stops[attack] and P.Actions[guard] then
+				table.insert(out, guard)
+			end
+		end
+		table.sort(out)
+	end
+	if #out == 0 then
+		out[1] = "Parry"
+	end
+	return out
+end
+
+-- Whether a player may send this input: with directional parrying on, the
+-- undirected "Parry" is not theirs to use.
+function Rules.inputAllowed(input: string, P: any): boolean
+	if input == "Parry" and P.Parry.Directional and P.Parry.Guards and next(P.Parry.Guards) ~= nil then
+		return false
+	end
+	return true
+end
+
 -- Whether a defender looking along defLook from defEye can parry a blade at
 -- threatPoint swung by an attacker standing at attackerPos: the attacker must
 -- be in front, and the blade within the parry cone around the view.
@@ -644,8 +687,11 @@ function Rules.resolveHit(att: State, def: State, now: number, covered: boolean,
 		return out
 	end
 
-	-- parry: the block window is open (also through a riposte) and covers it
-	if covered and armed and now >= def.parryFrom and now <= def.parryUntil + P.Parry.LateTolerance then
+	-- parry: the block window is open (also through a riposte), covers it, and
+	-- the guard held is one that stops this attack
+	local blocking = covered and armed and now >= def.parryFrom and now <= def.parryUntil + P.Parry.LateTolerance
+	local wrongGuard = blocking and not Rules.parryStops(def.parryGuard, att.action, P)
+	if blocking and not wrongGuard then
 		local out = block("Parried", if def.parryEasy then 0 else drain)
 		if not out.disarmed then
 			Rules.onParrySuccess(def, now, P)
@@ -691,7 +737,7 @@ function Rules.resolveHit(att: State, def: State, now: number, covered: boolean,
 			flinched = true
 		end
 	end
-	return { kind = "Hit", flinched = flinched, disarmed = false, drain = 0 }
+	return { kind = "Hit", flinched = flinched, disarmed = false, drain = 0, wrongGuard = wrongGuard or nil }
 end
 
 -- Camera turn limit for the current phase, deg/s { X, Y }, or nil.

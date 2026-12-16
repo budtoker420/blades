@@ -1451,7 +1451,8 @@ end
 -- feint, unless its fighter was just hurt (a flinch cancels the same way).
 local function checkFeint(model: Model, entry: Tracked, prevAction: string, prevStart: number, action: string)
 	local prev = Actions[prevAction]
-	if not prev or prev.kind == "Parry" or (action ~= "" and action ~= "Parry") then
+	local next_ = Actions[action]
+	if not prev or prev.kind == "Parry" or (action ~= "" and not (next_ and next_.kind == "Parry")) then
 		return
 	end
 	local into = workspace:GetServerTimeNow() - prevStart

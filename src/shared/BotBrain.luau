@@ -317,6 +317,30 @@ function BotBrain.parryLead(P: any): number
 	return (cfg.windup + cfg.release + P.Parry.LateTolerance) / 2
 end
 
+-- The guard a bot raises against `action` (Config.Parry.Guards): one that
+-- stops it, or with chance 1 - Dummy.GuardRead a misread, one that does not.
+-- The plain "Parry" when parrying is not directional.
+function BotBrain.chooseGuard(action: string, rng: Rng, P: any): string
+	local guards = P.Parry.Directional and P.Parry.Guards
+	if not guards then
+		return "Parry"
+	end
+	local right, wrong = {}, {}
+	for guard, stops in guards do
+		if P.Actions[guard] then
+			table.insert(if stops[action] then right else wrong, guard)
+		end
+	end
+	if #right == 0 then
+		return "Parry"
+	end
+	table.sort(right)
+	table.sort(wrong)
+	local read = if P.Dummy and P.Dummy.GuardRead then P.Dummy.GuardRead else 1
+	local pool = if #wrong > 0 and rng:NextNumber() >= read then wrong else right
+	return pool[math.min(#pool, math.floor(rng:NextNumber() * #pool) + 1)]
+end
+
 -- A symmetric error in [-spread, spread], peaked at zero.
 local function wobble(rng: Rng, spread: number): number
 	return (rng:NextNumber() + rng:NextNumber() - 1) * spread
@@ -339,7 +363,7 @@ function BotBrain.defend(c: DefendContext, traits: Traits, rng: Rng, P: any): Pl
 	end
 	if rng:NextNumber() < traits.parrySkill then
 		local at = c.hitAt - BotBrain.parryLead(P) + wobble(rng, traits.timingError * 1.5)
-		return { input = "Parry", at = math.max(c.t, at), kind = "Parry" }
+		return { input = BotBrain.chooseGuard(c.action, rng, P), at = math.max(c.t, at), kind = "Parry" }
 	end
 	return nil
 end

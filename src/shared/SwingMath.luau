@@ -169,6 +169,32 @@ local SPECS: { [string]: Spec } = {
 	},
 }
 
+-- Directional guards (Config.Parry.Guards): the same snap, hold and lower as
+-- Parry, each held where the attacks it stops arrive, so a fighter's guard
+-- can be read from across the fight.
+local function guard(pos: Vector3, dir: Vector3, edge: Vector3, back: Vector3): Spec
+	return {
+		edge = edge,
+		whip = 0,
+		keys = {
+			REST(0),
+			T(1.0, pos, dir, 0.4),
+			T(1.3, pos + v(-0.01, -0.03, -0.03), dir, 0.2),
+			T(2.0, pos + v(0, -0.05, -0.03), dir, 0.2),
+			P(pos:Lerp(IDLE_POS, 0.6), back),
+			REST(3),
+		},
+	}
+end
+-- blade upright on the left, hands low: stops what arrives from the left
+SPECS.ParryLeft = guard(v(-0.42, -0.72, -1.12), v(-0.16, 0.98, -0.1), v(-0.75, 0, -0.65), v(0.1, 0.94, -0.3))
+-- the same on the right
+SPECS.ParryRight = guard(v(0.66, -0.72, -1.12), v(0.16, 0.98, -0.1), v(0.75, 0, -0.65), v(0.34, 0.9, -0.3))
+-- blade level above the eyes, hilt to the right: stops the overhead
+SPECS.ParryHigh = guard(v(0.78, -0.12, -1.14), v(-0.97, 0.22, -0.06), v(0, 0.7, -0.7), v(-0.1, 0.92, -0.3))
+-- hanging guard, point down and left across the legs: stops the rising cut
+SPECS.ParryLow = guard(v(0.62, -0.62, -1.1), v(-0.7, -0.68, -0.2), v(-0.5, -0.4, -0.75), v(0.3, 0.6, -0.6))
+
 -- Left is Right reflected through the centre line.
 do
 	local right = SPECS.Right

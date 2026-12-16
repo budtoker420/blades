@@ -151,6 +151,22 @@ crosshair.BackgroundColor3 = Color3.new(1, 1, 1)
 crosshair.BorderSizePixel = 0
 crosshair.Parent = gui
 
+-- guard ticks: four marks round the crosshair; the lit one is the side a
+-- parry pressed now would guard (Config.Parry.Guards), following the mouse
+local guardTicks: { [string]: Frame } = {}
+for guard, offset in { ParryLeft = Vector2.new(-1, 0), ParryRight = Vector2.new(1, 0), ParryHigh = Vector2.new(0, -1), ParryLow = Vector2.new(0, 1) } do
+	local tick = Instance.new("Frame")
+	tick.AnchorPoint = Vector2.new(0.5, 0.5)
+	tick.Position = UDim2.new(0.5, offset.X * 16, 0.5, offset.Y * 16)
+	tick.Size = if offset.X ~= 0 then UDim2.fromOffset(3, 12) else UDim2.fromOffset(12, 3)
+	tick.BackgroundColor3 = Color3.new(1, 1, 1)
+	tick.BackgroundTransparency = 0.8
+	tick.BorderSizePixel = 0
+	tick.Visible = Config.Parry.Directional == true
+	tick.Parent = gui
+	guardTicks[guard] = tick
+end
+
 local feedbackLabel = Instance.new("TextLabel")
 feedbackLabel.AnchorPoint = Vector2.new(0.5, 0)
 feedbackLabel.Position = UDim2.fromScale(0.5, 0.58)
@@ -173,7 +189,7 @@ helpLabel.TextSize = 14
 helpLabel.TextXAlignment = Enum.TextXAlignment.Left
 helpLabel.TextColor3 = Color3.fromRGB(220, 220, 220)
 helpLabel.TextStrokeTransparency = 0.5
-helpLabel.Text = "LMB strike (flick to pick the side)   F / MMB stab   RMB parry   Q feint   "
+helpLabel.Text = "LMB strike (flick to pick the side)   F / MMB stab   RMB parry (flick to the side the attack comes from)   Q feint   "
 	.. "RMB in windup: feint to parry   other attack in windup: morph   attack in release: combo"
 helpLabel.Parent = gui
 
@@ -223,6 +239,7 @@ local swingHit: { [Model]: boolean } = {}
 local lastElapsed = 0
 local appliedKick = CFrame.identity -- camera kick added last frame
 local hitStopUntil = 0
+local guardFromMouse: () -> string
 local shake = 0
 local directionAccum = Vector2.zero
 local lastEye: CFrame? = nil
@@ -292,7 +309,7 @@ local function press(input: string)
 	local t = clock()
 	local claim = Rules.classify(fighter, input, t, Config)
 	if claim == "Ignored" then
-		if input == "Parry" then
+		if Rules.kindOf(input, Config) == "Parry" then
 			Rules.onParryMash(fighter, t, Config) -- mashing keeps parry locked
 		end
 		return
@@ -325,9 +342,16 @@ local function stepFighter(dt: number): (Swing?, number)
 		else Color3.fromRGB(235, 200, 90)
 
 	-- the crosshair turns red while a parry press would do nothing
-	crosshair.BackgroundColor3 = if Rules.parryReady(fighter, t, Config)
-		then Color3.new(1, 1, 1)
-		else Color3.fromRGB(235, 70, 50)
+	local ready = Rules.parryReady(fighter, t, Config)
+	crosshair.BackgroundColor3 = if ready then Color3.new(1, 1, 1) else Color3.fromRGB(235, 70, 50)
+	-- while a guard is up its tick stays lit; otherwise the one the mouse picks
+	local held = if Rules.kindOf(fighter.action, Config) == "Parry" then fighter.action else guardFromMouse()
+	for guard, tick in guardTicks do
+		tick.BackgroundTransparency = if guard == held then 0 else 0.8
+		tick.BackgroundColor3 = if guard == held and not ready and held ~= fighter.action
+			then Color3.fromRGB(235, 70, 50)
+			else Color3.new(1, 1, 1)
+	end
 
 	local action = fighter.action
 	if not action then
@@ -448,6 +472,23 @@ local function strikeFromMouse(): string
 	return d.Y > 0 and "Overhead" or "Under"
 end
 
+-- The guard follows the mouse: flick left to guard the left side, up to
+-- guard high. (A strike is named for where it starts, so the flick that
+-- guards a side is the same one that would throw a strike from the other.)
+function guardFromMouse(): string
+	if not Config.Parry.Directional then
+		return "Parry"
+	end
+	local d = directionAccum
+	if d.Magnitude < 4 then
+		return Config.Parry.DefaultGuard
+	end
+	if math.abs(d.X) >= math.abs(d.Y) then
+		return d.X < 0 and "ParryLeft" or "ParryRight"
+	end
+	return d.Y < 0 and "ParryHigh" or "ParryLow"
+end
+
 attackAction.Pressed:Connect(function()
 	press(strikeFromMouse())
 end)
@@ -455,7 +496,7 @@ stabAction.Pressed:Connect(function()
 	press("Stab")
 end)
 parryAction.Pressed:Connect(function()
-	press("Parry")
+	press(guardFromMouse())
 end)
 if feintAction then
 	feintAction.Pressed:Connect(function()
@@ -647,6 +688,10 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage, _p
 				showFeedback("BLOCKED", Color3.fromRGB(140, 220, 255))
 			end
 			shake = 0.8
+		end
+	elseif kind == "WrongGuard" then
+		if target == me then
+			showFeedback("WRONG GUARD", Color3.fromRGB(255, 120, 90))
 		end
 	elseif kind == "Flinched" then
 		if target == me then

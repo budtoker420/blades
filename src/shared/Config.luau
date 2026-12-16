@@ -83,7 +83,30 @@ Config.Parry = {
 	SuccessExtend = 0.10, -- a successful parry keeps blocking this much longer
 	Buffered = false, -- false: a parry pressed while locked out is dropped, never queued (no mashing)
 	MashLock = 0.5, -- each parry press during a failed parry's lockout keeps parry locked this long after that press
+	-- Directional parrying: a parry is a guard held on one side, and it only
+	-- stops the attacks that arrive there; any other attack lands as if there
+	-- were no parry. The guard follows the mouse (ParryLeft = mouse moved
+	-- left, ParryHigh = up). Sides are the defender's own: an attacker's Right
+	-- strike starts on the attacker's right, so it arrives on the left of a
+	-- defender facing them. A thrust comes down the centre line and is beaten
+	-- aside by either side guard (it is the fastest attack; two answers of
+	-- four keep it fair). false: only the plain "Parry" exists and stops all.
+	Directional = true,
+	Guards = { -- guard action -> the attacks it stops
+		ParryLeft = { Right = true, Stab = true },
+		ParryRight = { Left = true, Stab = true },
+		ParryHigh = { Overhead = true },
+		ParryLow = { Under = true },
+	},
+	DefaultGuard = "ParryLeft", -- with the mouse still (stops the still-mouse strike, Right)
 }
+
+-- Every guard is the same parry in time; only what it stops differs. The
+-- plain "Parry" stays as the undirected one (stops everything): the rules
+-- and their tests use it, and players may only send it while Directional is off.
+for guard in Config.Parry.Guards do
+	Config.Actions[guard] = table.clone(Config.Actions.Parry)
+end
 
 -- A killing cut takes off the limb it lands on (head, arm or leg).
 Config.Dismember = {
@@ -182,6 +205,7 @@ Config.Dummy = {
 	ParryChance = 0.55,
 	ChamberChance = 0.25,
 	ReactJitter = 0.06, -- random error on defensive timing
+	GuardRead = 0.85, -- chance a parrying bot or dummy picks a guard that stops the attack
 	TurnRate = 120, -- degrees per second when FaceTarget is on
 	SightRange = 14,
 }

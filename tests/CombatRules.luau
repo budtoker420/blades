@@ -408,6 +408,154 @@ function Tests.run()
 		expect.eq(def.action, nil)
 	end)
 
+	-- Directional parrying (Config.Parry.Guards) ---------------------------------------------
+	-- Expected pairs are the design, written out here: sides are the defender's,
+	-- an attacker's Right strike arrives on the defender's left, a thrust is
+	-- beaten aside by either side guard.
+	local STOPS = {
+		ParryLeft = { Right = true, Stab = true },
+		ParryRight = { Left = true, Stab = true },
+		ParryHigh = { Overhead = true },
+		ParryLow = { Under = true },
+	}
+	local ATTACKS = { "Right", "Left", "Overhead", "Under", "Stab" }
+
+	test("directional parrying is on and every guard is a parry with the plain parry's timing", function()
+		expect.eq(P.Parry.Directional, true, "Directional")
+		for guard in STOPS do
+			local cfg = A[guard]
+			expect.truthy(cfg, guard .. " is an action")
+			expect.eq(cfg.kind, "Parry", guard .. " kind")
+			for _, key in { "windup", "release", "recovery" } do
+				expect.eq(cfg[key], A.Parry[key], guard .. " " .. key)
+			end
+		end
+	end)
+
+	test("parryStops matches the guard table for every guard and attack", function()
+		for guard, stops in STOPS do
+			for _, attack in ATTACKS do
+				expect.eq(R.parryStops(guard, attack, P), stops[attack] == true, guard .. " vs " .. attack)
+			end
+		end
+	end)
+
+	test("every attack has a guard that stops it, and one that does not", function()
+		for _, attack in ATTACKS do
+			local right = R.guardsFor(attack, P)
+			expect.truthy(#right >= 1 and right[1] ~= "Parry", attack .. " has a guard")
+			local wrong = 0
+			for guard in STOPS do
+				if not R.parryStops(guard, attack, P) then
+					wrong += 1
+				end
+			end
+			expect.truthy(wrong >= 1, attack .. " can be misread")
+			for _, guard in right do
+				expect.truthy(STOPS[guard][attack], guard .. " stops " .. attack)
+			end
+		end
+	end)
+
+	test("the plain parry and unknown guards stop everything", function()
+		for _, attack in ATTACKS do
+			expect.truthy(R.parryStops("Parry", attack, P), "Parry vs " .. attack)
+			expect.truthy(R.parryStops(nil, attack, P), "nil vs " .. attack)
+		end
+	end)
+
+	test("players may not send the plain parry while guards are directional", function()
+		expect.falsy(R.inputAllowed("Parry", P), "Parry")
+		for guard in STOPS do
+			expect.truthy(R.inputAllowed(guard, P), guard)
+		end
+		expect.truthy(R.inputAllowed("Right", P), "Right")
+		expect.truthy(R.inputAllowed("Feint", P), "Feint")
+	end)
+
+	-- The right guard parries exactly as the plain parry does.
+	test("the right guard parries: attacker stopped, defender drained", function()
+		for guard, stops in STOPS do
+			for attack in stops do
+				local cfg = A[attack]
+				local t = T0 + cfg.windup + 0.1
+				local att, def = duel(attack, guard, t - 0.1)
+				local out = R.resolveHit(att, def, t, true, P)
+				expect.eq(out.kind, "Parried", guard .. " vs " .. attack)
+				expect.falsy(out.wrongGuard, "not a wrong guard")
+				expect.truthy(att.stopped, "attacker stopped")
+				local cost = math.max(0, P.Stamina.Drain[cfg.kind] - P.Stamina.ParryNegation)
+				expect.near(stam(def, t), P.Stamina.Max - cost, "defender stamina")
+			end
+		end
+	end)
+
+	-- The wrong guard is no parry: the hit lands, is flagged, and flinches the guard away.
+	test("the wrong guard is hit, flagged and flinched, in time and aimed or not", function()
+		for guard, stops in STOPS do
+			for _, attack in ATTACKS do
+				if not stops[attack] then
+					local t = T0 + A[attack].windup + 0.1
+					local att, def = duel(attack, guard, t - 0.1)
+					local out = R.resolveHit(att, def, t, true, P)
+					expect.eq(out.kind, "Hit", guard .. " vs " .. attack)
+					expect.eq(out.wrongGuard, true, guard .. " vs " .. attack .. " flagged")
+					expect.truthy(out.flinched, "flinched")
+					expect.falsy(att.stopped, "attacker goes on")
+					expect.truthy(att.hitAny, "attack connected")
+					expect.near(stam(def, t), P.Stamina.Max, "no drain for a failed guard")
+				end
+			end
+		end
+	end)
+
+	-- Not flagged when the parry would have failed anyway (not aimed, or too late).
+	test("a hit is only called a wrong guard when the parry was otherwise good", function()
+		local t = T0 + A.Right.windup + 0.1
+		local att, def = duel("Right", "ParryRight", t - 0.1)
+		expect.falsy(R.resolveHit(att, def, t, false, P).wrongGuard, "not covered")
+		att, def = duel("Right", "ParryRight", T0)
+		local late = T0 + A.Parry.windup + A.Parry.release + P.Parry.LateTolerance + 0.05
+		expect.falsy(R.resolveHit(att, def, math.max(late, T0 + A.Right.windup + 0.01), true, P).wrongGuard, "window over")
+	end)
+
+	-- A riposte keeps the guard it came from: the block still only covers that side.
+	test("the guard held through a riposte still decides what is stopped", function()
+		local t = T0 + A.Right.windup + 0.1
+		local att, def = duel("Right", "ParryLeft", t - 0.1)
+		expect.eq(R.resolveHit(att, def, t, true, P).kind, "Parried", "first parry")
+		expect.eq(R.input(def, "Overhead", t + 0.01, 2, P).kind, "Start", "riposte starts")
+		expect.truthy(def.riposte, "is a riposte")
+		expect.eq(def.parryGuard, "ParryLeft", "guard kept")
+		local second = swinging("Left", t - A.Left.windup)
+		local out = R.resolveHit(second, def, t + 0.03, true, P)
+		expect.eq(out.kind, "Hit", "Left is not stopped by the left guard's window")
+		local third = swinging("Stab", t - A.Stab.windup)
+		local att3, def3 = duel("Right", "ParryLeft", t - 0.1)
+		R.resolveHit(att3, def3, t, true, P)
+		R.input(def3, "Overhead", t + 0.01, 2, P)
+		expect.eq(R.resolveHit(third, def3, t + 0.03, true, P).kind, "Parried", "a stab is still stopped by it")
+	end)
+
+	-- Turning directional parrying off restores the all-round parry for guards too.
+	test("with Directional off every guard stops every attack", function()
+		local was = P.Parry.Directional
+		P.Parry.Directional = false
+		local ok, err = pcall(function()
+			for guard in STOPS do
+				for _, attack in ATTACKS do
+					expect.truthy(R.parryStops(guard, attack, P), guard .. " vs " .. attack)
+				end
+			end
+			expect.truthy(R.inputAllowed("Parry", P), "plain parry allowed")
+			expect.eq(R.guardsFor("Right", P)[1], "Parry", "guardsFor")
+		end)
+		P.Parry.Directional = was
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
 	-- After the window (plus tolerance) the parry no longer blocks.
 	test("hit after the parry window lands", function()
 		local att, def = duel("Right", "Parry", T0)

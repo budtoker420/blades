@@ -463,11 +463,34 @@ function Tests.run()
 	test("defend plans a parry whose window covers the hit", function()
 		local t = traits({ chamberSkill = 0, parrySkill = 1, timingError = 0.1 })
 		for _, roll in { 0, 0.5, 1 } do
-			local plan = B.defend(threat(), t, scripted({ 0.99, 0, roll, roll }), P)
+			-- the last two numbers choose the guard: a correct read, the first that fits
+			local plan = B.defend(threat(), t, scripted({ 0.99, 0, roll, roll, 0, 0 }), P)
 			expect.truthy(plan, "plan")
-			expect.eq(plan.input, "Parry", "input")
+			expect.eq(P.Actions[plan.input] and P.Actions[plan.input].kind, "Parry", "input is a parry")
+			expect.truthy(R.parryStops(plan.input, threat().action, P), plan.input .. " stops the attack")
+			expect.truthy(plan.input ~= "Parry", "a directional guard")
 			local block = P.Actions.Parry.windup + P.Actions.Parry.release + P.Parry.LateTolerance
 			expect.truthy(plan.at <= 10.6 and plan.at + block >= 10.6, "window covers the hit (at " .. plan.at .. ")")
+		end
+	end)
+
+	-- chooseGuard: read >= GuardRead is a misread (a guard that does not stop
+	-- the attack); below it, a guard that does. Checked for every attack.
+	test("chooseGuard reads the attack with chance GuardRead, else misreads", function()
+		local read = P.Dummy.GuardRead
+		expect.truthy(typeof(read) == "number" and read > 0 and read <= 1, "GuardRead in (0, 1]")
+		for action, cfg in P.Actions do
+			if cfg.kind ~= "Parry" then
+				for _, pick in { 0, 0.5, 0.999 } do
+					local good = B.chooseGuard(action, scripted({ read - 0.01, pick }), P)
+					expect.truthy(good ~= "Parry" and R.parryStops(good, action, P), action .. ": " .. good .. " should stop it")
+					if read < 1 then
+						local bad = B.chooseGuard(action, scripted({ read, pick }), P)
+						expect.eq(P.Actions[bad] and P.Actions[bad].kind, "Parry", action .. " misread is still a parry")
+						expect.falsy(R.parryStops(bad, action, P), action .. ": " .. bad .. " should not stop it")
+					end
+				end
+			end
 		end
 	end)
 
