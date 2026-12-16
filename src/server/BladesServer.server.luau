@@ -29,6 +29,7 @@ local DebugBus = require(Blades:WaitForChild("DebugBus")) -- no-op hooks unless 
 local Dismember = require(script.Parent:WaitForChild("BladesDismember"))
 local Armor = require(script.Parent:WaitForChild("BladesArmor"))
 local Ragdoll = require(script.Parent:WaitForChild("BladesRagdoll"))
+local WeaponDrop = require(script.Parent:WaitForChild("BladesWeaponDrop"))
 local Remotes = Blades:WaitForChild("Remotes")
 local ActionRemote = Remotes.Action :: RemoteEvent
 local HitRemote = Remotes.Hit :: RemoteEvent
@@ -45,7 +46,8 @@ type Plan = { at: number, input: string }
 -- a duelling bot's plan: a defence against attack `key`, a riposte, or a
 -- follow-up (feint / morph / combo) on its own attack `seq`
 -- (a "Punish" is retried until `until_` while the bot is not yet free to attack)
-type DuelPlan = { at: number, input: string, kind: string, key: string?, seq: number?, until_: number? }
+-- (a "Follow" feint may carry then_: the attack to throw when its lockout ends)
+type DuelPlan = { at: number, input: string, kind: string, key: string?, seq: number?, until_: number?, then_: string? }
 type Bot = {
 	base: BotBrain.Traits, -- personality from the dummy's name
 	traits: BotBrain.Traits, -- this round's mood of it
@@ -67,6 +69,14 @@ type Bot = {
 	memory: BotBrain.Memory, -- which of its attacks have been landing in this duel
 	openKey: string?, -- the opponent's opening last judged (once each)
 	pressUntil: number, -- closing in to punish an opening
+	mind: BotBrain.Mind, -- intent, set-ups and what it has learned of the opponent
+	event: string?, -- what just happened to it (hurt / landed / stuffed / blocked), for its next intent
+	feintAt: number?, -- its last feint, until the opponent's answer is known
+	forced: string?, -- the attack to throw as soon as it can (after a feint)
+	guard: { key: string?, began: number, checkAt: number }?, -- its last guard, until judged
+	baitAt: number, -- the Bait intent it has already shown its fake in
+	rangeNow: number, -- eased fighting distance...
+	circleNow: number, -- ...and circling speed
 	backoffUntil: number, -- stepping out after being parried
 	aimPhase: number,
 	circleSign: number,
@@ -213,6 +223,7 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 	if Ragdoll.isDown(target) then
 		return -- a body on the ground: the blade passes through, a plain miss
 	end
+	WeaponDrop.note(target) -- the pose its weapon is drawn in, should this blow drop it
 	local hum = alive(target)
 	if not hum then
 		return reject(player, "target dead")
@@ -733,6 +744,8 @@ local function newStats(): { [string]: number }
 		flinched = 0,
 		disarmed = 0,
 		staminaLows = 0,
+		baited = 0,
+		bites = 0,
 		minStamina = Config.Stamina.Max,
 	}
 end
@@ -830,6 +843,10 @@ local function resetBot(model: Model, info: Info, t: number)
 	bot.chainSeq = -1
 	bot.openKey = nil
 	bot.pressUntil = 0
+	bot.event, bot.feintAt, bot.forced, bot.guard = nil, nil, nil, nil
+	bot.mind.script = {}
+	bot.mind.until_ = t -- choose afresh
+	bot.rangeNow, bot.circleNow = bot.traits.range, 0
 	bot.backoffUntil = 0
 	bot.walkSmooth = 1
 end
@@ -930,6 +947,14 @@ local function beginDuel(a: Model, b: Model, player: Player?, level: string?, le
 			memory = {},
 			openKey = nil,
 			pressUntil = 0,
+			mind = BotBrain.newMind(traits.mind or D.Mind, t),
+			event = nil,
+			feintAt = nil,
+			forced = nil,
+			guard = nil,
+			baitAt = -1,
+			rangeNow = traits.range,
+			circleNow = 0,
 			backoffUntil = 0,
 			aimPhase = rng:NextNumber() * 2 * math.pi,
 			circleSign = traits.circleDir,
@@ -1042,7 +1067,16 @@ duelNote = function(attacker: Model, target: Model, kind: string, flag: boolean)
 		return
 	end
 	if kind == "Parried" or kind == "Chambered" then
+		if ab then
+			ab.event = "stuffed"
+			local stuffed = ainfo.rules.action
+			if stuffed then
+				BotBrain.noteStuffed(ab.mind, stuffed) -- stop throwing what they keep stopping
+			end
+		end
 		if tb then
+			tb.event = "blocked"
+			BotBrain.noteParried(tb.mind)
 			tb.stats[if kind == "Parried" then "parries" else "chambers"] += 1
 			if flag then
 				tb.stats.disarmed += 1
@@ -1058,7 +1092,12 @@ duelNote = function(attacker: Model, target: Model, kind: string, flag: boolean)
 		local landed = ainfo.rules.action
 		if landed then
 			BotBrain.remember(ab.memory, landed, true) -- learn what gets through
+			BotBrain.noteLanded(ab.mind, landed)
 		end
+		ab.event = "landed"
+	end
+	if tb then
+		tb.event = "hurt"
 	end
 	if flag and tb then
 		tb.stats.flinched += 1
@@ -1164,6 +1203,19 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	local stamina = Rules.staminaAt(s, t, P)
 	local dist = ((oRoot.Position - root.Position) * Vector3.new(1, 0, 1)).Magnitude
 
+	-- the mind: what it means to do for the next moment (BotBrain "Mind").
+	-- Something happening to it makes it think again at once.
+	local mind = bot.mind
+	if bot.event or t >= mind.until_ then
+		local situation = { stamina = stamina, oppStamina = Rules.staminaAt(os_, t, OP), event = bot.event }
+		bot.event = nil
+		if BotBrain.nextIntent(mind, situation, traits, rng :: any, t) == "Press" then
+			bot.nextAttack = math.min(bot.nextAttack, t + 0.15 + rng:NextNumber() * 0.25) -- pressing starts now
+		end
+	end
+	local stepRange, circleScale, speedScale = BotBrain.footwork(mind, t)
+	local mayAttack, gapScale = BotBrain.attackWindow(mind, dist, traits.range)
+
 	local wasRegen = bot.regen
 	bot.regen = BotBrain.regenMode(bot.regen, stamina, traits)
 	if bot.regen and not wasRegen then
@@ -1197,7 +1249,9 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 				stamina = stamina,
 			}, traits, rng :: any, P)
 			if plan then
-				table.insert(bot.plans, { at = plan.at, input = plan.input, kind = plan.kind, key = key })
+				-- a bot that feints have drawn raises its guard later
+				local late = if plan.kind == "Parry" then BotBrain.parryDelay(mind) else 0
+				table.insert(bot.plans, { at = plan.at + late, input = plan.input, kind = plan.kind, key = key })
 			end
 			-- footwork: also step out of reach until the blade has passed
 			if traits.dodge and rng:NextNumber() < traits.dodge then
@@ -1220,10 +1274,26 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	local open = openingKey(os_, t, OP)
 	if open ~= bot.openKey then
 		bot.openKey = open
+		if open and string.sub(open, 1, 1) == "P" and bot.feintAt and t - bot.feintAt < 0.6 then
+			BotBrain.noteFeint(mind, true) -- they raised a guard at the feint: they bite
+			bot.feintAt = nil
+			bot.stats.bites += 1
+		end
 		if open and traits.punish and rng:NextNumber() < traits.punish and not bot.regen then
 			local seeIn = bot.watchReact * 0.6
 			table.insert(bot.plans, { at = t + seeIn, input = "", kind = "Punish", until_ = t + seeIn + 0.45 })
 			bot.pressUntil = t + 1.1
+		end
+	end
+
+	-- its last guard, once its window has closed: if it caught nothing and the
+	-- attack it answered is no longer coming, a feint drew it
+	local guard = bot.guard
+	if guard and t >= guard.checkAt then
+		bot.guard = nil
+		if s.parrySuccessAt < guard.began and key ~= guard.key then
+			BotBrain.noteBaited(mind)
+			bot.stats.baited += 1
 		end
 	end
 
@@ -1242,6 +1312,10 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 				if r.kind ~= "Ignored" then
 					local stat = if plan.kind == "Parry" then "parryTries" else "chamberTries"
 					bot.stats[stat] += 1
+					if plan.kind == "Parry" then
+						local parry = P.Actions.Parry
+						bot.guard = { key = plan.key, began = t, checkAt = t + parry.windup + parry.release + P.Parry.LateTolerance }
+					end
 				end
 			end
 		elseif plan.kind == "Punish" then
@@ -1249,12 +1323,13 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 			if not s.action and t >= s.lockUntil and dist <= traits.range + 2 and stamina > 15 then
 				local action = if rng:NextNumber() < 0.6
 					then "Stab"
-					else (BotBrain.chooseAttack(traits, rng :: any, true, stamina, P, bot.memory))
+					else BotBrain.pickDirection(mind, traits, rng :: any, bot.memory)
 				local r = act(model, info, action, t)
 				if r.kind == "Start" then
 					bot.stats.attacks += 1
 					bot.stats.punishes += 1
 					BotBrain.remember(bot.memory, action, false)
+					BotBrain.noteAttack(mind, action)
 				end
 			elseif plan.until_ and t < plan.until_ then
 				-- not free or not close enough yet: look again next frame
@@ -1262,11 +1337,12 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 			end
 		elseif plan.kind == "Riposte" then
 			if dist <= traits.range + 1.5 then
-				local action = BotBrain.chooseAttack(traits, rng :: any, true, stamina, P, bot.memory)
+				local action = BotBrain.pickDirection(mind, traits, rng :: any, bot.memory)
 				local r = act(model, info, action, t)
 				if r.kind == "Start" then
 					bot.stats.attacks += 1
 					BotBrain.remember(bot.memory, action, false)
+					BotBrain.noteAttack(mind, action)
 					if s.riposte then
 						bot.stats.ripostes += 1
 					end
@@ -1278,6 +1354,18 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 				bot.stats.feints += 1
 				bot.idleFrom = t
 				bot.nextAttack = t + P.Feint.Lockout + 0.02 + rng:NextNumber() * 0.25
+				BotBrain.noteFeint(mind, false)
+				bot.feintAt = t
+				if bot.openKey and string.sub(bot.openKey, 1, 1) == "P" then
+					BotBrain.noteFeint(mind, true) -- their guard was already up for it
+					bot.feintAt = nil
+					bot.stats.bites += 1
+				end
+				if plan.then_ then
+					-- the fake was the point: the real attack follows at once
+					bot.forced = plan.then_
+					bot.nextAttack = t + P.Feint.Lockout + 0.03
+				end
 			elseif r.kind == "Morph" then
 				bot.stats.morphs += 1
 				BotBrain.remember(bot.memory, plan.input, false)
@@ -1303,7 +1391,27 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		bot.idleFrom = nil
 	elseif not bot.idleFrom then
 		bot.idleFrom = t
-		bot.nextAttack = math.max(bot.nextAttack, t + BotBrain.attackGap(traits, rng :: any))
+		bot.nextAttack = math.max(bot.nextAttack, t + BotBrain.attackGap(traits, rng :: any) * math.min(gapScale, 1.6))
+	end
+
+	-- a bait: step in, show an attack and pull it, to draw a swing or a guard
+	if
+		mind.intent == "Bait"
+		and bot.baitAt ~= mind.since
+		and not s.action
+		and t >= s.lockUntil
+		and not bot.regen
+		and stamina > 40
+		and dist <= traits.range + 1.2
+		and not hasDefence(bot)
+	then
+		bot.baitAt = mind.since
+		local action = BotBrain.pickDirection(mind, traits, rng :: any, bot.memory)
+		if act(model, info, action, t).kind == "Start" then
+			bot.stats.attacks += 1
+			local at = s.start + P.Actions[action].windup * (0.45 + rng:NextNumber() * 0.2)
+			table.insert(bot.plans, { at = at, input = "Feint", kind = "Follow", seq = s.seq })
+		end
 	end
 	-- a winded opponent gets no rest from a bot that punishes
 	local pressing = (traits.punish or 0) >= 0.5
@@ -1315,14 +1423,20 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		and (t >= bot.nextAttack or pressing)
 		and t >= s.lockUntil
 		and not bot.regen
-		and dist <= traits.range + 0.8
+		and (mayAttack or (bot.forced ~= nil and dist <= traits.range + 1.6))
 		and not hasDefence(bot)
 	then
-		local action, follow = BotBrain.chooseAttack(traits, rng :: any, false, stamina, P, bot.memory)
-		local r = act(model, info, action, t)
+		-- the attack a feint was setting up, or the mind's next choice
+		local action, follow = bot.forced, nil :: BotBrain.Follow?
+		bot.forced = nil
+		if not action then
+			action, follow = BotBrain.planAttack(mind, traits, rng :: any, false, stamina, P, bot.memory)
+		end
+		local r = act(model, info, action :: string, t)
 		if r.kind == "Start" then
 			bot.stats.attacks += 1
-			BotBrain.remember(bot.memory, action, false)
+			BotBrain.remember(bot.memory, action :: string, false)
+			BotBrain.noteAttack(mind, action :: string)
 			if follow then
 				if follow.combo and rng:NextNumber() < D.ComboFollow then
 					-- open a named combo rather than any second attack
@@ -1332,7 +1446,7 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 				local at = if follow.combo
 					then s.start + cfg.windup + cfg.release * 0.5
 					else s.start + cfg.windup * (follow.frac or 0.5)
-				table.insert(bot.plans, { at = at, input = follow.input, kind = "Follow", seq = s.seq })
+				table.insert(bot.plans, { at = at, input = follow.input, kind = "Follow", seq = s.seq, then_ = follow.then_ })
 			end
 		else
 			bot.nextAttack = t + 0.2
@@ -1353,7 +1467,12 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		bot.circleSign = -bot.circleSign
 		bot.circleFlipAt = t + 2 + rng:NextNumber() * 4
 	end
-	local circle = if bot.regen or dist <= traits.range + 1 then traits.circleSpeed * bot.circleSign else 0
+	-- the intent's distance and circling, eased so the bot shifts its weight
+	-- rather than snapping between them
+	local ease = 1 - math.exp(-stepDt / 0.22)
+	bot.rangeNow += (traits.range + stepRange - bot.rangeNow) * ease
+	bot.circleNow += (traits.circleSpeed * circleScale - bot.circleNow) * ease
+	local circle = if bot.regen then traits.circleSpeed * bot.circleSign else bot.circleNow
 	-- walk speed follows a player's movement rules where CombatRules has them
 	-- (moveStep: attack phases, parried / hit slows, backpedal, lunge);
 	-- otherwise steer slows the bot down by its own phase
@@ -1367,8 +1486,8 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 			then BotBrain.SafeRange
 			elseif t < bot.pressUntil then traits.range - 0.5
 			elseif t < bot.backoffUntil then traits.range + 2.4
-			else traits.range,
-		speed = traits.moveSpeed,
+			else bot.rangeNow,
+		speed = traits.moveSpeed * speedScale,
 		circle = circle,
 		phase = if moveStep then nil else (Rules.phaseOf(s, t, P)),
 	})

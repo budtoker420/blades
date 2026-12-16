@@ -646,6 +646,282 @@ function Tests.run()
 		expect.eq(follow, nil, "0.99: no follow-up")
 	end)
 
+	-- Mind (intents, footwork, switch-ups, set-ups, reading the opponent) -------------------
+
+	local function situation(over)
+		local s = { stamina = 100, oppStamina = 100, event = nil }
+		for k, v in over or {} do
+			s[k] = v
+		end
+		return s
+	end
+	local INTENTS = { "Stalk", "Press", "Flank", "Bait", "Reset" }
+
+	test("intents are well formed; levels think more as they get harder", function()
+		for _, name in INTENTS do
+			local I = B.Intents[name]
+			expect.truthy(I, name .. " exists")
+			expect.truthy(I.time[1] > 0.3 and I.time[2] >= I.time[1] and I.time[2] <= 3, name .. " lasts a moment, not for ever")
+			expect.truthy(I.speed > 0 and I.speed <= 1, name .. " speed scale")
+		end
+		expect.truthy(B.Intents.Press.range < B.Intents.Stalk.range, "pressing stands closer than stalking")
+		expect.truthy(B.Intents.Reset.range > B.Intents.Stalk.range, "a reset stands furthest")
+		expect.truthy(B.Intents.Flank.circle > B.Intents.Stalk.circle, "a flank circles fastest")
+		local prev
+		for _, name in P.Dummy.LevelOrder do
+			local m = P.Dummy.Levels[name].Mind
+			expect.truthy(m >= 0 and m <= 1, name .. " Mind in 0..1")
+			expect.truthy(not prev or m > prev, name .. " thinks more than the level before")
+			prev = m
+			expect.eq(B.skilled(B.personality(1), P.Dummy.Levels[name]).mind, m, name .. " mind on the traits")
+		end
+		expect.truthy(P.Dummy.Mind >= 0 and P.Dummy.Mind <= 1, "Dummy.Mind")
+		expect.eq(B.newMind(nil).level, 0.5, "no level: one half")
+		expect.eq(B.newMind(7).level, 1, "clamped")
+	end)
+
+	-- What just happened decides what the bot wants next.
+	test("the situation bends what the bot wants to do next", function()
+		local t = traits({ tempo = 0.8 })
+		local function w(over, intent)
+			local m = B.newMind(1)
+			m.intent = intent or "Flank"
+			return B.intentWeights(m, situation(over), t)
+		end
+		local calm = w()
+		local hurt = w({ event = "hurt" })
+		expect.truthy(hurt.Reset > hurt.Press and hurt.Reset > hurt.Stalk, "hurt: get out first")
+		expect.truthy(hurt.Reset > calm.Reset * 5, "hurt: far more than when calm")
+		local landed = w({ event = "landed" })
+		expect.truthy(landed.Press > landed.Stalk and landed.Press > landed.Reset, "landed: keep going")
+		local stuffed = w({ event = "stuffed" })
+		expect.truthy(stuffed.Press < calm.Press and stuffed.Flank > calm.Flank and stuffed.Bait > calm.Bait, "parried: try another way in")
+		local blocked = w({ event = "blocked" })
+		expect.truthy(blocked.Press > calm.Press * 2, "parried theirs: go")
+		local winded = w({ oppStamina = 20 })
+		expect.truthy(winded.Press > calm.Press * 2, "they are winded: no rest for them")
+		local tired = w({ stamina = 20 })
+		expect.truthy(tired.Press < tired.Stalk and tired.Bait < calm.Bait, "tired: hang back")
+		-- not the same intent twice running, unless it is working
+		expect.near(w(nil, "Stalk").Stalk, calm.Stalk * 0.35, "repeat is damped")
+		expect.near(w({ event = "landed" }, "Press").Press, landed.Press, "but not a press that just landed")
+		-- a mind that plays the opponent baits more
+		local dull = B.intentWeights(B.newMind(0), situation(), t)
+		expect.truthy(calm.Bait > dull.Bait, "level raises baiting")
+	end)
+
+	test("nextIntent starts the chosen intent for a time within its bounds", function()
+		for _, pick in { 0, 0.3, 0.6, 0.85, 0.999 } do
+			for _, span in { 0, 1 } do
+				local m = B.newMind(1, 50)
+				m.intent = "Reset"
+				local name = B.nextIntent(m, situation(), traits({}), scripted({ pick, span, 0.9 }), 50)
+				local I = B.Intents[name]
+				expect.truthy(I, "an intent: " .. tostring(name))
+				expect.eq(m.intent, name, "set on the mind")
+				expect.eq(m.since, 50, "since")
+				expect.near(m.until_, 50 + (if span == 0 then I.time[1] else I.time[2]), name .. " duration")
+				expect.eq(m.side, 1, "0.9: keeps its side")
+			end
+		end
+		local m = B.newMind(1, 0)
+		B.nextIntent(m, situation(), traits({}), scripted({ 0, 0, 0.1 }), 0)
+		expect.eq(m.intent, "Stalk", "roll 0: the first intent")
+		expect.eq(m.side, -1, "0.1: changes side")
+		-- every intent can come up
+		local seen = {}
+		for i = 0, 199 do
+			local mm = B.newMind(1, 0)
+			seen[B.nextIntent(mm, situation(), traits({}), scripted({ i / 200, 0.5, 0.9 }), 0)] = true
+		end
+		for _, name in INTENTS do
+			expect.truthy(seen[name], name .. " is reachable")
+		end
+	end)
+
+	test("footwork: each intent has its distance; a bait steps in, then out", function()
+		for _, name in INTENTS do
+			local m = B.newMind(1, 10)
+			m.intent, m.since, m.until_, m.side = name, 10, 12, -1
+			local I = B.Intents[name]
+			for i = 0, 40 do
+				local t = 10 + i * 0.05
+				local range, circle, speed = B.footwork(m, t)
+				local want = I.range
+				if name == "Bait" and (t - 10) / 2 < B.BaitIn then
+					want = 0.1
+				end
+				expect.truthy(math.abs(range - want) <= 0.3 + 1e-9, name .. " distance within its sway at " .. t)
+				expect.near(circle, -I.circle, name .. " circles its side")
+				expect.eq(speed, I.speed, name .. " speed")
+			end
+			if name ~= "Bait" then
+				-- the sway is smooth: no jump from one frame to the next
+				for i = 0, 120 do
+					local a = B.footwork(m, 10 + i / 60)
+					local b = B.footwork(m, 10 + (i + 1) / 60)
+					expect.truthy(math.abs(a - b) < 0.05, name .. " steps smoothly")
+				end
+			end
+		end
+		local m = B.newMind(1, 0)
+		m.intent, m.since, m.until_ = "Bait", 0, 1
+		local early, late = B.footwork(m, 0.2), B.footwork(m, 0.8)
+		expect.truthy(early < 0.5 and late > 1.5, "in close early, out late")
+	end)
+
+	test("attackWindow: a press attacks from further out; a bait or reset throws nothing real", function()
+		local function may(intent, dist)
+			local m = B.newMind(1)
+			m.intent = intent
+			return (B.attackWindow(m, dist, 4.5))
+		end
+		expect.truthy(may("Press", 4.5 + 1.5), "press: from 1.5 outside its distance")
+		expect.falsy(may("Press", 4.5 + 1.7), "press: not from 1.7")
+		expect.truthy(may("Stalk", 4.5 + 0.5), "stalk: only when close")
+		expect.falsy(may("Stalk", 4.5 + 0.8), "stalk: not from further")
+		expect.falsy(may("Bait", 0), "bait")
+		expect.falsy(may("Reset", 0), "reset")
+		local m = B.newMind(1)
+		m.intent = "Press"
+		local _, pressGap = B.attackWindow(m, 0, 4.5)
+		m.intent = "Stalk"
+		local _, stalkGap = B.attackWindow(m, 0, 4.5)
+		expect.truthy(pressGap < 1 and stalkGap > 1, "a press attacks sooner, a stalk later")
+	end)
+
+	-- Switch-ups. Formula from the contract: base share, x1.6 favourite,
+	-- / (1 + 1.5 x stuffed x level), x (1 - 0.6 level) for a repeat and x0.2
+	-- for a third, and x (1 + level) for the other side of one just parried.
+	test("attackWeights: stops repeating itself and what keeps getting parried", function()
+		local t = traits({ stab = 0.2, favourite = "Under" })
+		local base = (1 - 0.2) / 4
+		local m = B.newMind(1)
+		local w = B.attackWeights(m, t, nil)
+		expect.near(w.Stab, 0.2, "stab share")
+		expect.near(w.Right, base, "a strike's share")
+		expect.near(w.Under, base * 1.6, "favourite")
+		B.noteAttack(m, "Right")
+		expect.near(B.attackWeights(m, t, nil).Right, base * 0.4, "a repeat is less likely")
+		B.noteAttack(m, "Right")
+		expect.near(B.attackWeights(m, t, nil).Right, base * 0.2, "a third in a row hardly at all")
+		expect.near(B.attackWeights(m, t, nil).Left, base, "the others are untouched")
+		-- parried: avoid it, and favour the other side
+		m = B.newMind(1)
+		B.noteAttack(m, "Right")
+		B.noteStuffed(m, "Right")
+		w = B.attackWeights(m, t, nil)
+		expect.near(w.Right, base / 2.5 * 0.4, "parried and a repeat")
+		expect.near(w.Left, base * 2, "the other side is favoured")
+		expect.near(w.Overhead, base, "the rest untouched")
+		B.noteLanded(m, "Right")
+		expect.near(m.stuffed.Right, 0.5, "landing it eases the grudge")
+		-- a bot with no mind keeps its plain leanings
+		local dull = B.newMind(0)
+		B.noteAttack(dull, "Right")
+		B.noteStuffed(dull, "Right")
+		expect.near(B.attackWeights(dull, t, nil).Right, base, "level 0: unchanged")
+		-- old grudges fade, and only the latest attacks are kept
+		m = B.newMind(1)
+		B.noteStuffed(m, "Left")
+		for _ = 1, 6 do
+			B.noteAttack(m, "Stab")
+		end
+		expect.near(m.stuffed.Left, 0.85 ^ 6, "decays with each attack thrown")
+		expect.eq(#m.last, 4, "keeps the latest four")
+		expect.eq(B.otherSide("Right", t), "Left", "other side of Right")
+		expect.eq(B.otherSide("Overhead", t), "Under", "other side of Overhead")
+		expect.eq(B.otherSide("Stab", t), "Under", "after a stab: the favourite")
+	end)
+
+	-- The set-up: show an attack twice, fake the third and come from the other side.
+	test("planAttack runs a set-up: the same attack twice, then a feint with the other side to follow", function()
+		local t = traits({ stab = 0, favourite = "Left", feint = 0.2, morph = 0.1, combo = 0.2 })
+		local m = B.newMind(1)
+		-- draws: direction roulette, then the roll (below 0.22 x level: a set-up)
+		local first, follow1 = B.planAttack(m, t, scripted({ 0.01, 0.1 }), false, 100, P, nil)
+		expect.eq(first, "Right", "roll 0.01: the first attack in order")
+		expect.eq(follow1, nil, "shown plain")
+		expect.eq(#m.script, 2, "two more steps planned")
+		local second, follow2 = B.planAttack(m, t, scripted({ 0.99 }), false, 100, P, nil)
+		expect.eq(second, "Right", "the same again")
+		expect.eq(follow2, nil, "plain again")
+		local third, follow3 = B.planAttack(m, t, scripted({ 0.5 }), false, 100, P, nil)
+		expect.eq(third, "Right", "and a third time...")
+		expect.truthy(follow3 and follow3.input == "Feint", "...faked")
+		expect.eq(follow3.then_, "Left", "with the other side to follow")
+		expect.truthy(follow3.frac >= 0.5 and follow3.frac <= 0.72, "pulled late enough to be believed")
+		expect.eq(#m.script, 0, "set-up done")
+		-- no set-up without the stamina for it, on a riposte, or without a mind
+		m = B.newMind(1)
+		B.planAttack(m, t, scripted({ 0.01, 0.1 }), false, 25, P, nil)
+		expect.eq(#m.script, 0, "too tired to set anything up")
+		m = B.newMind(1)
+		local _, onRiposte = B.planAttack(m, t, scripted({ 0.01, 0.1 }), true, 100, P, nil)
+		expect.eq(onRiposte, nil, "a riposte is thrown straight")
+		expect.eq(#m.script, 0, "and starts nothing")
+		m = B.newMind(0)
+		B.planAttack(m, t, scripted({ 0.01, 0.1 }), false, 100, P, nil)
+		expect.eq(#m.script, 0, "level 0 never sets up")
+		-- a riposte does not consume a set-up in progress
+		m = B.newMind(1)
+		B.planAttack(m, t, scripted({ 0.01, 0.1 }), false, 100, P, nil)
+		B.planAttack(m, t, scripted({ 0.5 }), true, 100, P, nil)
+		expect.eq(#m.script, 2, "kept for later")
+		-- a plain feint is sometimes followed at once from the other side
+		m = B.newMind(1)
+		local a, f = B.planAttack(m, t, scripted({ 0.01, 0.25, 0.5, 0.1 }), false, 100, P, nil)
+		expect.truthy(f and f.input == "Feint", "roll just past the set-up band: a feint")
+		expect.eq(f.then_, B.otherSide(a, t), "0.1 < 0.6: followed from the other side")
+		m = B.newMind(1)
+		_, f = B.planAttack(m, t, scripted({ 0.01, 0.25, 0.5, 0.9 }), false, 100, P, nil)
+		expect.eq(f.then_, nil, "0.9: a feint and nothing more")
+	end)
+
+	-- Reading the opponent: (bites + 1) / (feints + 2), one half before any data,
+	-- bends the feint rate from x0.5 to x2, by as much as the bot has a mind.
+	test("feintRate follows how the opponent takes feints", function()
+		local t = traits({ feint = 0.2 })
+		local m = B.newMind(1)
+		expect.near(B.feintRate(m, t), 0.2 * 1.25, "nothing known: bite rate one half")
+		for _ = 1, 6 do
+			B.noteFeint(m, false)
+		end
+		expect.near(B.feintRate(m, t), 0.2 * (0.5 + 1.5 * 1 / 8), "six feints, none bitten")
+		for _ = 1, 6 do
+			B.noteFeint(m, true)
+		end
+		expect.near(B.feintRate(m, t), 0.2 * (0.5 + 1.5 * 7 / 8), "all six bitten")
+		expect.near(B.feintRate(B.newMind(0), t), 0.2, "no mind: its own rate")
+		expect.truthy(B.feintRate(m, traits({ feint = 0.5 })) <= 0.6, "never most of its attacks")
+		-- old habits are forgotten: counts halve past twelve
+		m = B.newMind(1)
+		for _ = 1, 13 do
+			B.noteFeint(m, false)
+		end
+		expect.near(m.feints, 6.5, "halved")
+	end)
+
+	test("parryDelay: a baited bot guards later, up to a limit, and calms down", function()
+		local m = B.newMind(1)
+		expect.eq(B.parryDelay(m), 0, "never baited")
+		B.noteBaited(m)
+		expect.near(B.parryDelay(m), 0.04, "once")
+		B.noteBaited(m)
+		B.noteBaited(m)
+		B.noteBaited(m)
+		expect.near(B.parryDelay(m), 0.11, "capped")
+		expect.eq(m.baited, 3, "the grudge is capped too")
+		-- the latest guard still covers the blow: the window is longer than the lead plus the delay
+		local window = P.Actions.Parry.windup + P.Actions.Parry.release + P.Parry.LateTolerance
+		expect.truthy(B.parryLead(P) - 0.11 > 0 and B.parryLead(P) + 0.11 < window, "a late guard is still in time")
+		B.noteParried(m)
+		expect.near(m.baited, 2.5, "a good parry eases it")
+		local half = B.newMind(0.5)
+		B.noteBaited(half)
+		expect.near(B.parryDelay(half), 0.02, "scaled by the mind")
+	end)
+
 	-- A failed roll means no defence at all.
 	test("defend sometimes does nothing", function()
 		local t = traits({ chamberSkill = 0.1, parrySkill = 0.6 })

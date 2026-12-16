@@ -149,6 +149,11 @@ Config.Ragdoll = {
 	Push = 8, -- studs/s away from the blow
 	Lift = 3, -- studs/s upward
 	Topple = 3, -- rad/s tipping the body over away from the blow
+	-- the weapon falls out of the hands as a loose copy (BladesWeaponDrop)
+	WeaponPush = 4, -- studs/s away from the blow
+	WeaponLift = 5, -- studs/s upward, when there was a blow
+	WeaponSpin = 6, -- rad/s tumble
+	WeaponLifetime = 20, -- seconds a dead player's weapon lies at most (the respawn takes it sooner)
 }
 
 Config.Flinch = {
@@ -256,15 +261,19 @@ Config.Dummy = {
 	-- guard. Punish: chance it attacks at once when the opponent cannot defend
 	-- (a parry that caught nothing, a missed swing, disarmed). Adapt: how much
 	-- it favours the attacks that have been landing in this duel. Dodge: chance
-	-- it also steps out of reach of an attack it has seen coming.
+	-- it also steps out of reach of an attack it has seen coming. Mind: how
+	-- much it plays the opponent (BotBrain "Mind": switching sides when
+	-- parried, set-ups, feinting more at one who bites, guarding later once
+	-- baited); a bot without a level has Dummy.Mind.
 	Levels = {
-		Easy = { Reaction = 1.4, Timing = 1.5, Tempo = 1.4, Tricks = 0.6, Parry = 0.6, Riposte = 0.4, GuardRead = 0.6, Punish = 0, Adapt = 0, Dodge = 0 },
-		Normal = { Reaction = 1, Timing = 1, Tempo = 1, Tricks = 1, Parry = 0.85, GuardRead = 0.85, Punish = 0.35, Adapt = 0.3, Dodge = 0.1 },
-		Hard = { Reaction = 0.75, Timing = 0.6, Tempo = 0.75, Tricks = 1.3, Parry = 0.93, Riposte = 0.85, GuardRead = 0.95, Punish = 0.75, Adapt = 0.7, Dodge = 0.3 },
-		Brutal = { Reaction = 0.55, Timing = 0.35, Tempo = 0.55, Tricks = 1.5, Parry = 0.98, Riposte = 0.97, GuardRead = 0.99, Punish = 0.95, Adapt = 1, Dodge = 0.5 },
+		Easy = { Reaction = 1.4, Timing = 1.5, Tempo = 1.4, Tricks = 0.6, Parry = 0.6, Riposte = 0.4, GuardRead = 0.6, Punish = 0, Adapt = 0, Dodge = 0, Mind = 0.15 },
+		Normal = { Reaction = 1, Timing = 1, Tempo = 1, Tricks = 1, Parry = 0.85, GuardRead = 0.85, Punish = 0.35, Adapt = 0.3, Dodge = 0.1, Mind = 0.5 },
+		Hard = { Reaction = 0.75, Timing = 0.6, Tempo = 0.75, Tricks = 1.3, Parry = 0.93, Riposte = 0.85, GuardRead = 0.95, Punish = 0.75, Adapt = 0.7, Dodge = 0.3, Mind = 0.8 },
+		Brutal = { Reaction = 0.55, Timing = 0.35, Tempo = 0.55, Tricks = 1.5, Parry = 0.98, Riposte = 0.97, GuardRead = 0.99, Punish = 0.95, Adapt = 1, Dodge = 0.5, Mind = 1 },
 	},
 	LevelOrder = { "Easy", "Normal", "Hard", "Brutal" },
 	ChallengeLevel = "Hard", -- a bot that duels a player, unless told otherwise
+	Mind = 0.5,
 	TurnRate = 120, -- degrees per second when FaceTarget is on
 	SightRange = 14,
 }

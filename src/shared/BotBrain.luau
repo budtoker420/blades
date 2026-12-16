@@ -57,6 +57,7 @@ export type Traits = {
 	punish: number?, -- chance to attack at once into an opening
 	adapt: number?, -- how much it favours the attacks that have been landing
 	dodge: number?, -- chance to also step out of reach of a noticed attack
+	mind: number?, -- 0 to 1: how much it plays the opponent (Mind); else Dummy.Mind
 }
 
 -- What a bot has learned in this duel: per attack, how often it threw it and
@@ -172,6 +173,7 @@ function BotBrain.skilled(traits: Traits, level: any): Traits
 	t.punish = level.Punish
 	t.adapt = level.Adapt
 	t.dodge = level.Dodge
+	t.mind = level.Mind
 	t.chamberSkill = math.max(0, math.min(t.chamberSkill, (t.parryCap or 0.85) + 0.1 - t.parrySkill))
 	local follow = t.feint + t.morph + t.combo
 	if follow > 0.95 then
@@ -430,7 +432,8 @@ function BotBrain.keepPlan(planKey: string?, currentKey: string?, changedAt: num
 	return t - changedAt < reaction
 end
 
-export type Follow = { input: string, frac: number?, combo: boolean? }
+-- then_: after a feint, the attack to throw the moment its lockout ends
+export type Follow = { input: string, frac: number?, combo: boolean?, then_: string? }
 
 local function otherKind(action: string, rng: Rng): string
 	if action == "Stab" then
@@ -550,6 +553,295 @@ function BotBrain.comboNext(history: { string }, rng: Rng, P: any): string?
 		return nil
 	end
 	return best[math.min(#best, math.floor(rng:NextNumber() * #best) + 1)]
+end
+
+-- Mind ---------------------------------------------------------------------------------
+-- What makes a bot fight a person rather than a clock. Three things:
+--   * an intent it moves by for a second or two (stalk outside reach, press
+--     in, flank, bait a swing by stepping in and out, reset after an
+--     exchange), chosen from the situation, so its feet say what it wants;
+--   * the attacks it picks: it stops repeating what keeps getting parried,
+--     shows an attack twice to then fake it and come from the other side,
+--     and follows a feint with a quick attack elsewhere;
+--   * what it has learned of the opponent: it feints more at one who bites
+--     and less at one who does not, and parries later once feints have
+--     drawn its guard.
+-- `level` (0 to 1, Traits.mind) scales the second and third; the footwork is
+-- everyone's. All of it is plain data and pure functions, driven by the server.
+
+export type ScriptStep = { action: string, feint: boolean?, then_: string? }
+export type Mind = {
+	level: number,
+	intent: string,
+	since: number, -- when the intent began...
+	until_: number, -- ...and when it runs out
+	side: number, -- +1 / -1: the way it circles for this intent
+	script: { ScriptStep }, -- a set-up in progress: the attacks it means to throw next
+	last: { string }, -- its latest attacks, newest last
+	stuffed: { [string]: number }, -- per attack: how much it has been parried lately
+	feints: number, -- feints thrown...
+	bites: number, -- ...and those the opponent raised a guard at
+	baited: number, -- how sorely the opponent's feints have drawn its own guard
+}
+
+-- range: studs added to the bot's fighting distance; circle / speed: scale of
+-- its sideways and its walking speed; gap: scale of the pause between its
+-- attacks; reach: how far outside its distance it will still start an attack
+-- (it closes the rest during the windup); time: how long the intent lasts.
+BotBrain.Intents = {
+	Stalk = { range = 1.3, circle = 0.6, speed = 0.7, gap = 1.5, reach = 0.6, time = { 0.9, 1.8 } },
+	Press = { range = -0.3, circle = 0.35, speed = 1.0, gap = 0.45, reach = 1.6, time = { 1.3, 2.4 } },
+	Flank = { range = 0.5, circle = 1.9, speed = 1.0, gap = 0.9, reach = 1.0, time = { 0.9, 1.6 } },
+	-- steps in to draw a swing or a guard, then out again; throws nothing real
+	Bait = { range = 1.9, circle = 0.3, speed = 1.0, gap = 99, reach = -99, time = { 1.0, 1.4 } },
+	Reset = { range = 2.3, circle = 0.8, speed = 1.0, gap = 99, reach = -99, time = { 0.6, 1.1 } },
+}
+BotBrain.BaitIn = 0.45 -- share of a Bait spent stepping in
+local INTENT_ORDER = { "Stalk", "Press", "Flank", "Bait", "Reset" }
+local ATTACKS = { "Right", "Left", "Overhead", "Under", "Stab" }
+local OPPOSITE = { Right = "Left", Left = "Right", Overhead = "Under", Under = "Overhead" }
+
+function BotBrain.newMind(level: number?, t: number?): Mind
+	return {
+		level = math.clamp(level or 0.5, 0, 1),
+		intent = "Stalk",
+		since = t or 0,
+		until_ = t or 0,
+		side = 1,
+		script = {},
+		last = {},
+		stuffed = {},
+		feints = 0,
+		bites = 0,
+		baited = 0,
+	}
+end
+
+-- event: what just happened to the bot, if anything: "hurt" (took a hit),
+-- "landed" (its hit landed), "stuffed" (its attack was parried), "blocked"
+-- (it parried theirs).
+export type Situation = { stamina: number, oppStamina: number, event: string? }
+
+-- How much the bot wants each intent now.
+function BotBrain.intentWeights(mind: Mind, s: Situation, traits: Traits): { [string]: number }
+	local w = { Stalk = 1.0, Press = 1.0, Flank = 0.6, Bait = 0.2 + 0.6 * mind.level, Reset = 0.2 }
+	-- a quick-tempered bot presses more
+	w.Press *= math.clamp(0.8 / math.max(traits.tempo, 0.2), 0.6, 2.2)
+	if s.event == "hurt" then
+		w.Reset *= 6
+		w.Press *= 0.5
+	elseif s.event == "landed" then
+		w.Press *= 3
+	elseif s.event == "stuffed" then
+		w.Reset *= 2.5
+		w.Flank *= 1.6
+		w.Bait *= 1.6
+		w.Press *= 0.5
+	elseif s.event == "blocked" then
+		w.Press *= 2.5
+	end
+	if s.oppStamina < 30 then
+		w.Press *= 2.5 -- they are winded: no rest for them
+	end
+	if s.stamina < 35 then
+		w.Stalk *= 2
+		w.Reset *= 2
+		w.Press *= 0.4
+		w.Bait *= 0.3
+	end
+	-- not the same thing twice running, unless it is working
+	if s.event ~= "landed" then
+		w[mind.intent] *= 0.35
+	end
+	return w
+end
+
+local function roulette(order: { string }, weights: { [string]: number }, rng: Rng): string
+	local total = 0
+	for _, name in order do
+		total += math.max(weights[name] or 0, 0)
+	end
+	local r = rng:NextNumber() * total
+	for _, name in order do
+		r -= math.max(weights[name] or 0, 0)
+		if r < 0 then
+			return name
+		end
+	end
+	return order[#order]
+end
+
+-- Chooses the bot's next intent and starts it at t.
+function BotBrain.nextIntent(mind: Mind, s: Situation, traits: Traits, rng: Rng, t: number): string
+	local name = roulette(INTENT_ORDER, BotBrain.intentWeights(mind, s, traits), rng)
+	local span = BotBrain.Intents[name].time
+	mind.intent = name
+	mind.since = t
+	mind.until_ = t + lerp(span[1], span[2], rng:NextNumber())
+	if rng:NextNumber() < 0.45 then
+		mind.side = -mind.side
+	end
+	return name
+end
+
+-- The bot's feet at t: studs to add to its fighting distance, its signed
+-- circling scale and its walking-speed scale. A Bait steps in close for its
+-- first BaitIn, then out; a small sway rides on every intent so a bot that
+-- holds its ground still looks alive.
+function BotBrain.footwork(mind: Mind, t: number): (number, number, number)
+	local I = BotBrain.Intents[mind.intent] or BotBrain.Intents.Stalk
+	local range = I.range
+	if mind.intent == "Bait" then
+		local span = math.max(mind.until_ - mind.since, 1e-3)
+		if (t - mind.since) / span < BotBrain.BaitIn then
+			range = 0.1
+		end
+	end
+	local sway = if mind.intent == "Stalk" or mind.intent == "Flank" then 0.3 else 0.12
+	range += sway * math.sin(t * 6.9 + mind.side * 1.3)
+	return range, I.circle * mind.side, I.speed
+end
+
+-- Whether the intent lets the bot start an attack from `dist` when its
+-- fighting distance is `range`, and the scale of its pause between attacks.
+function BotBrain.attackWindow(mind: Mind, dist: number, range: number): (boolean, number)
+	local I = BotBrain.Intents[mind.intent] or BotBrain.Intents.Stalk
+	return dist <= range + I.reach, I.gap
+end
+
+-- Notes for the mind. An attack thrown fades older grudges a little.
+function BotBrain.noteAttack(mind: Mind, action: string)
+	table.insert(mind.last, action)
+	if #mind.last > 4 then
+		table.remove(mind.last, 1)
+	end
+	for key, value in mind.stuffed do
+		mind.stuffed[key] = value * 0.85
+	end
+end
+function BotBrain.noteStuffed(mind: Mind, action: string)
+	mind.stuffed[action] = (mind.stuffed[action] or 0) + 1
+end
+function BotBrain.noteLanded(mind: Mind, action: string)
+	mind.stuffed[action] = math.max(0, (mind.stuffed[action] or 0) - 0.5)
+end
+function BotBrain.noteFeint(mind: Mind, bit: boolean)
+	if bit then
+		mind.bites += 1
+	else
+		mind.feints += 1
+		if mind.feints > 12 then -- forget old habits: the opponent learns too
+			mind.feints /= 2
+			mind.bites /= 2
+		end
+	end
+end
+function BotBrain.noteBaited(mind: Mind)
+	mind.baited = math.min(3, mind.baited + 1)
+end
+function BotBrain.noteParried(mind: Mind)
+	mind.baited = math.max(0, mind.baited - 0.5)
+end
+
+-- How often the bot feints: its own rate, bent by how the opponent has taken
+-- its feints so far (half as often at one who never bites, twice at one who
+-- always does; one in two is assumed before anything is known).
+function BotBrain.feintRate(mind: Mind, traits: Traits): number
+	local bite = (math.min(mind.bites, mind.feints) + 1) / (mind.feints + 2)
+	local bent = lerp(0.5, 2.0, bite)
+	return math.min(0.6, traits.feint * (1 + (bent - 1) * mind.level))
+end
+
+-- How much later the bot raises its guard once feints have drawn it: the
+-- later the guard, the less a feint finds it, and its window still covers
+-- the blow.
+function BotBrain.parryDelay(mind: Mind): number
+	return math.min(0.11, 0.04 * mind.baited) * mind.level
+end
+
+-- How much the bot wants each attack now: its own leanings (stab share, a
+-- favourite), what has been landing (memory), less of what keeps getting
+-- parried, and not the same attack over and over.
+function BotBrain.attackWeights(mind: Mind, traits: Traits, memory: Memory?): { [string]: number }
+	local w = {}
+	local n = #mind.last
+	local last, before = mind.last[n], mind.last[n - 1]
+	for _, a in ATTACKS do
+		local base = if a == "Stab" then traits.stab else (1 - traits.stab) / 4
+		if a == traits.favourite then
+			base *= 1.6
+		end
+		if memory and (traits.adapt or 0) > 0 then
+			base *= lerp(1, 0.5 + BotBrain.landRate(memory, a), traits.adapt or 0)
+		end
+		base /= 1 + 1.5 * (mind.stuffed[a] or 0) * mind.level
+		if a == last then
+			base *= if a == before then 0.2 else 1 - 0.6 * mind.level
+		end
+		w[a] = base
+	end
+	-- an attack just parried: come from the other side next
+	if last and OPPOSITE[last] and (mind.stuffed[last] or 0) >= 1 then
+		w[OPPOSITE[last]] *= 1 + mind.level
+	end
+	return w
+end
+
+function BotBrain.pickDirection(mind: Mind, traits: Traits, rng: Rng, memory: Memory?): string
+	return roulette(ATTACKS, BotBrain.attackWeights(mind, traits, memory), rng)
+end
+
+-- The side a faked attack is followed from.
+function BotBrain.otherSide(action: string, traits: Traits): string
+	return OPPOSITE[action] or traits.favourite
+end
+
+-- The bot's next attack with a mind: a step of the set-up it is running, or
+-- a fresh choice that may start one. Set-up ("show it twice, fake the third,
+-- come from the other side"): the attack now and the same again as plain
+-- attacks, then that attack feinted with otherSide to follow. Otherwise as
+-- chooseAttack, with the feint rate bent by what the opponent does about
+-- feints, and a feint sometimes followed at once by an attack elsewhere.
+function BotBrain.planAttack(mind: Mind, traits: Traits, rng: Rng, riposte: boolean, stamina: number, P: any, memory: Memory?): (string, Follow?)
+	local spare = stamina - P.Stamina.MissCost.Strike
+	local step = if riposte then nil else table.remove(mind.script, 1)
+	if step then
+		if step.feint and spare > P.Stamina.FeintCost then
+			return step.action, { input = "Feint", frac = lerp(0.5, 0.72, rng:NextNumber()), then_ = step.then_ }
+		end
+		return step.action, nil
+	end
+	local action = BotBrain.pickDirection(mind, traits, rng, memory)
+	if riposte then
+		return action, nil
+	end
+	local r = rng:NextNumber()
+	local setUp = 0.22 * mind.level
+	local feint = BotBrain.feintRate(mind, traits)
+	local morph = traits.morph * (0.7 + 0.6 * mind.level)
+	if r < setUp then
+		if spare > P.Stamina.FeintCost + 2 * P.Stamina.MissCost.Strike then
+			mind.script = { { action = action }, { action = action, feint = true, then_ = BotBrain.otherSide(action, traits) } }
+		end
+		return action, nil
+	end
+	r -= setUp
+	if r < feint then
+		if spare > P.Stamina.FeintCost then
+			local follow: Follow = { input = "Feint", frac = lerp(0.3, 0.75, rng:NextNumber()) }
+			if rng:NextNumber() < 0.6 * mind.level then
+				follow.then_ = BotBrain.otherSide(action, traits)
+			end
+			return action, follow
+		end
+	elseif r < feint + morph then
+		if spare > P.Stamina.MorphCost then
+			return action, { input = otherKind(action, rng), frac = lerp(0.2, 0.6, rng:NextNumber()) }
+		end
+	elseif r < feint + morph + traits.combo then
+		return action, { input = BotBrain.pickDirection(mind, traits, rng, memory), combo = true }
+	end
+	return action, nil
 end
 
 -- Idle gap before the next attack, around the bot's tempo.
