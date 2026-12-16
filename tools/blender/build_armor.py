@@ -12,6 +12,13 @@ per limb and material, named <Set>_<Limb>_<Material>, with its origin at the
 limb's centre. manifest.json lists, for each object, where its bounding box
 sits relative to the limb centre (Roblox axes), so the Studio import can put
 each MeshPart back exactly and weld it to the limb with no offset guessing.
+After a build, `python tools/blender/gen_install.py` copies the manifest into
+tools/studio/install_armor.luau.
+
+Each limb's armour must hide its own body part at rest and in motion (the
+neighbours that hide some faces at rest move away). tools/blender/check_armor.py
+measures that: run it after any shape change. Corner radii of the tubes that
+wrap a body box are held down by `cover` so the box's edges stay inside.
 """
 
 import json
@@ -161,6 +168,15 @@ def S(z, hx, hy=None, hyb=None, r=0.2, cx=0.0, cy=0.0, bulge=0.0, ridge=0.0, rw=
     return dict(z=z, hx=hx, hyf=hy, hyb=hyb, r=r, cx=cx, cy=cy, bulge=bulge, ridge=ridge, rw=rw, bulgeb=bulgeb)
 
 
+def corner_cap(hx, hy, a, b, m):
+    """The largest corner radius for which a rounded rectangle of half-size
+    hx x hy still holds the point (a, b) at least m inside its corner arc."""
+    dx, dy = a - hx, b - hy
+    s = dx + dy + m
+    disc = s * s - (dx * dx + dy * dy - m * m)
+    return max(-s + math.sqrt(disc), 0.0) if disc >= 0 else 0.0
+
+
 class Tube:
     """A lofted tube of rounded-rectangle (or elliptical) sections along its
     local Z. theta is in degrees: 0 = local +X, 90 = local +Y. With the
@@ -169,7 +185,7 @@ class Tube:
 
     KEYS = ("hx", "hyf", "hyb", "r", "cx", "cy", "bulge", "ridge", "rw", "bulgeb")
 
-    def __init__(self, stations, origin=(0, 0, 0), axes=None, linear=False, ell=False, warp=None, rib=None):
+    def __init__(self, stations, origin=(0, 0, 0), axes=None, linear=False, ell=False, warp=None, rib=None, cover=None):
         self.st = sorted(stations, key=lambda s: s["z"])
         self.origin = Vector(origin)
         self.axes = axes or Matrix.Identity(3)
@@ -177,6 +193,11 @@ class Tube:
         self.ell = ell
         self.warp = warp
         self.rib = rib
+        # cover=(a, b, margin, z0, z1): between local z0 and z1 the corner radius
+        # is held down so the section still contains a body box of half-size
+        # a x b (centred on the tube) with that margin at its corners: the
+        # limb's vertical box edges stay inside the steel
+        self.cover = cover
         self.z0 = self.st[0]["z"]
         self.z1 = self.st[-1]["z"]
         zs = [s["z"] for s in self.st]
@@ -210,6 +231,8 @@ class Tube:
             rho = 1.0 / math.sqrt((ca / hx) ** 2 + (sa / hy) ** 2)
         else:
             r = max(min(p["r"], hx, hy), 0.0)
+            if self.cover and self.cover[3] <= z <= self.cover[4]:
+                r = min(r, corner_cap(hx, hy, *self.cover[:3]))
             rho = None
             if ca > 1e-9 and hx / ca * sa <= hy - r:
                 rho = hx / ca
@@ -269,10 +292,62 @@ class Tube:
                     keep.append(z)
         return keep
 
+    def corner_knots(self, z, step):
+        """Per quadrant, how parameter angles 0..90 map onto the section's true
+        angles so that a vertex lands on each corner arc's start, middle and
+        end: [(t, theta), ...] measured from the quadrant's X-axis edge."""
+        p = self.params(z)
+        out = []
+        for hy in (p["hyf"], p["hyf"], p["hyb"], p["hyb"]):
+            hx = p["hx"]
+            r = max(min(p["r"], hx, hy), 0.0)
+            if self.cover and self.cover[3] <= z <= self.cover[4]:
+                r = min(r, corner_cap(hx, hy, *self.cover[:3]))
+            k = math.sqrt(0.5)
+            a = math.degrees(math.atan2(hy - r + r * k, hx - r + r * k))
+            s = math.degrees(math.atan2(hy - r, hx))
+            e = math.degrees(math.atan2(hy, hx - r))
+            if e - s > 1.0 and 0 < s and e < 90:
+                out.append([(0, 0.0), (45 - step, s), (45, a), (45 + step, e), (90, 90.0)])
+            else:
+                out.append([(0, 0.0), (45, a), (90, 90.0)])
+        return out
+
     def shell(self, tgt, th0=0.0, th1=360.0, nth=28, nz=8, thick=0.0, cap_lo=False, cap_hi=False):
         closed = th1 - th0 >= 359.999
         count = nth if closed else nth + 1
-        rows = [[self.pt(th0 + (th1 - th0) * i / nth, z) for i in range(count)] for z in self.rings(nz)]
+        if closed and self.cover and not self.ell and nth % 8 == 0:
+            # put vertices on every corner arc (start, middle, end), ring by
+            # ring, so no chord cuts across a corner the cover keeps outside
+            # the body box
+            step = 360.0 / nth
+
+            def along(knots, f):
+                for (t0, a0), (t1, a1) in zip(knots, knots[1:]):
+                    if f <= t1 + 1e-9:
+                        return a0 + (a1 - a0) * (f - t0) / (t1 - t0)
+                return 90.0
+
+            rows = []
+            for z in self.rings(nz):
+                kn = self.corner_knots(z, step)
+                ths = []
+                for i in range(count):
+                    t = 360.0 * i / nth
+                    q = int(t // 90) % 4
+                    f = t - 90 * q
+                    if q == 0:
+                        th = along(kn[0], f)
+                    elif q == 1:
+                        th = 180.0 - along(kn[1], 90.0 - f)
+                    elif q == 2:
+                        th = 180.0 + along(kn[2], f)
+                    else:
+                        th = 360.0 - along(kn[3], 90.0 - f)
+                    ths.append(th)
+                rows.append([self.pt(th0 + th, z) for th in ths])
+        else:
+            rows = [[self.pt(th0 + (th1 - th0) * i / nth, z) for i in range(count)] for z in self.rings(nz)]
         add_grid(tgt, rows, closed, thick, cap_lo, cap_hi)
 
     def band(self, tgt, z, width, height, th0=0.0, th1=360.0, step=8.0, **kw):
@@ -313,6 +388,10 @@ def frame_from(direction):
 # gorget, globose breastplate with etched bands, laminated pauldrons with
 # haute-pieces, fauld over a mail skirt, cuisses, poleyns, greaves, sabatons)
 # =========================================================================
+TORSO_COVER = (1.0, 0.5, 0.03, -1.0, 1.0)  # torso box half-size, margin, z range
+LIMB_COVER = (0.5, 0.5, 0.015, -9.0, 9.0)  # arm and leg boxes, about the tube axis
+
+
 def plate_head():
     L = "Head"
     skull = Tube([
@@ -324,7 +403,7 @@ def plate_head():
     comb = skull.frames([(90, 2.0), (90, 2.32)], step_z=0.04) + skull.frames([(270, 2.32), (270, 1.62)], step_z=0.05)
     strip((L, "Steel"), comb, 0.085, 0.10, taper=0.3, heights=lambda t: 0.35 + 0.65 * math.sin(math.pi * min(1.0, t * 1.15)))
     # eye slit: dark band on the skull, framed by the brow plate and the visor
-    skull.band((L, "Void"), 1.945, 0.13, 0.004, 26, 154)
+    skull.band((L, "Void"), 1.945, 0.13, 0.012, 26, 154)
     brow = Tube([S(1.985, 0.765, 0.83), S(2.05, 0.76, 0.82), S(2.13, 0.725, 0.78)], ell=True)
     brow.shell((L, "Steel"), 8, 172, nth=16, nz=3, thick=0.035)
     brow.band((L, "Etched"), 2.0, 0.035, 0.012, 10, 170)
@@ -338,7 +417,7 @@ def plate_head():
     visor.band((L, "Etched"), 1.48, 0.035, 0.012, 12, 168)
     for side in (-1, 1):
         for off in (20, 29, 38, 47):
-            visor.line((L, "Void"), [(90 + side * off, 1.55), (90 + side * off, 1.70)], 0.028, 0.004)
+            visor.line((L, "Void"), [(90 + side * off, 1.55), (90 + side * off, 1.70)], 0.028, 0.012)
         visor.rivet((L, "Brass"), 90 + side * 74, 1.86, r=0.06, sides=8)
         visor.rivets((L, "Brass"), 1.52, [90 + side * a for a in (30, 60)], r=0.022)
     # bevor under the visor, neck lame and rolled rim
@@ -347,21 +426,29 @@ def plate_head():
     skull.band((L, "Etched"), 1.125, 0.05, 0.03)
     skull.band((L, "Etched"), 1.32, 0.03, 0.012, 190, 350)
     skull.rivets((L, "Brass"), 1.22, span(200, 340, 7), r=0.022)
+    # neck lining: a steel cup closing the helm round the bottom of the head
+    # (the gorget alone leaves it bare as soon as the head tips), flaring out
+    # into the skull's wall above the gorget's top
+    Tube([S(0.85, 0.66, 0.66), S(1.13, 0.66, 0.66), S(1.17, 0.69, 0.712), S(1.21, 0.705, 0.728)], ell=True,
+         linear=True).shell((L, "Steel"), nth=32, nz=1, cap_lo=True)
 
 
 def plate_torso():
     L = "Torso"
+    # The torso box's vertical edges (x +-1, y +-0.5) must stay inside the
+    # steel: the arms hide them only at rest. TORSO_COVER holds the corner
+    # radii down wherever the section would otherwise round off inside them.
     body = Tube([
-        S(-0.66, 1.02, 0.57, 0.56, r=0.22),
-        S(-0.50, 1.02, 0.59, 0.57, r=0.24, bulge=0.05, ridge=0.02),
-        S(-0.15, 1.03, 0.62, 0.59, r=0.28, bulge=0.13, ridge=0.04),
-        S(0.30, 1.03, 0.63, 0.60, r=0.30, bulge=0.16, ridge=0.045, bulgeb=0.06),
-        S(0.70, 1.03, 0.61, 0.60, r=0.28, bulge=0.10, ridge=0.02, bulgeb=0.06),
-        S(0.97, 1.02, 0.57, 0.57, r=0.10, bulge=0.02),
-        S(1.04, 1.00, 0.56, 0.56, r=0.10),
+        S(-0.66, 1.03, 0.57, 0.56, r=0.22),
+        S(-0.50, 1.05, 0.59, 0.57, r=0.24, bulge=0.05, ridge=0.02),
+        S(-0.15, 1.06, 0.62, 0.59, r=0.28, bulge=0.13, ridge=0.04),
+        S(0.30, 1.06, 0.63, 0.60, r=0.30, bulge=0.16, ridge=0.045, bulgeb=0.06),
+        S(0.70, 1.06, 0.61, 0.60, r=0.28, bulge=0.10, ridge=0.02, bulgeb=0.06),
+        S(0.97, 1.05, 0.57, 0.57, r=0.10, bulge=0.02),
+        S(1.04, 1.03, 0.56, 0.56, r=0.10),
         S(1.075, 0.80, 0.51, 0.51, r=0.24),
         S(1.09, 0.64, 0.47, 0.47, r=0.30),
-    ])
+    ], cover=TORSO_COVER)
     body.shell((L, "Steel"), nth=40, nz=12, thick=0.04)
     # etched bands: one down the keel, two converging from the shoulders
     body.line((L, "Etched"), [(90, -0.62), (90, 0.96)], 0.17, 0.012)
@@ -374,37 +461,48 @@ def plate_torso():
     # lance rest on the right breast
     body.plate((L, "Steel"), 58, 0.42, 0.10, 0.26, 0.11, taper=0.6)
     body.rivets((L, "Brass"), 0.42, [52, 64], r=0.022)
-    # waist belt
-    body.band((L, "Strap"), -0.60, 0.11, 0.028)
-    body.plate((L, "Brass"), 78, -0.60, 0.13, 0.15, 0.045)
+    # gorget: a collar lying over the top of the breastplate, its top tucked
+    # up under the helm's rim; wide enough all round to clear the helm's neck
+    # lining (r 0.66), so the head can turn inside it
+    gorget = Tube([S(0.88, 0.94, 0.74), S(0.97, 0.86, 0.735), S(1.04, 0.78, 0.72), S(1.12, 0.71, 0.71)], ell=True)
+    gorget.shell((L, "Steel"), nth=32, nz=5, thick=0.03)
+    gorget.band((L, "Etched"), 0.905, 0.045, 0.018)
+    gorget.rivets((L, "Brass"), 1.0, span(0, 330, 12), r=0.022)
+    # mail collar over the torso's top face inside the gorget: what shows in
+    # place of the bare torso when the head tips
+    Tube([S(1.012, 0.79, 0.71), S(1.03, 0.775, 0.705)], ell=True, linear=True).shell((L, "Mail"), nth=32, nz=1, cap_hi=True)
 
-    gorget = Tube([S(1.03, 0.76, 0.71), S(1.11, 0.67, 0.64), S(1.21, 0.645, 0.615), S(1.27, 0.675, 0.645)], ell=True)
-    gorget.shell((L, "Steel"), nth=28, nz=5, thick=0.04)
-    gorget.band((L, "Etched"), 1.255, 0.045, 0.018)
-    gorget.rivets((L, "Brass"), 1.10, span(0, 330, 12), r=0.022)
-
-    # fauld: four lames over a mail skirt, arched at the groin
+    # fauld: four lames over a mail skirt, arched at the groin. Layers at the
+    # hip, inside out: leg mail (x 1.03), skirt, cuisse top, lames.
     def arch(v, th):
         if v.y > 0:
             v.z += max(0.0, -0.98 - v.z) * 0.85 * max(0.0, 1.0 - (v.x / 0.46) ** 2)
         return v
 
-    Tube([S(-1.44, 1.01, 0.55, r=0.2), S(-0.6, 1.0, 0.53, r=0.2)], rib=(0.07, 0.014)).shell((L, "Mail"), nth=32, nz=12, thick=0.02)
+    Tube([S(-1.44, 1.065, 0.60, 0.59, r=0.2), S(-1.0, 1.062, 0.58, 0.57, r=0.2), S(-0.62, 1.06, 0.58, 0.57, r=0.2)],
+         rib=(0.07, 0.014), cover=TORSO_COVER).shell((L, "Mail"), nth=32, nz=12, thick=0.02)
+    # mail lid under the torso, inside the skirt: shows instead of the bare
+    # torso bottom when a leg swings away
+    Tube([S(-1.032, 1.052, 0.57, 0.56, r=0.2), S(-1.02, 1.052, 0.57, 0.56, r=0.2)], linear=True,
+         cover=(1.0, 0.5, 0.03, -1.1, -0.9)).shell((L, "Mail"), nth=32, nz=1, cap_lo=True)
     for k in range(4):
         zt = -0.60 - 0.19 * k
-        lame = Tube([S(zt - 0.27, 1.045 + 0.022 * k, 0.635 + 0.036 * k, 0.615 + 0.03 * k, r=0.26),
-                     S(zt, 1.03 + 0.02 * k, 0.60 + 0.032 * k, 0.585 + 0.028 * k, r=0.24)], linear=True, warp=arch)
+        lame = Tube([S(zt - 0.27, 1.125 + 0.022 * k, 0.665 + 0.036 * k, 0.645 + 0.03 * k, r=0.26),
+                     S(zt, 1.11 + 0.02 * k, 0.63 + 0.032 * k, 0.615 + 0.028 * k, r=0.24)], linear=True, warp=arch, cover=TORSO_COVER)
         lame.shell((L, "Steel"), nth=40, nz=2, thick=0.035)
         for side in (-1, 1):
             lame.line((L, "Etched"), [(90 + side * 40, zt - 0.25), (90 + side * 40, zt - 0.02)], 0.10, 0.012)
             lame.rivets((L, "Brass"), zt - 0.2, [90 + side * a for a in (56, 72)] + [270 + side * a for a in (20, 55)], r=0.022)
         lame.line((L, "Etched"), [(270, zt - 0.25), (270, zt - 0.02)], 0.14, 0.012)
+        if k == 0:  # waist belt over the top lame
+            lame.band((L, "Strap"), -0.655, 0.11, 0.028)
+            lame.plate((L, "Brass"), 78, -0.655, 0.13, 0.15, 0.045)
 
 
 def plate_arm():
     L = "Right Arm"
     o = (1.5, 0, 0)
-    Tube([S(-0.62, 0.54, r=0.05), S(1.01, 0.54, r=0.05)], o, rib=(0.07, 0.012)).shell((L, "Mail"), nth=20, nz=24, cap_hi=True)
+    Tube([S(-0.62, 0.53, r=0.03), S(1.01, 0.53, r=0.03)], o, rib=(0.07, 0.012), cover=LIMB_COVER).shell((L, "Mail"), nth=32, nz=24, cap_hi=True)
 
     # pauldron: a dome over the shoulder, turned about the joint so it stays
     # put on the shoulder however the arm swings
@@ -453,10 +551,13 @@ def plate_arm():
 def plate_leg():
     L = "Right Leg"
     o = (0.5, 0, 0)
-    Tube([S(-2.3, 0.54, r=0.05), S(-1.0, 0.54, r=0.05)], o, rib=(0.07, 0.012)).shell((L, "Mail"), nth=20, nz=20)
+    # mail, capped at the top just inside the torso so no slit opens at the
+    # hip; r 0.05 keeps the two legs' mail from lying flat on each other
+    # where they overlap between the legs
+    Tube([S(-2.3, 0.53, r=0.05), S(-0.98, 0.53, r=0.05)], o, rib=(0.07, 0.012), cover=LIMB_COVER).shell((L, "Mail"), nth=32, nz=20, cap_hi=True)
 
-    cuisse = Tube([S(-1.93, 0.57, r=0.2), S(-1.78, 0.585, 0.60, r=0.24), S(-1.42, 0.60, 0.63, 0.60, r=0.26, bulge=0.02),
-                   S(-1.12, 0.57, r=0.2)], o)
+    cuisse = Tube([S(-1.93, 0.57, r=0.2), S(-1.78, 0.585, 0.60, r=0.24), S(-1.42, 0.61, 0.64, 0.61, r=0.26, bulge=0.02),
+                   S(-1.12, 0.61, 0.63, 0.62, r=0.22)], o)
     cuisse.shell((L, "Steel"), nth=24, nz=7, thick=0.03)
     cuisse.line((L, "Etched"), [(90, -1.92), (90, -1.14)], 0.14, 0.012)
     cuisse.band((L, "Etched"), -1.52, 0.07, 0.012)
@@ -480,9 +581,10 @@ def plate_leg():
     greave.rivets((L, "Brass"), -2.7, [0], r=0.024)
 
     # sabaton: ankle lames and a pointed, laminated toe
-    for k in range(2):
+    for k in range(2):  # the lower one runs on 0.03 under the foot as a sole
         zt = -2.80 - 0.09 * k
-        Tube([S(zt - 0.11, 0.615, r=0.22), S(zt, 0.59, r=0.2)], o, linear=True).shell((L, "Steel"), nth=24, nz=2, thick=0.03)
+        Tube([S(zt - 0.11 - 0.03 * k, 0.615, r=0.22), S(zt, 0.59, r=0.2)], o, linear=True).shell(
+            (L, "Steel"), nth=24, nz=2, thick=0.03, cap_lo=k == 1)
     toe = Tube([
         S(0.38, 0.150, 0.585, r=0.12, cx=-2.850), S(0.62, 0.145, 0.565, r=0.12, cx=-2.855),
         S(0.80, 0.120, 0.47, r=0.11, cx=-2.880), S(0.94, 0.085, 0.33, r=0.08, cx=-2.915),
@@ -504,16 +606,20 @@ def leather_head():
     L = "Head"
     cap = Tube([S(1.74, 0.70, 0.745), S(1.95, 0.71, 0.75), S(2.11, 0.68, 0.72), S(2.23, 0.50, 0.54), S(2.30, 0.18, 0.20)], ell=True)
     cap.shell((L, "Leather"), nth=24, nz=9, thick=0.03, cap_hi=True)
+    Tube([S(1.742, 0.632, 0.632), S(1.755, 0.685, 0.73)], ell=True, linear=True).shell((L, "Leather"), nth=24, nz=1)  # brim lining
     seam = cap.frames([(90, 1.80), (90, 2.25)], step_z=0.05) + cap.frames([(270, 2.25), (270, 1.80)], step_z=0.05)
     strip((L, "Red"), seam, 0.07, 0.018)
     cap.band((L, "Strap"), 1.80, 0.11, 0.02)
-    cap.rivets((L, "Steel"), 1.80, span(0, 340, 18), r=0.028)
+    cap.rivets((L, "Steel"), 1.80, span(0, 340, 18), r=0.028, h=0.045)  # standing clear of the strap
     # cheek and neck flaps, open at the face
     flaps = Tube([S(1.22, 0.74, 0.77), S(1.45, 0.715, 0.75), S(1.78, 0.71, 0.75)], ell=True)
     flaps.shell((L, "Leather"), 142, 398, nth=22, nz=5, thick=0.03)
     flaps.band((L, "Red"), 1.245, 0.05, 0.016, 143, 397)
     for th in (143.5, 396.5):
         flaps.line((L, "Red"), [(th, 1.24), (th, 1.76)], 0.05, 0.016)
+    # lining across the flaps' lower edge, hugging the head: closes the gap
+    # under the flaps (the neck below it is meant to show)
+    Tube([S(1.222, 0.632, 0.632), S(1.235, 0.725, 0.755)], ell=True, linear=True).shell((L, "Leather"), 142, 398, nth=22, nz=1)
     for th in (165, 195, 345, 375):
         flaps.rivets((L, "Steel"), 1.36, [th], r=0.026)
         flaps.rivets((L, "Steel"), 1.58, [th], r=0.026)
@@ -521,12 +627,21 @@ def leather_head():
 
 def leather_torso():
     L = "Torso"
-    Tube([S(-1.0, 1.01, 0.53, r=0.03), S(1.005, 1.01, 0.53, r=0.03), S(1.045, 0.72, 0.50, r=0.2), S(1.065, 0.5, 0.42, r=0.25)],
-         linear=True).shell((L, "Red"), nth=28)
-    Tube([S(-1.34, 1.03, 0.575, r=0.16), S(0.12, 1.03, 0.575, r=0.16)], rib=(0.07, 0.014)).shell((L, "Mail"), nth=32, nz=21, thick=0.02)
+    # red tunic: shows only in the jerkin's chest slit and neck hole, so its
+    # sides stay inside the torso box, clear of the mail and jerkin walls; its
+    # hem flares into the mail's wall so no gap runs up to the slit
+    Tube([S(-0.22, 0.95, 0.565, r=0.03), S(-0.10, 0.95, 0.53, r=0.03), S(1.005, 0.95, 0.53, r=0.03), S(1.045, 0.70, 0.50, r=0.2), S(1.065, 0.5, 0.42, r=0.25)],
+         linear=True).shell((L, "Red"), nth=28, cap_hi=True)  # closed at the neck: inside the head unless it tips
+    # mail shirt, ending under the jerkin's hem; it and the jerkin keep the
+    # torso box's edges inside (the mail with a thinner margin than
+    # TORSO_COVER, so its corners stay inside the belt's and flaps' walls)
+    Tube([S(-1.34, 1.03, 0.575, r=0.16), S(-0.04, 1.03, 0.575, r=0.16)], rib=(0.07, 0.014),
+         cover=(1.0, 0.5, 0.02, -1.0, 1.0)).shell((L, "Mail"), nth=32, nz=19, thick=0.02)
+    Tube([S(-1.032, 1.02, 0.56, r=0.16), S(-1.02, 1.02, 0.56, r=0.16)], linear=True,
+         cover=(1.0, 0.5, 0.012, -1.1, -0.9)).shell((L, "Mail"), nth=32, nz=1, cap_lo=True)  # lid under the torso
 
-    jerkin = Tube([S(-0.06, 1.035, 0.625, r=0.2), S(0.5, 1.035, 0.645, r=0.22, bulge=0.02), S(0.98, 1.03, 0.60, r=0.1),
-                   S(1.045, 1.0, 0.57, r=0.1), S(1.085, 0.78, 0.52, r=0.22), S(1.10, 0.62, 0.48, r=0.26)])
+    jerkin = Tube([S(-0.06, 1.035, 0.625, r=0.2), S(0.5, 1.035, 0.645, r=0.22, bulge=0.02), S(0.98, 1.045, 0.60, r=0.1),
+                   S(1.045, 1.03, 0.575, r=0.1), S(1.085, 0.78, 0.52, r=0.22), S(1.10, 0.62, 0.48, r=0.26)], cover=TORSO_COVER)
     jerkin.shell((L, "Leather"), 100, 440, nth=40, nz=8, thick=0.04)
     for th in (102.5, 77.5):
         jerkin.line((L, "Red"), [(th, -0.06), (th, 0.99)], 0.055, 0.016)
@@ -547,7 +662,7 @@ def leather_torso():
         plates.plate((L, "Brass"), th, -0.17, 0.27, 0.2, 0.03, taper=0.8)
     plates.band((L, "Brass"), -0.33, 0.045, 0.02)
 
-    belt = Tube([S(-0.76, 1.04, 0.635, r=0.22), S(-0.50, 1.04, 0.635, r=0.22)])
+    belt = Tube([S(-0.76, 1.06, 0.635, r=0.22), S(-0.50, 1.06, 0.635, r=0.22)])  # clear of the mail's sides
     belt.shell((L, "Strap"), nth=36, nz=2, thick=0.035)
     belt.rivets((L, "Steel"), -0.63, [a for a in span(0, 345, 24) if abs(a - 90) > 20], r=0.028)
     belt.plate((L, "Steel"), 90, -0.63, 0.34, 0.34, 0.03, taper=0.8)
@@ -562,7 +677,7 @@ def leather_torso():
             d = min(1.0, abs(th - thc) / half)
             v.z += max(0.0, (zb + 0.22) - v.z) * d * d * 0.75
             return v
-        flap = Tube([S(zb, 1.045, 0.70, r=0.24), S(-0.72, 1.04, 0.655, r=0.22)], linear=True, warp=rounded)
+        flap = Tube([S(zb, 1.065, 0.71, r=0.24), S(-0.72, 1.06, 0.655, r=0.22)], linear=True, warp=rounded)
         flap.shell((L, "Leather"), thc - half, thc + half, nth=10, nz=6, thick=0.04)
         edge = [(thc - half + 1.5, -0.74)] + [(thc + half * f, zb + 0.02) for f in (-0.94, -0.5, 0, 0.5, 0.94)] + [(thc + half - 1.5, -0.74)]
         flap.line((L, "Red"), edge, 0.05, 0.016)
@@ -587,9 +702,12 @@ def leather_torso():
 def leather_arm():
     L = "Right Arm"
     o = (1.5, 0, 0)
-    sleeve = Tube([S(0.12, 0.555, r=0.14), S(0.6, 0.545, r=0.14), S(1.0, 0.545, r=0.14), S(1.03, 0.4, r=0.14)], o, linear=True)
-    sleeve.shell((L, "Red"), nth=20, cap_hi=True)
+    sleeve = Tube([S(0.12, 0.555, r=0.14), S(0.6, 0.545, r=0.14), S(1.0, 0.545, r=0.14), S(1.03, 0.4, r=0.14)], o, linear=True,
+                  cover=(0.5, 0.5, 0.015, -9.0, 1.0))
+    sleeve.shell((L, "Red"), nth=24, cap_hi=True)
     sleeve.band((L, "Brass"), 0.15, 0.06, 0.02)
+    # hem lining from the arm out to the sleeve: no looking up the sleeve
+    Tube([S(0.118, 0.512, r=0.03), S(0.128, 0.553, r=0.12)], o, linear=True, cover=LIMB_COVER).shell((L, "Red"), nth=24, nz=1)
 
     # three layered shoulder flaps, widest at the bottom, kicked up at the tip
     for k, xe in enumerate((2.26, 2.02, 1.78)):
@@ -618,25 +736,26 @@ def leather_arm():
     bracer.rivets((L, "Steel"), -0.35, span(0, 330, 12), r=0.03, h=0.05)
     bracer.rivets((L, "Steel"), -0.68, [90, 180, 270], r=0.028)
     bracer.band((L, "Strap"), -0.80, 0.06, 0.018, 60, 300)
-    Tube([S(-1.04, 0.55, r=0.2), S(-1.0, 0.57, r=0.2), S(-0.90, 0.565, r=0.2)], o).shell((L, "Leather"), nth=20, nz=3, cap_lo=True)
+    Tube([S(-1.04, 0.55, r=0.2), S(-1.0, 0.57, r=0.2), S(-0.90, 0.565, r=0.2)], o, cover=LIMB_COVER).shell(
+        (L, "Leather"), nth=24, nz=3, cap_lo=True)
 
 
 def leather_leg():
     L = "Right Leg"
     o = (0.5, 0, 0)
     rows = 6
-    st = []
+    st = [S(-0.97, 0.555, r=0.14)]  # starts just inside the torso: no rim at the hip
     for k in range(rows):
         zt = -1.0 - 1.38 * k / rows
-        st += [S(zt, 0.548, r=0.16), S(zt - 0.115, 0.59, r=0.22)]
-    st.append(S(-2.38, 0.548, r=0.16))
-    breeches = Tube(st, o)
-    breeches.shell((L, "Red"), nth=24, nz=1)
+        st += [S(zt, 0.555, r=0.14), S(zt - 0.115, 0.59, r=0.22)]
+    st.append(S(-2.38, 0.555, r=0.14))
+    breeches = Tube(st, o, cover=LIMB_COVER)
+    breeches.shell((L, "Red"), nth=24, nz=1, cap_hi=True)
     for th, z, w in ((96, -1.36, 0.34), (0, -1.82, 0.3), (180, -1.59, 0.3), (266, -1.36, 0.34), (275, -2.05, 0.3), (84, -2.05, 0.3)):
         breeches.plate((L, "Patch"), th, z, w, 0.19, 0.008, sink=0.05, taper=0.95)
 
-    boot = Tube([S(-3.0, 0.59, r=0.2), S(-2.9, 0.595, r=0.2), S(-2.6, 0.585, r=0.2), S(-2.3, 0.60, r=0.22)], o)
-    boot.shell((L, "Leather"), nth=24, nz=5)
+    boot = Tube([S(-3.03, 0.59, r=0.2), S(-2.9, 0.595, r=0.2), S(-2.6, 0.585, r=0.2), S(-2.3, 0.60, r=0.22)], o)
+    boot.shell((L, "Leather"), nth=24, nz=5, cap_lo=True)  # soled, 0.03 under the foot
     toe = Tube([S(0.38, 0.170, 0.575, r=0.15, cx=-2.830), S(0.66, 0.165, 0.555, r=0.15, cx=-2.835),
                 S(0.80, 0.135, 0.46, r=0.13, cx=-2.865), S(0.88, 0.075, 0.30, r=0.07, cx=-2.925)], o, Y_AXES)
     toe.shell((L, "Leather"), nth=20, nz=7, cap_hi=True)
@@ -873,4 +992,5 @@ def main():
     print("DONE")
 
 
-main()
+if __name__ == "__main__":
+    main()
