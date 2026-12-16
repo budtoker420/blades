@@ -284,7 +284,7 @@ Config.Dummy = {
 Config.Options = {
 	-- how much mouse movement picks a strike or guard side: 2 = half as much
 	DirectionSensitivity = { Default = 1, Min = 0.25, Max = 3 },
-	FieldOfView = { Default = 70, Min = 60, Max = 130 }, -- degrees (Roblox's default is 70)
+	FieldOfView = { Default = 85, Min = 60, Max = 130 }, -- degrees (85 is what the game has always used)
 }
 Config.Loadout = {
 	Dummies = true, -- anyone may choose a training dummy's weapon and armour
