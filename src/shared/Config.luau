@@ -281,12 +281,27 @@ Config.Dummy = {
 --                Tip, and Edge off the axis (an axe's edge stands off its
 --                haft). The model's own attributes win once it is imported.
 --   ArmorPierce  share of the target's armour this weapon ignores (0 to 1)
--- Greatsword: longer and heavier than the longsword. Slower to start and to
--- recover, hits harder, costs more to swing and more to parry, parries well.
--- Battleaxe: the armour breaker. Short hitting part far out on a long haft,
--- the slowest windup, the hardest strike and the dearest to parry; its thrust
--- is a weak poke with the head, and it is a poor weapon to parry with.
--- Numbers start from Mordhau's ratios to its longsword and are tuned by feel.
+--   Stance       how it is held (SwingMath): Pos / Dir = the grip and the way
+--                the weapon points at rest, in eye space (x right, y up,
+--                -z ahead); Scale widens every swing about that rest. Taken
+--                from Mordhau duel footage: the greatsword rests low with
+--                the blade up and to the right like the longsword, a little
+--                lower and further out; the battleaxe is carried upright at
+--                the right side, head high, and swings the widest arcs.
+-- Timings, damage and stamina keep Mordhau's ratios to its longsword (the
+-- community stat sheet of patch 7 brought forward through the patch notes
+-- to patch 30), applied to this game's longsword numbers:
+-- Greatsword (Mordhau: strike windup x1.03, release x1.05, combo x1.07, stab
+-- windup x1.10 and release x0.93, miss cost 10 against 8, the same drain and
+-- negation, about a tenth more damage and more than that through armour):
+-- the longsword made longer and a little slower, with the stronger thrust.
+-- Battleaxe (strike windup x1.12, the same release, stab windup x0.89; the
+-- same strike damage on bare flesh but x1.3 to x1.4 through plate; a stab
+-- worth a quarter of the longsword's): the armour breaker, slow to start,
+-- with a thrust that is only a poke. Its extra parry drain is this game's
+-- own addition (Mordhau's is the longsword's), for the weight of an axe.
+-- Recovery after a miss was 700 ms for all three at patch 7 and has since
+-- been tied to length and speed; the longer recoveries here are a guess.
 Config.DefaultWeapon = "Longsword"
 Config.WeaponOrder = { "Longsword", "Greatsword", "Battleaxe" }
 Config.Weapons = {
@@ -297,40 +312,39 @@ Config.Weapons = {
 	},
 	Greatsword = {
 		Asset = "Greatsword",
-		Blade = { Base = 0.75, Tip = 3.55, Edge = 0 },
-		ArmorPierce = 0.1,
+		Blade = { Base = 0.5685, Tip = 3.7287, Edge = 0 },
+		ArmorPierce = 0.15,
+		Stance = { Pos = { 0.36, -1.02, -1.40 }, Dir = { 0.44, 0.82, -0.36 }, Scale = 1.06 },
 		Actions = {
-			Right = { windup = 0.56, release = 0.45, recovery = 0.70, damage = 50 },
-			Left = { windup = 0.56, release = 0.45, recovery = 0.70, damage = 50 },
-			Overhead = { windup = 0.58, release = 0.43, recovery = 0.75, damage = 56 },
-			Under = { windup = 0.54, release = 0.43, recovery = 0.68, damage = 44 },
-			Stab = { windup = 0.60, release = 0.30, recovery = 0.68, damage = 38 },
+			Right = { windup = 0.515, release = 0.44, recovery = 0.69, damage = 44 },
+			Left = { windup = 0.515, release = 0.44, recovery = 0.69, damage = 44 },
+			Overhead = { windup = 0.535, release = 0.42, recovery = 0.74, damage = 50 },
+			Under = { windup = 0.495, release = 0.42, recovery = 0.67, damage = 39 },
+			Stab = { windup = 0.605, release = 0.26, recovery = 0.69, damage = 38 },
 		},
-		Combo = { Time = { Strike = 0.74, Stab = 0.82 } },
+		Combo = { Time = { Strike = 0.70, Stab = 0.83 } },
 		Stamina = {
-			AttackCost = { Strike = 7, Stab = 5 },
-			MissCost = { Strike = 11, Stab = 10 },
-			Drain = { Strike = 29, Stab = 26 },
-			ParryNegation = 13,
+			AttackCost = { Strike = 6, Stab = 5 },
+			MissCost = { Strike = 11, Stab = 11 },
 		},
 	},
 	Battleaxe = {
 		Asset = "Battleaxe",
-		Blade = { Base = 2.35, Tip = 3.05, Edge = 0.48 },
-		ArmorPierce = 0.6,
+		Blade = { Base = 2.229, Tip = 2.9627, Edge = 0.4807 },
+		ArmorPierce = 0.5,
+		Stance = { Pos = { 0.66, -1.05, -1.22 }, Dir = { 0.10, 0.97, -0.22 }, Scale = 1.10 },
 		Actions = {
-			Right = { windup = 0.58, release = 0.40, recovery = 0.74, damage = 56 },
-			Left = { windup = 0.58, release = 0.40, recovery = 0.74, damage = 56 },
-			Overhead = { windup = 0.60, release = 0.38, recovery = 0.78, damage = 62 },
-			Under = { windup = 0.56, release = 0.38, recovery = 0.72, damage = 48 },
-			Stab = { windup = 0.52, release = 0.26, recovery = 0.62, damage = 20 },
+			Right = { windup = 0.56, release = 0.42, recovery = 0.72, damage = 42 },
+			Left = { windup = 0.56, release = 0.42, recovery = 0.72, damage = 42 },
+			Overhead = { windup = 0.58, release = 0.40, recovery = 0.77, damage = 47 },
+			Under = { windup = 0.54, release = 0.40, recovery = 0.70, damage = 37 },
+			Stab = { windup = 0.49, release = 0.28, recovery = 0.62, damage = 9 },
 		},
-		Combo = { Time = { Strike = 0.78, Stab = 0.74 } },
+		Combo = { Time = { Strike = 0.68, Stab = 0.73 } },
 		Stamina = {
-			AttackCost = { Strike = 8, Stab = 4 },
-			MissCost = { Strike = 12, Stab = 8 },
-			Drain = { Strike = 33, Stab = 18 },
-			ParryNegation = 8,
+			AttackCost = { Strike = 6, Stab = 4 },
+			MissCost = { Strike = 10, Stab = 9 },
+			Drain = { Strike = 27, Stab = 20 },
 		},
 	},
 }

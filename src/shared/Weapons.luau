@@ -94,7 +94,7 @@ function Weapons.geometry(name: any): Geometry
 		base = base,
 		tip = tip,
 		edge = edge,
-		reach = SwingMath.maxReach(math.sqrt(tip * tip + edge * edge)),
+		reach = SwingMath.maxReach(math.sqrt(tip * tip + edge * edge), weapon),
 		threat = base + (tip - base) * 0.6,
 	}
 	if model and own then

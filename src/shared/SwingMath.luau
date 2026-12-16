@@ -351,7 +351,24 @@ local function lengthAt(track: Track, t: number): number
 	return (integralAt(track, t + SMOOTH / 2) - integralAt(track, t - SMOOTH / 2)) / SMOOTH
 end
 
-local function buildTrack(spec: Spec, cfg: any): Track
+-- A weapon's stance (Config.Weapons[...].Stance): where it rests, and how
+-- far its swings carry. Every key of every action is moved with it: a key
+-- sits at the stance's rest plus `scale` times its offset from the
+-- longsword's rest, so a heavier weapon swings wider arcs from its own guard.
+type Stance = { pos: Vector3, dir: Vector3, edge: Vector3, scale: number, idle: CFrame }
+local DEFAULT_STANCE: Stance = { pos = IDLE_POS, dir = IDLE_DIR, edge = IDLE_EDGE, scale = 1, idle = IDLE }
+
+local function stanceOf(P: any): Stance
+	local s = P.Stance
+	if type(s) ~= "table" then
+		return DEFAULT_STANCE
+	end
+	local pos = if s.Pos then v(s.Pos[1], s.Pos[2], s.Pos[3]) else IDLE_POS
+	local dir = if s.Dir then v(s.Dir[1], s.Dir[2], s.Dir[3]).Unit else IDLE_DIR
+	return { pos = pos, dir = dir, edge = IDLE_EDGE, scale = s.Scale or 1, idle = sword(pos, dir, IDLE_EDGE) }
+end
+
+local function buildTrack(spec: Spec, cfg: any, stance: Stance): Track
 	local w, r, c = cfg.windup, cfg.release, cfg.recovery
 	local function seconds(at: number): number
 		if at <= 1 then
@@ -365,11 +382,11 @@ local function buildTrack(spec: Spec, cfg: any): Track
 	local n = #spec.keys
 	local pos, dir, edge = {}, {}, {}
 	for i, k in spec.keys do
-		local p, d, e = IDLE_POS, IDLE_DIR, IDLE_EDGE
+		local p, d, e = stance.pos, stance.dir, stance.edge
 		if k.pos and k.dir then
-			p, d = k.pos, k.dir.Unit
+			p, d = stance.pos + (k.pos - IDLE_POS) * stance.scale, k.dir.Unit
 			if k.calm then
-				e = IDLE_EDGE
+				e = stance.edge
 			elseif k.edge then
 				e = k.edge
 			elseif spec.axis then
@@ -487,23 +504,33 @@ end
 -- Tracks are the same paths for every weapon, timed by that weapon's
 -- actions (Config.forWeapon): a heavier weapon swings the same arc slower.
 local TRACK_SETS: { [string]: { [string]: Track } } = {}
-local function tracksFor(weapon: string?): ({ [string]: Track }, any)
+local STANCES: { [string]: Stance } = {}
+local function tracksFor(weapon: string?): ({ [string]: Track }, any, Stance)
 	local P = Config.forWeapon(weapon)
 	local key = P.Weapon or "default"
 	local set = TRACK_SETS[key]
 	if not set then
+		local stance = stanceOf(P)
 		set = {}
 		for name, spec in SPECS do
 			local cfg = P.Actions[name]
 			if cfg then
-				set[name] = buildTrack(spec, cfg)
+				set[name] = buildTrack(spec, cfg, stance)
 			end
 		end
 		TRACK_SETS[key] = set
+		STANCES[key] = stance
 	end
-	return set, P
+	return set, P, STANCES[key]
 end
 local TRACKS = tracksFor(nil)
+
+-- The rest pose of a weapon (eye space): where its swings start and end.
+-- SwingMath.Idle is the default weapon's.
+function SwingMath.idleOf(weapon: string?): CFrame
+	local _, _, stance = tracksFor(weapon)
+	return stance.idle
+end
 
 local function evaluate(track: Track, t: number): CFrame
 	local pos, dir, edge = shapeAt(track, paramAt(track, lengthAt(track, t)))
@@ -533,11 +560,11 @@ end
 -- Returns the eye-space sword pose, the phase name and progress through it.
 -- Phases: "Idle", "Windup", "Release", "Recovery".
 function SwingMath.poseAt(action: string, t: number, weapon: string?): (CFrame, string, number)
-	local tracks, P = tracksFor(weapon)
+	local tracks, P, stance = tracksFor(weapon)
 	local cfg = P.Actions[action]
 	local track = tracks[action]
 	if not cfg or not track or t < 0 or t >= cfg.windup + cfg.release + cfg.recovery then
-		return IDLE, "Idle", 0
+		return stance.idle, "Idle", 0
 	end
 	local w, r, c = cfg.windup, cfg.release, cfg.recovery
 	local pose = evaluate(track, t)
@@ -570,12 +597,12 @@ end
 -- At since = 0 it is exactly poseAt(action, cut); from RecoverTime on it is
 -- the rest pose.
 function SwingMath.feintPose(action: string, cut: number, since: number, weapon: string?): (CFrame, number)
-	local tracks, P = tracksFor(weapon)
+	local tracks, P, stance = tracksFor(weapon)
 	local cfg = P.Actions[action]
 	local track = tracks[action]
 	local total = SwingMath.feintRecoverTime()
 	if not cfg or not track or since >= total or total <= 0 then
-		return IDLE, 1
+		return stance.idle, 1
 	end
 	since = math.max(since, 0)
 	cut = math.clamp(cut, 0, cfg.windup)
@@ -607,19 +634,30 @@ function SwingMath.eyeFromRoot(rootCFrame: CFrame, pitch: number): CFrame
 	return rootCFrame * CFrame.new(0, Config.EyeHeight, 0) * CFrame.Angles(pitch, 0, 0)
 end
 
--- Furthest the grip ever gets from the eye, measured over every action.
-local maxGrip = IDLE_POS.Magnitude
-for action in TRACKS do
-	local total = SwingMath.duration(action)
-	for i = 0, 1000 do
-		local pose = SwingMath.poseAt(action, total * i / 1000)
-		maxGrip = math.max(maxGrip, pose.Position.Magnitude)
+-- Furthest the grip ever gets from the eye, measured over every action of
+-- a weapon (its stance moves and widens the swings).
+local MAX_GRIP: { [string]: number } = {}
+local function maxGripOf(weapon: string?): number
+	local tracks, P, stance = tracksFor(weapon)
+	local key = P.Weapon or "default"
+	local far = MAX_GRIP[key]
+	if not far then
+		far = stance.pos.Magnitude
+		for action in tracks do
+			local total = SwingMath.duration(action, weapon)
+			for i = 0, 1000 do
+				local pose = SwingMath.poseAt(action, total * i / 1000, weapon)
+				far = math.max(far, pose.Position.Magnitude)
+			end
+		end
+		MAX_GRIP[key] = far
 	end
+	return far
 end
 
 -- Furthest the blade tip can get from the eye, for server range checks.
-function SwingMath.maxReach(bladeTip: number): number
-	return maxGrip + 0.05 + bladeTip
+function SwingMath.maxReach(bladeTip: number, weapon: string?): number
+	return maxGripOf(weapon) + 0.05 + bladeTip
 end
 
 -- First-person arms ------------------------------------------------------------

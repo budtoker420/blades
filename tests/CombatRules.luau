@@ -416,27 +416,46 @@ function Tests.run()
 		expect.eq(A.Right.windup, P.Actions.Right.windup, "base untouched")
 	end)
 
-	-- The characters the weapons are meant to have (Config.Weapons' comment).
-	test("greatsword is the longsword made heavier; battleaxe is the armour breaker", function()
+	-- The characters the weapons have in Mordhau, as ratios to its longsword
+	-- (Config.Weapons' comment); the bands allow for rounding and tuning.
+	test("greatsword and battleaxe keep Mordhau's ratios to the longsword", function()
 		local G, X = P.forWeapon("Greatsword"), P.forWeapon("Battleaxe")
-		for _, a in { "Right", "Left", "Overhead", "Under" } do
-			expect.truthy(G.Actions[a].windup > A[a].windup, "greatsword " .. a .. " winds up slower")
-			expect.truthy(G.Actions[a].recovery > A[a].recovery, "greatsword " .. a .. " recovers slower")
-			expect.truthy(G.Actions[a].damage > A[a].damage, "greatsword " .. a .. " hits harder")
-			expect.truthy(X.Actions[a].windup > G.Actions[a].windup, "battleaxe " .. a .. " winds up slowest")
-			expect.truthy(X.Actions[a].damage > G.Actions[a].damage, "battleaxe " .. a .. " hits hardest")
+		local function ratio(v, base, lo, hi, what)
+			local r = v / base
+			expect.truthy(r >= lo and r <= hi, string.format("%s: ratio %.3f not in %.2f..%.2f", what, r, lo, hi))
 		end
-		expect.truthy(G.Actions.Stab.damage > A.Stab.damage, "greatsword thrust is stronger")
-		expect.truthy(X.Actions.Stab.damage < A.Stab.damage, "battleaxe thrust is a weak poke")
-		expect.truthy(G.Blade.Tip > P.Blade.Tip, "greatsword reaches further")
+		for _, a in { "Right", "Left", "Overhead", "Under" } do
+			ratio(G.Actions[a].windup, A[a].windup, 1.01, 1.06, "greatsword " .. a .. " windup (Mordhau x1.03)")
+			ratio(G.Actions[a].release, A[a].release, 1.02, 1.08, "greatsword " .. a .. " release (x1.05)")
+			ratio(G.Actions[a].damage, A[a].damage, 1.05, 1.2, "greatsword " .. a .. " damage (about a tenth more)")
+			expect.truthy(G.Actions[a].recovery > A[a].recovery, "greatsword " .. a .. " recovers slower")
+			ratio(X.Actions[a].windup, A[a].windup, 1.09, 1.15, "battleaxe " .. a .. " windup (x1.12)")
+			ratio(X.Actions[a].release, A[a].release, 0.97, 1.03, "battleaxe " .. a .. " release (x1.0)")
+			ratio(X.Actions[a].damage, A[a].damage, 1.0, 1.1, "battleaxe " .. a .. " damage on bare flesh (about equal)")
+			expect.truthy(X.Actions[a].windup > G.Actions[a].windup, "battleaxe " .. a .. " winds up slowest")
+		end
+		ratio(G.Actions.Stab.windup, A.Stab.windup, 1.07, 1.13, "greatsword stab windup (x1.10)")
+		ratio(G.Actions.Stab.release, A.Stab.release, 0.88, 0.98, "greatsword stab release (x0.93)")
+		ratio(G.Actions.Stab.damage, A.Stab.damage, 1.1, 1.25, "greatsword stab damage (x1.0 to x1.25)")
+		ratio(X.Actions.Stab.windup, A.Stab.windup, 0.86, 0.93, "battleaxe stab windup (x0.89)")
+		ratio(X.Actions.Stab.damage, A.Stab.damage, 0.2, 0.47, "battleaxe stab damage (x0.2 to x0.47)")
+		ratio(G.Combo.Time.Strike, P.Combo.Time.Strike, 1.04, 1.1, "greatsword strike combo (x1.07)")
+		ratio(G.Stamina.MissCost.Strike, P.Stamina.MissCost.Strike, 1.15, 1.3, "greatsword miss cost (10 against 8)")
+		expect.eq(G.Stamina.Drain.Strike, P.Stamina.Drain.Strike, "greatsword drains as the longsword does")
+		expect.eq(G.Stamina.ParryNegation, P.Stamina.ParryNegation, "greatsword negates as the longsword does")
+		expect.eq(X.Stamina.ParryNegation, P.Stamina.ParryNegation, "battleaxe negates as the longsword does")
+		expect.truthy(X.Stamina.Drain.Strike > P.Stamina.Drain.Strike, "the axe is dearer to parry (this game's addition)")
+		-- through plate: Mordhau's axe does x1.3 to x1.4 the longsword's strike, the greatsword x1.1 to x1.2
+		local function throughPlate(W, a)
+			return W.Actions[a].damage * R.armorDamage("Plate", "Strike", W)
+		end
+		ratio(throughPlate(X, "Right"), throughPlate(P, "Right"), 1.3, 1.6, "battleaxe strike through plate")
+		ratio(throughPlate(G, "Right"), throughPlate(P, "Right"), 1.1, 1.3, "greatsword strike through plate")
+		expect.truthy(X.ArmorPierce > G.ArmorPierce and G.ArmorPierce > P.ArmorPierce, "the axe ignores the most armour")
+		-- shape
+		expect.truthy(G.Blade.Tip > P.Blade.Tip * 1.14, "greatsword reaches further (Mordhau x1.14 or more)")
 		expect.truthy(X.Blade.Edge > 0 and P.Blade.Edge == 0, "only the axe's edge stands off its haft")
 		expect.truthy(X.Blade.Tip - X.Blade.Base < (P.Blade.Tip - P.Blade.Base) / 2, "the axe hits with a short head")
-		local S, GS, XS = P.Stamina, G.Stamina, X.Stamina
-		expect.truthy(XS.Drain.Strike > GS.Drain.Strike and GS.Drain.Strike > S.Drain.Strike, "dearer to parry: axe > greatsword > longsword")
-		expect.truthy(GS.ParryNegation > S.ParryNegation and S.ParryNegation > XS.ParryNegation, "parries best: greatsword > longsword > axe")
-		expect.truthy(XS.AttackCost.Strike > GS.AttackCost.Strike and GS.AttackCost.Strike > S.AttackCost.Strike, "dearer to swing")
-		expect.truthy(X.ArmorPierce > G.ArmorPierce and G.ArmorPierce >= P.ArmorPierce, "the axe ignores the most armour")
-		expect.truthy(G.Combo.Time.Strike > P.Combo.Time.Strike, "greatsword chains slower")
 	end)
 
 	test("a fighter acts on its own weapon's timings and costs", function()

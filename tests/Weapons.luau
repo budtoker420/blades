@@ -104,7 +104,7 @@ function Tests.run()
 				expect.eq(standIn, assets and assets:FindFirstChild(P.Weapons[P.DefaultWeapon].Asset), name .. " borrows the default model")
 			end
 			expect.near(g.threat, g.base + (g.tip - g.base) * 0.6, name .. " threat point")
-			expect.near(g.reach, M.maxReach(math.sqrt(g.tip ^ 2 + g.edge ^ 2)), name .. " reach")
+			expect.near(g.reach, M.maxReach(math.sqrt(g.tip ^ 2 + g.edge ^ 2), name), name .. " reach")
 			expect.truthy(g.reach > g.tip, name .. " reach is beyond the blade")
 		end
 		-- a model that arrives is picked up after refresh
@@ -152,11 +152,15 @@ function Tests.run()
 				expect.eq(phase, "Release", name .. " " .. action .. " mid-release")
 				_, phase = M.poseAt(action, total + 0.01, name)
 				expect.eq(phase, "Idle", name .. " " .. action .. " after the end")
-				-- the pose at the end of the windup is a timed key: the same for every weapon
+				-- the pose at the end of the windup is a timed key: the longsword's,
+				-- carried to this weapon's stance (rest + Scale x the offset from rest)
 				local base = P.Actions[action]
 				local here = M.poseAt(action, cfg.windup, name)
 				local there = M.poseAt(action, base.windup, nil)
-				expect.truthy((here.Position - there.Position).Magnitude < 0.02, name .. " " .. action .. " windup ends where the longsword's does")
+				local stance = P.forWeapon(name).Stance
+				local scale = if stance then stance.Scale else 1
+				local want = M.idleOf(name).Position + (there.Position - M.Idle.Position) * scale
+				expect.truthy((here.Position - want).Magnitude < 0.03, name .. " " .. action .. " windup ends at the stance's version of the longsword's")
 				expect.truthy(here.LookVector:Dot(there.LookVector) > 0.999, name .. " " .. action .. " and points the same way")
 			end
 		end
@@ -173,8 +177,43 @@ function Tests.run()
 			expect.truthy((at0.Position - swing.Position).Magnitude < 1e-3, name .. " starts at its own cancel pose")
 			local done, back = M.feintPose("Right", cut, M.feintRecoverTime(), name)
 			expect.eq(back, 1, name .. " finished")
-			expect.truthy((done.Position - M.Idle.Position).Magnitude < 1e-6, name .. " ends at rest")
+			expect.truthy((done.Position - M.idleOf(name).Position).Magnitude < 1e-6, name .. " ends at its own rest")
 		end
+	end)
+
+	-- Stances (Config.Weapons[...].Stance): each weapon rests where it says.
+	test("each weapon rests in its own stance; the default weapon's is SwingMath.Idle", function()
+		expect.eq(M.idleOf(nil), M.Idle, "no weapon")
+		expect.eq(M.idleOf(P.DefaultWeapon), M.Idle, "default weapon")
+		for _, name in P.WeaponOrder do
+			local stance = P.Weapons[name].Stance
+			local idle = M.idleOf(name)
+			if stance then
+				local pos = Vector3.new(stance.Pos[1], stance.Pos[2], stance.Pos[3])
+				local dir = Vector3.new(stance.Dir[1], stance.Dir[2], stance.Dir[3]).Unit
+				expect.truthy((idle.Position - pos).Magnitude < 1e-6, name .. " rests at its Pos")
+				expect.truthy(idle.LookVector:Dot(dir) > 0.99999, name .. " points along its Dir")
+				expect.truthy(stance.Scale >= 1 and stance.Scale <= 1.25, name .. " Scale is modest")
+				expect.truthy(pos.Z < -0.9 and pos.Y < -0.6, name .. " is held low and ahead of the eye")
+			else
+				expect.eq(idle, M.Idle, name .. " has the default stance")
+			end
+			-- outside a swing, and before and after it, the weapon is at its rest
+			local pose, phase = M.poseAt("Right", -0.1, name)
+			expect.eq(phase, "Idle", name .. " before")
+			expect.eq(pose, idle, name .. " idle pose")
+			local first = M.poseAt("Right", 0, name)
+			expect.truthy((first.Position - idle.Position).Magnitude < 0.01, name .. " swing starts from rest")
+			local total = M.duration("Right", name)
+			local last = M.poseAt("Right", total - 1e-4, name)
+			expect.truthy((last.Position - idle.Position).Magnitude < 0.02, name .. " swing ends at rest")
+		end
+		-- the axe is carried more upright than the swords, further to the right
+		local axe, gs = M.idleOf("Battleaxe"), M.idleOf("Greatsword")
+		expect.truthy(axe.LookVector.Y > gs.LookVector.Y, "axe more upright")
+		expect.truthy(axe.Position.X > gs.Position.X, "axe further right")
+		-- a wider swing reaches further
+		expect.truthy(M.maxReach(1, "Battleaxe") > M.maxReach(1, nil), "wider arcs reach further")
 	end)
 
 	-- The sweep's sample points: along the weapon from base to tip, shifted
