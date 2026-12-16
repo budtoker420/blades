@@ -188,6 +188,7 @@ local function publish(model: Model, info: Info)
 		info.hitSeq = s.seq
 		info.hit = {}
 	end
+	setIfChanged(model, pub, "BladeSeq", s.seq) -- before the action: a client compares both with its own
 	setIfChanged(model, pub, "BladeAction", s.action or "")
 	setIfChanged(model, pub, "BladeStart", s.start)
 	setIfChanged(model, pub, "BladeStamina", s.stamina)
@@ -222,7 +223,8 @@ end
 local duelNote: (attacker: Model, target: Model, kind: string, flag: boolean) -> () = function() end
 
 -- Applies one hit after all checks that do not depend on who detected it.
-local function applyHit(attacker: Model, target: Model, part: BasePart, player: Player?)
+-- Returns true when the blow landed (was not parried, chambered or refused).
+local function applyHit(attacker: Model, target: Model, part: BasePart, player: Player?): any
 	local info = infoOf(attacker)
 	local s = info.rules
 	if Ragdoll.isDown(target) then
@@ -318,6 +320,7 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 			FeedbackRemote:FireClient(defender, "WrongGuard", attacker, target, 0, part.Position)
 		end
 	end
+	return true
 end
 
 ActionRemote.OnServerEvent:Connect(function(player, seq, input, pitch, claim)
@@ -346,7 +349,9 @@ ActionRemote.OnServerEvent:Connect(function(player, seq, input, pitch, claim)
 	local result = Rules.input(s, input, now(), seq, info.P, claim, true)
 	if result.kind == "Ignored" then
 		print(`[Blades] {player.Name}: {input} ({claim or "?"}) ignored: {result.reason}`)
-		-- let the client fall back to what the server has
+		-- let the client fall back to what the server has; it drops whatever
+		-- it had waiting to start when it does, so the same is dropped here
+		Rules.dropPending(s)
 		FeedbackRemote:FireClient(player, "Denied", seq, result.reason, s.action or "", s.start, s.seq)
 	end
 	publish(model, info)
@@ -408,7 +413,13 @@ HitRemote.OnServerEvent:Connect(function(player, seq, target, partName)
 			return reject(player, string.format("turned %.0f deg in %.2f s", info.turn, t - info.turnFrom))
 		end
 	end
-	applyHit(character :: Model, target, part, player)
+	if applyHit(character :: Model, target, part, player) then
+		-- the blow landed: the player's own swing freezes for the hit-stop on
+		-- their screen, so this copy of it waits the same (or it would run
+		-- ahead by that much per hit, and a long combo would be turned down)
+		Rules.delay(s, info.P.HitStop * 0.96)
+		publish(character :: Model, info)
+	end
 end)
 
 -- Combat movement: a player's WalkSpeed follows CombatRules.moveStep. Their
@@ -631,7 +642,7 @@ local function sweepDummy(dummy: Model, info: Info, root: BasePart, t: number)
 		local params = RaycastParams.new()
 		params.FilterType = Enum.RaycastFilterType.Exclude
 		params.FilterDescendantsInstances = { dummy, Dismember.folder() } -- severed limbs never stop a blade
-		info.sweep = Sweep.new(params, info.geom.base, info.geom.tip, Config.BladeSamples, info.geom.edge)
+		info.sweep = Sweep.new(params, info.geom.base, info.geom.tip, Config.BladeSamples, info.geom.edge, info.geom.span, info.geom.tipSpan)
 	end
 	local el = t - s.start
 	local key = `{s.seq}:{action}:{s.start}`

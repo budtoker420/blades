@@ -1502,10 +1502,16 @@ local function onSwingStart(model: Model)
 	if not entry then
 		return
 	end
-	entry.token += 1
-	local token = entry.token
 	local action = model:GetAttribute("BladeAction")
 	local startedAt = model:GetAttribute("BladeStart")
+	if action ~= "" and action == entry.action and typeof(startedAt) == "number" and math.abs(startedAt - entry.start) < 0.15 then
+		-- the same swing nudged a little later (hit-stop on a landed blow):
+		-- not a new swing, so no second whoosh
+		entry.start = startedAt
+		return
+	end
+	entry.token += 1
+	local token = entry.token
 	if typeof(action) ~= "string" or typeof(startedAt) ~= "number" or startedAt <= 0 then
 		return
 	end

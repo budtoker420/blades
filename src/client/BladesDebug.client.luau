@@ -142,6 +142,16 @@ local function bladePoints(sword: CFrame, base: number, tip: number, n: number, 
 	return pts
 end
 
+-- the ends of each line Sweep casts down the blade's outline besides the edge
+-- line (Sweep.outline: { up at base, up at tip } per line)
+local function outlineEnds(sword: CFrame, base: number, tip: number, lines: { { number } }?): { { Vector3 } }
+	local ends = {}
+	for _, l in lines or {} do
+		table.insert(ends, { sword * Vector3.new(0, l[1], -base), sword * Vector3.new(0, l[2], -tip) })
+	end
+	return ends
+end
+
 -- Drawing -----------------------------------------------------------------------
 -- One Channel per overlay, each with its own folder and pools. Frame items
 -- live for one frame; fading items fade out over their lifetime.
@@ -482,6 +492,10 @@ local function drawLocalSteps()
 		local colour = if hit then RED else phaseColour(phase)
 		-- the guard-to-tip ray (and its reverse) ...
 		line(bladeCh, cur[1], cur[n], colour, if hit then 3 else 2, FAN_LIFE, 0.25, false)
+		-- ... the rays down the blade's outline ...
+		for _, ends in outlineEnds(e.cf, sw.base, sw.tip, sw.lines) do
+			line(bladeCh, ends[1], ends[2], colour, 1, FAN_LIFE, 0.35, false)
+		end
 		-- ... and every sample's ray from where it was last step
 		local prev = e.prev
 		if prev then
@@ -521,6 +535,9 @@ local function drawRemoteBlade(model: Model, serverNow: number)
 	local pts = bladePoints(eye * pose, g.base, g.tip, SAMPLES, g.edge)
 	local colour = phaseColour(phase)
 	line(bladeCh, pts[1], pts[SAMPLES], colour, 3, nil, 0, true)
+	for _, ends in outlineEnds(eye * pose, g.base, g.tip, Sweep.outline(g.edge, g.span, g.tipSpan)) do
+		line(bladeCh, ends[1], ends[2], colour, 1, nil, 0.2, true)
+	end
 	for k = 1, SAMPLES do
 		dot(bladeCh, pts[k], 0.05, colour, nil, 0.2, true)
 	end
@@ -572,6 +589,9 @@ local function drawBlades(serverNow: number)
 	local pose, phase = SwingMath.poseAt(action, elapsed, weapon)
 	local pts = bladePoints(camera.CFrame * pose, geom.base, geom.tip, SAMPLES, geom.edge)
 	line(bladeCh, pts[1], pts[SAMPLES], phaseColour(phase), 1.5, nil, 0.3, true)
+	for _, ends in outlineEnds(camera.CFrame * pose, geom.base, geom.tip, Sweep.outline(geom.edge, geom.span, geom.tipSpan)) do
+		line(bladeCh, ends[1], ends[2], phaseColour(phase), 1, nil, 0.5, true)
+	end
 	-- the frozen action's whole path, and the frozen pose
 	if timeAction then
 		local eye = camera.CFrame

@@ -27,6 +27,8 @@ export type Geometry = {
 	base: number, -- hitting part: from here...
 	tip: number, -- ...to here along LookVector, studs from the pivot
 	edge: number, -- and this far off the axis along UpVector
+	span: { number }?, -- the drawn hitting part along UpVector from the axis, { lo, hi }, at base...
+	tipSpan: { number }?, -- ...and at tip (Sweep.outline); nil: the edge line alone
 	reach: number, -- furthest the tip gets from the eye (range checks)
 	threat: number, -- point along the weapon a parry is aimed at
 }
@@ -73,7 +75,8 @@ end
 local geometry: { [string]: Geometry } = {}
 
 -- Where the weapon hits. From its own model's attributes when it is there,
--- else from Config.Weapons[...].Blade.
+-- else from Config.Weapons[...].Blade; its outline (Span / TipSpan) always
+-- from Config.
 function Weapons.geometry(name: any): Geometry
 	local weapon = Weapons.resolve(name)
 	local cached = geometry[weapon]
@@ -94,6 +97,8 @@ function Weapons.geometry(name: any): Geometry
 		base = base,
 		tip = tip,
 		edge = edge,
+		span = blade.Span,
+		tipSpan = blade.TipSpan,
 		reach = SwingMath.maxReach(math.sqrt(tip * tip + edge * edge), weapon),
 		threat = base + (tip - base) * 0.6,
 	}

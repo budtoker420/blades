@@ -501,7 +501,23 @@ function Rules.input(s: State, input: string, now: number, seq: number, P: any, 
 	end
 
 	if kind == "Combo" then
-		if icfg.kind == "Parry" or not comboable(s, now, P, slack) then
+		if icfg.kind == "Parry" then
+			return ignored("no combo now")
+		end
+		if not comboable(s, now, P, slack) then
+			-- the sender's clock runs a little behind (the trip, hit-stop): its
+			-- release was still open, so there the press replaced the combo it
+			-- had waiting. Here that combo is already scheduled: swap it.
+			local c = s.combo
+			local cfg = s.action and P.Actions[s.action]
+			if lenient and c and cfg and cfg.kind ~= "Parry" and not s.stopped and now < c.began then
+				local releaseEnd = s.start + cfg.windup + cfg.release
+				if now - releaseEnd <= slack + (P.HitStop or 0) then
+					local start = releaseEnd + comboTime(s, input, P) - icfg.windup
+					s.combo = { action = input, seq = seq, start = start, began = math.max(now, start) }
+					return { kind = "Combo", action = input }
+				end
+			end
 			return ignored("no combo now")
 		end
 		if s.released then
@@ -621,6 +637,34 @@ function Rules.delay(s: State, amount: number)
 		if c then
 			c.start += amount
 			c.began += amount
+		end
+	end
+end
+
+-- Forgets whatever is waiting to start (a buffered input, a scheduled combo).
+-- The server does this when it turns an input down, as the client does on
+-- hearing so (Rules.adopt), so neither starts something the other dropped.
+function Rules.dropPending(s: State)
+	s.queued = nil
+	s.combo = nil
+end
+
+-- Takes another copy's view of this fighter's action (the client falling
+-- back to the server's): `action` ("" for none) begun at `start` as `seq`.
+-- Anything waiting to start is dropped.
+function Rules.adopt(s: State, action: string, start: number, seq: number, now: number, P: any)
+	local cfg = P.Actions[action]
+	s.queued, s.combo, s.riposte, s.stopped = nil, nil, false, false
+	if not cfg or now - start >= Rules.duration(action, P) then
+		if s.action then
+			s.action = nil
+			s.endedAt = now
+		end
+	else
+		s.action, s.start, s.seq, s.began = action, start, seq, now
+		s.released = now - start >= cfg.windup + cfg.release
+		if cfg.kind ~= "Parry" then
+			s.parryUntil = math.min(s.parryUntil, now)
 		end
 	end
 end

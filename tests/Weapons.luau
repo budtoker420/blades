@@ -103,6 +103,8 @@ function Tests.run()
 				expect.eq(isOwn, false, name .. " has no model of its own")
 				expect.eq(standIn, assets and assets:FindFirstChild(P.Weapons[P.DefaultWeapon].Asset), name .. " borrows the default model")
 			end
+			expect.eq(g.span, def.Blade.Span, name .. " outline from Config")
+			expect.eq(g.tipSpan, def.Blade.TipSpan, name .. " outline at the tip from Config")
 			expect.near(g.threat, g.base + (g.tip - g.base) * 0.6, name .. " threat point")
 			expect.near(g.reach, M.maxReach(math.sqrt(g.tip ^ 2 + g.edge ^ 2), name), name .. " reach")
 			expect.truthy(g.reach > g.tip, name .. " reach is beyond the blade")

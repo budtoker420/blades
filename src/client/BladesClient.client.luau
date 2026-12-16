@@ -18,6 +18,7 @@ local Config = require(Blades:WaitForChild("Config"))
 local SwingMath = require(Blades:WaitForChild("SwingMath"))
 local Sweep = require(Blades:WaitForChild("Sweep"))
 local Rules = require(Blades:WaitForChild("CombatRules"))
+local Prediction = require(Blades:WaitForChild("Prediction"))
 local DebugBus = require(Blades:WaitForChild("DebugBus")) -- no-op hooks unless BladesDebug is on
 local Remotes = Blades:WaitForChild("Remotes")
 local ActionRemote = Remotes:WaitForChild("Action") :: RemoteEvent
@@ -391,7 +392,7 @@ applyInputMode()
 type Swing = { action: string, elapsed: number, seq: number, total: number, hit: { [Model]: boolean } }
 
 local current: Swing? = nil
-local seq = 0
+local predict = Prediction.new() -- keeps this copy of our fighter and the server's in step
 
 -- The local fighter: CombatRules state on the server clock, predicted here
 -- and corrected by the server (Feedback, and the stamina attributes).
@@ -421,7 +422,7 @@ local walkSmooth = 1 -- eased movement scale (Rules.moveStep)
 
 local sweepParams = RaycastParams.new()
 sweepParams.FilterType = Enum.RaycastFilterType.Exclude
-local sweep = Sweep.new(sweepParams, geom.base, geom.tip, P.BladeSamples, geom.edge)
+local sweep = Sweep.new(sweepParams, geom.base, geom.tip, P.BladeSamples, geom.edge, geom.span, geom.tipSpan)
 
 -- Stamina is the server's; between its updates the local rules predict it.
 local function syncStamina(character: Model)
@@ -442,7 +443,7 @@ local function equip(character: Model?): boolean
 	local info = WeaponView.fighter(character)
 	local changed = info.name ~= myWeapon
 	myWeapon, P, geom = info.name, info.P, info.geom
-	sweep = Sweep.new(sweepParams, geom.base, geom.tip, P.BladeSamples, geom.edge)
+	sweep = Sweep.new(sweepParams, geom.base, geom.tip, P.BladeSamples, geom.edge, geom.span, geom.tipSpan)
 	buildViewmodelWeapon()
 	return changed
 end
@@ -452,6 +453,7 @@ end
 -- eases back to guard; stamina follows the server's attributes again.
 local function resetFighter()
 	fighter = Rules.new(clock(), P)
+	predict.held, predict.driftSince = nil, nil
 	current = nil
 	swingKey = ""
 	feintBack = nil
@@ -510,25 +512,15 @@ local function press(input: string)
 		return
 	end
 	local t = clock()
-	local claim = Rules.classify(fighter, input, t, P)
-	if claim == "Ignored" then
-		if Rules.kindOf(input, P) == "Parry" then
-			Rules.onParryMash(fighter, t, P) -- mashing keeps parry locked
-		end
-		return
-	end
-	local useSeq = fighter.seq -- a feint or morph belongs to the current swing
-	if claim ~= "Feint" and claim ~= "Morph" then
-		seq = math.max(seq, fighter.seq) + 1
-		useSeq = seq
-	end
+	Rules.tick(fighter, t, P)
 	local was, wasStart = fighter.action, fighter.start
-	local result = Rules.input(fighter, input, t, useSeq, P, claim)
-	if result.kind ~= "Ignored" then
-		ActionRemote:FireServer(useSeq, input, lookPitch(), claim)
+	-- a buffered attack is not sent here but when it starts (stepFighter)
+	local result, message = Prediction.press(predict, fighter, input, t, P)
+	if message then
+		ActionRemote:FireServer(message.seq, message.input, lookPitch(), message.claim)
 	end
 	local wasCfg = was and P.Actions[was]
-	if result.kind == "Feint" and not fighter.action and wasCfg and wasCfg.kind ~= "Parry" and t - wasStart < wasCfg.windup then
+	if result and result.kind == "Feint" and not fighter.action and wasCfg and wasCfg.kind ~= "Parry" and t - wasStart < wasCfg.windup then
 		feintBack = { action = was :: string, cut = t - wasStart, at = t, key = swingKey }
 	end
 end
@@ -541,6 +533,20 @@ local function stepFighter(dt: number): (Swing?, number)
 	end
 	local t = clock()
 	Rules.tick(fighter, t, P)
+	-- a buffered attack that has just started: now the server hears of it
+	local began = Prediction.step(predict, fighter)
+	if began then
+		ActionRemote:FireServer(began.seq, began.input, lookPitch(), began.claim)
+	end
+	-- and if the server's view of our action and ours have split for longer
+	-- than a trip explains, ours gives way (the swing on screen eases over)
+	local me = player.Character
+	if me then
+		local sAction, sStart, sSeq = me:GetAttribute("BladeAction"), me:GetAttribute("BladeStart"), me:GetAttribute("BladeSeq")
+		if typeof(sAction) == "string" and typeof(sStart) == "number" and typeof(sSeq) == "number" then
+			Prediction.reconcile(predict, fighter, sAction, sStart, sSeq, t, Config.Validation.DriftGrace, P)
+		end
+	end
 
 	local action = fighter.action
 	if not action then
@@ -965,20 +971,7 @@ end)
 -- The server turned down an input: take its view of our swing, unless we
 -- have pressed something newer since.
 local function resync(deniedSeq: any, action: any, start: any, serverSeq: any)
-	if deniedSeq ~= seq or typeof(action) ~= "string" or typeof(start) ~= "number" or typeof(serverSeq) ~= "number" then
-		return
-	end
-	local t = clock()
-	local cfg = P.Actions[action]
-	fighter.queued, fighter.combo, fighter.riposte, fighter.stopped = nil, nil, false, false
-	if not cfg or t - start >= SwingMath.duration(action, myWeapon) then
-		fighter.action = nil
-		fighter.endedAt = t
-	else
-		fighter.action, fighter.start, fighter.seq, fighter.began = action, start, serverSeq, t
-		fighter.released = t - start >= cfg.windup + cfg.release
-	end
-	seq = math.max(seq, serverSeq)
+	Prediction.denied(predict, fighter, deniedSeq, action, start, serverSeq, clock(), P)
 end
 
 FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage, _position, how)
@@ -1003,7 +996,7 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage, _p
 			if chamber then
 				hud:blocked(nil, true) -- our attack goes on
 			else
-				Rules.onParrySuccess(fighter, clock(), P) -- riposte now
+				Prediction.onParrySuccess(predict, fighter, clock(), P) -- riposte now (a buffered attack is it)
 				hud:blocked(fighter.parryGuard, false)
 			end
 			shake = 0.8

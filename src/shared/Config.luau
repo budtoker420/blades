@@ -236,6 +236,7 @@ Config.Validation = {
 	RangeTolerance = 3.5, -- slack on top of the weapon's geometric reach
 	StartTolerance = 0.10, -- next action may start this early
 	InputSlack = 0.08, -- feint / morph / combo windows are this lenient on the server
+	DriftGrace = 0.40, -- a client whose own action differs from the server's for this long takes the server's
 	TurnFactor = 1.35, -- attacker yaw travel may exceed the turn cap by this factor...
 	TurnSlackDeg = 25, -- ...plus this, before a hit is rejected
 }
@@ -316,6 +317,16 @@ Config.Loadout = {
 --   Blade        where it hits, studs from the grip along the weapon: Base to
 --                Tip, and Edge off the axis (an axe's edge stands off its
 --                haft). The model's own attributes win once it is imported.
+--                Span / TipSpan: how far the drawn hitting part reaches along
+--                UpVector from the weapon's axis, { lo, hi }, at Base and at
+--                Tip (the sweep casts down those sides too: Sweep.outline).
+--                Measured off the models' blade meshes, plus about 0.05 stud.
+--                Swords: widest about 0.09 either side near the guard,
+--                narrowing to the point. Axe: the edge (0.60) down to the
+--                haft (+-0.064) and the head's socket round it, which lead
+--                its thrust; the beard below the haft (to -0.23) is left out.
+--                Blades are under 0.08 thick (the axe head 0.14), so
+--                thickness is not swept.
 --                Weapons are installed 1.25 times life size (an R6 avatar's
 --                limbs are a stud thick; tools/studio/install_weapons.luau,
 --                SCALE), and these numbers are at that scale.
@@ -346,12 +357,12 @@ Config.WeaponOrder = { "Longsword", "Greatsword", "Battleaxe" }
 Config.Weapons = {
 	Longsword = {
 		Asset = "Longsword",
-		Blade = { Base = 0.4321, Tip = 3.6769, Edge = 0 },
+		Blade = { Base = 0.4321, Tip = 3.6769, Edge = 0, Span = { -0.15, 0.15 }, TipSpan = { -0.07, 0.07 } },
 		ArmorPierce = 0,
 	},
 	Greatsword = {
 		Asset = "Greatsword",
-		Blade = { Base = 0.7106, Tip = 4.6609, Edge = 0 },
+		Blade = { Base = 0.7106, Tip = 4.6609, Edge = 0, Span = { -0.15, 0.15 }, TipSpan = { -0.05, 0.05 } },
 		ArmorPierce = 0.15,
 		Stance = { Pos = { 0.36, -1.02, -1.40 }, Dir = { 0.44, 0.82, -0.36 }, Scale = 1.06 },
 		Actions = {
@@ -369,7 +380,7 @@ Config.Weapons = {
 	},
 	Battleaxe = {
 		Asset = "Battleaxe",
-		Blade = { Base = 2.7863, Tip = 3.7034, Edge = 0.6009 },
+		Blade = { Base = 2.7863, Tip = 3.7034, Edge = 0.6009, Span = { -0.15, 0.65 }, TipSpan = { -0.10, 0.65 } },
 		ArmorPierce = 0.5,
 		Stance = { Pos = { 0.66, -1.05, -1.22 }, Dir = { 0.10, 0.97, -0.22 }, Scale = 1.10 },
 		Actions = {
