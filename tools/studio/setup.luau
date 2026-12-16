@@ -96,6 +96,14 @@ if dummies then
 			end
 		end
 	end
+	-- no overhead name or health bar on dummies (players keep theirs)
+	for _, dummy in dummies:GetChildren() do
+		local humanoid = dummy:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+			humanoid.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+		end
+	end
 end
 
 return "setup done"
