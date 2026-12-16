@@ -41,6 +41,7 @@ local STANCE_BACK = 0.17 -- right leg back
 local STANCE_DRIVE = 0.12 -- extra stance depth at the peak of a release
 local LEAN_DRIVE = 0.06 -- extra forward lean at the peak of a release
 local SHIFT_SMOOTH = 0.03 -- seconds; eases the sword slide when given a Memory
+local FEINT_LEAD_TURN = 0.15 -- seconds; a feint turns the body's lead round this gently
 -- Pose jumps (given a Memory). Whenever the action pose lands somewhere its
 -- motion was not heading (a morph, combo, riposte, feint, flinch, parry, hit
 -- stop, a late start...), the body keeps an offset to what was drawn last
@@ -458,8 +459,18 @@ local function fade(off: Offset, vel: Offset, dt: number): boolean
 	return moving
 end
 
+-- A feint being drawn: `action` was dropped `cut` seconds into its windup,
+-- `since` seconds ago (see SwingMath.feintPose). Only the caller can tell a
+-- feint from a flinch or a disarm, which cancel the same way and should snap.
+-- `late`: the caller had already drawn the swing past `cut` (it saw the
+-- cancel after the windup had ended), so the pull-back does not carry on
+-- from what is on screen and the usual jump fade joins the two up.
+export type Feint = { action: string, cut: number, since: number, late: boolean? }
+
 -- Solve for an action `t` seconds in (any unknown action or out-of-range
--- time is the idle guard). `speed` is the root's horizontal speed.
+-- time is the idle guard). `speed` is the root's horizontal speed. With
+-- `feint` and no action, the sword checks the feinted swing and returns to
+-- guard (SwingMath.feintPose) instead of falling back to rest at once.
 -- With a Memory, a jump in the pose (judged from the pose itself, whatever
 -- caused it) is faded out over BLEND_TIME from what was drawn last frame,
 -- while the new motion plays on underneath: nothing pops and nothing is late.
@@ -472,7 +483,8 @@ function ThirdPerson.solveAction(
 	pitch: number,
 	speed: number?,
 	memory: Memory?,
-	gait: Gait?
+	gait: Gait?,
+	feint: Feint?
 ): Solution
 	local pose, phase, progress = SwingMath.poseAt(action, t)
 	-- the lead fades in over the first LEAD seconds so starting an action
@@ -485,6 +497,31 @@ function ThirdPerson.solveAction(
 		elseif phase == "Release" then 0
 		elseif phase == "Recovery" then smooth(progress)
 		else 1
+	local feintCfg = feint and Config.Actions[feint.action]
+	local feinting = false
+	if feint and feintCfg and phase == "Idle" and feint.since < SwingMath.feintRecoverTime() then
+		-- the pull-back carries on from the windup without a break (its sharp
+		-- check is meant), so the jump check stands down while it plays
+		feinting = not feint.late
+		local back
+		pose, back = SwingMath.feintPose(feint.action, feint.cut, feint.since)
+		-- the lead turns from the swing that was coming to the pull-back over
+		-- FEINT_LEAD_TURN seconds; that swing stops at the end of its windup
+		-- (or where the lead already was), so the body never lurches into
+		-- the release
+		local function leadTime(at: number): number
+			return at + math.clamp(at, 0, LEAD)
+		end
+		local stop = math.max(feintCfg.windup, leadTime(feint.cut))
+		local ahead = SwingMath.poseAt(feint.action, math.min(leadTime(feint.cut + feint.since), stop))
+		lead = ahead:Lerp(
+			SwingMath.feintPose(feint.action, feint.cut, feint.since + LEAD),
+			smooth(feint.since / FEINT_LEAD_TURN)
+		)
+		-- the carry goes back with the sword, from where the windup had it
+		local from = 1 - smooth(feint.cut / feintCfg.windup)
+		carry = from + (1 - from) * back
+	end
 	local tg = targetsOf(pose, pitch, lead, drive, still, carry)
 	if gait then
 		tg.roll += gait.sway * carry
@@ -494,7 +531,7 @@ function ThirdPerson.solveAction(
 		local sig = signalsOf(pose, lead, carry, drive)
 		local drawn = memory.drawn
 		local step = dt
-		if jumped(memory, sig, dt) then
+		if not feinting and jumped(memory, sig, dt) then
 			-- the motion that led here is no guide to the next frame
 			memory.sigBefore, memory.sigDt = nil, nil
 			if drawn then

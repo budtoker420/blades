@@ -534,6 +534,59 @@ function SwingMath.poseAt(action: string, t: number): (CFrame, string, number)
 	return pose, "Recovery", (t - w - r) / c
 end
 
+-- Feint recovery ------------------------------------------------------------------
+-- A feint drops the attack at once in the rules; on screen the hands check
+-- the swing and bring the sword back to guard. The sword leaves the cut at
+-- the windup's own speed and brakes to a stop over FeintCheck seconds,
+-- carrying a little further along the windup path; under that, it travels
+-- the windup path backwards to rest, eased in and out (minimum-jerk in arc
+-- length), so the grip and the blade come home on the arcs they went out on.
+-- All of it takes Config.Feint.RecoverTime. Both views draw it from here.
+SwingMath.FeintCheck = 0.08 -- seconds the hands take to brake the feinted swing
+local FEINT_RECOVER = 0.32 -- used when Config.Feint has no RecoverTime
+
+function SwingMath.feintRecoverTime(): number
+	local f = Config.Feint
+	return if f and typeof(f.RecoverTime) == "number" then f.RecoverTime else FEINT_RECOVER
+end
+
+-- The pose `since` seconds after `action` was feinted `cut` seconds into its
+-- windup, and how far the return to rest has got (0 at the cut, 1 at rest).
+-- At since = 0 it is exactly poseAt(action, cut); from RecoverTime on it is
+-- the rest pose.
+function SwingMath.feintPose(action: string, cut: number, since: number): (CFrame, number)
+	local cfg = Config.Actions[action]
+	local track = TRACKS[action]
+	local total = SwingMath.feintRecoverTime()
+	if not cfg or not track or since >= total or total <= 0 then
+		return IDLE, 1
+	end
+	since = math.max(since, 0)
+	cut = math.clamp(cut, 0, cfg.windup)
+	local L0 = lengthAt(track, cut)
+	-- the windup's speed at the cut (arc length per second)
+	local h = 1e-3
+	local lo = math.max(cut - h, 0)
+	local v0 = math.max(0, (lengthAt(track, cut + h) - lengthAt(track, lo)) / (cut + h - lo))
+	-- braking: speed falls from v0 to 0 as (1 - s/a)^2, carrying v0 * a / 3,
+	-- never past the end of the windup
+	local a = math.min(SwingMath.FeintCheck, total * 0.4)
+	local room = math.max(lengthAt(track, cfg.windup) - L0, 0)
+	if v0 * a / 3 > room then
+		a = 3 * room / v0
+	end
+	local s = math.min(since, a)
+	local carried = if a > 0 then v0 * (s - s * s / a + s * s * s / (3 * a * a)) else 0
+	-- the return runs the whole time, minimum-jerk (smootherstep), from the
+	-- furthest the brake would carry the sword; it starts so gently that
+	-- the brake reads first
+	local u = since / total
+	local back = u * u * u * (10 + u * (6 * u - 15))
+	local L = math.max(L0 + carried - (L0 + v0 * a / 3) * back, 0)
+	local pos, dir, edge = shapeAt(track, paramAt(track, L))
+	return sword(pos, dir, edge), back
+end
+
 function SwingMath.eyeFromRoot(rootCFrame: CFrame, pitch: number): CFrame
 	return rootCFrame * CFrame.new(0, Config.EyeHeight, 0) * CFrame.Angles(pitch, 0, 0)
 end

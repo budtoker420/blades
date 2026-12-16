@@ -50,6 +50,7 @@ Config.TurnCap = {
 Config.Feint = {
 	Cutoff = 0.05, -- no feint in the last 50 ms of windup (Mordhau)
 	Lockout = 0.35, -- no attack this long after a feint (Mordhau 350-400 ms)
+	RecoverTime = 0.32, -- drawn only: the sword checks and returns to guard over this long
 }
 
 Config.Morph = {

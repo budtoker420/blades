@@ -261,6 +261,11 @@ local drawnPose = SwingMath.Idle -- last pose put on screen
 local blendFrom: CFrame? = nil -- eases a jump in swing time (being parried)
 local blendLeft = 0
 local BLEND_TIME = 0.14
+-- Our own feint, while it is drawn: the swing `key` (as swingKey had it) was
+-- feinted `cut` seconds into `action` at server time `at`. The sword checks
+-- and comes back to guard (SwingMath.feintPose); a flinch or a disarm cancels
+-- the same way in the rules but is not one, so it still snaps.
+local feintBack: { action: string, cut: number, at: number, key: string }? = nil
 local walkSmooth = 1 -- eased movement scale (Rules.moveStep)
 
 local sweepParams = RaycastParams.new()
@@ -285,6 +290,7 @@ local function onCharacter(character: Model)
 	current = nil
 	fighter = Rules.new(clock(), Config)
 	swingKey = ""
+	feintBack = nil
 	walkSmooth = 1
 	task.spawn(colourArms, character)
 	for _, name in { "BladeStamina", "BladeStaminaAt", "BladeRegenAt", "BladeDisarmedUntil" } do
@@ -333,9 +339,14 @@ local function press(input: string)
 		seq = math.max(seq, fighter.seq) + 1
 		useSeq = seq
 	end
+	local was, wasStart = fighter.action, fighter.start
 	local result = Rules.input(fighter, input, t, useSeq, Config, claim)
 	if result.kind ~= "Ignored" then
 		ActionRemote:FireServer(useSeq, input, lookPitch(), claim)
+	end
+	local wasCfg = was and Config.Actions[was]
+	if result.kind == "Feint" and not fighter.action and wasCfg and wasCfg.kind ~= "Parry" and t - wasStart < wasCfg.windup then
+		feintBack = { action = was :: string, cut = t - wasStart, at = t, key = swingKey }
 	end
 end
 
@@ -351,9 +362,13 @@ local function stepFighter(dt: number): (Swing?, number)
 	local action = fighter.action
 	if not action then
 		if swingKey ~= "" then
-			-- cut short (feint, flinch, disarm): ease back to the rest pose
-			if current and lastElapsed < current.total - 0.05 then
-				blendFrom, blendLeft = drawnPose, BLEND_TIME
+			-- a feint of this swing: the render step draws the pull-back
+			if not (feintBack and feintBack.key == swingKey) then
+				feintBack = nil
+				-- cut short (flinch, disarm): ease back to the rest pose
+				if current and lastElapsed < current.total - 0.05 then
+					blendFrom, blendLeft = drawnPose, BLEND_TIME
+				end
 			end
 			swingKey = ""
 		end
@@ -365,7 +380,9 @@ local function stepFighter(dt: number): (Swing?, number)
 	local key = `{fighter.seq}:{action}:{fighter.began}`
 	if key ~= swingKey then
 		-- a new swing, combo, riposte or morph: ease in from what is on screen
+		-- (which may be a feint's pull-back, part way home)
 		blendFrom, blendLeft = drawnPose, BLEND_TIME
+		feintBack = nil
 		if not current or current.seq ~= fighter.seq then
 			swingHit = {}
 		end
@@ -615,8 +632,18 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 	stepWalk(dt)
 	stepArmorVisibility()
 	local pose, phase, progress = SwingMath.Idle, "Idle", 0
+	-- the drawn motion and how far into it (a feint goes on as its swing did)
+	local drawKey, drawT = swingKey, if swing then swing.elapsed else 0
 	if swing then
 		pose, phase, progress = SwingMath.poseAt(swing.action, swing.elapsed)
+	elseif feintBack then
+		local since = clock() - feintBack.at
+		if since < SwingMath.feintRecoverTime() then
+			pose = SwingMath.feintPose(feintBack.action, feintBack.cut, since)
+			drawKey, drawT = feintBack.key, feintBack.cut + since
+		else
+			feintBack = nil
+		end
 	end
 	capTurn(dt)
 
@@ -669,7 +696,7 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 		poseBlend:jump(blendFrom)
 		blendFrom = nil
 	end
-	local shown = poseBlend:step(dt, pose, swingKey, if swing then swing.elapsed else 0)
+	local shown = poseBlend:step(dt, pose, drawKey, drawT)
 	drawnPose = shown
 
 	-- debug: freeze the viewmodel on one moment of an action (for captures)
@@ -782,11 +809,19 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage, _p
 		if target == me then
 			Rules.onFlinched(fighter, clock(), Config)
 			hud:flinched()
+			if feintBack then -- hit as we pulled back: knocked out of it
+				feintBack = nil
+				blendFrom, blendLeft = drawnPose, BLEND_TIME
+			end
 		end
 	elseif kind == "Disarmed" then
 		if target == me then
 			Rules.onDisarmed(fighter, clock(), Config)
 			hud:disarmed()
+			if feintBack then
+				feintBack = nil
+				blendFrom, blendLeft = drawnPose, BLEND_TIME
+			end
 		elseif attacker == me then
 			hud:disarmedOther(targetName)
 		end
@@ -834,6 +869,67 @@ local held: { [Model]: CFrame } = {} -- this frame's sword, root space
 local memories: { [Model]: ThirdPerson.Memory } = {}
 local pitches: { [Model]: number } = {} -- drawn look pitch
 local motions: { [Model]: ThirdPerson.Motion } = {} -- dummies' walk and drawn root
+-- Feints, drawn as a check and a pull-back to guard (ThirdPerson.Feint):
+local seenAction: { [Model]: { action: string, start: any } } = {} -- last frame's BladeAction / BladeStart
+local feints: { [Model]: { action: string, cut: number, at: number, seenAt: number, late: boolean } } = {}
+local healths: { [Model]: number } = {}
+local hurtAt: { [Model]: number } = {} -- os.clock() its health last dropped
+
+-- An attack dropped during its windup is a feint, unless its fighter was
+-- just hurt (a flinch) or disarmed: those cancel the same way and should
+-- snap (BladesEffects tells a feint the same way for its sound). The
+-- server stamps BladeStart with the cancel, so the cut is known; the
+-- pull-back is timed from when it was seen here, so it starts from the pose
+-- on screen. A hurt seen after that (a late flinch) drops it.
+local FEINT_HURT = 0.2 -- seconds: a health drop this recent makes a cancel a flinch
+local function feintOf(model: Model, action: string, startedAt: any, serverNow: number, dt: number): ThirdPerson.Feint?
+	local prev = seenAction[model]
+	seenAction[model] = { action = action, start = startedAt }
+	local f = feints[model]
+	if action ~= "" then
+		f = nil
+	elseif prev and prev.action ~= "" then
+		f = nil
+		local cfg = Config.Actions[prev.action]
+		local hurt = hurtAt[model]
+		local disarmed = model:GetAttribute("BladeDisarmedUntil")
+		if
+			cfg
+			and cfg.kind ~= "Parry"
+			and typeof(startedAt) == "number"
+			and typeof(prev.start) == "number"
+			and startedAt > prev.start
+			and startedAt - prev.start < cfg.windup
+			and not (hurt and os.clock() - hurt < FEINT_HURT)
+			and not (typeof(disarmed) == "number" and disarmed > serverNow)
+		then
+			-- (seen after the windup had already run out here: the release was
+			-- drawn, so the pull-back starts from the windup's end and the jump
+			-- fade joins it up)
+			local at = serverNow - dt / 2
+			local drawnCut = at - prev.start
+			f = {
+				action = prev.action,
+				cut = math.min(drawnCut, cfg.windup),
+				at = at,
+				seenAt = os.clock(),
+				late = drawnCut > cfg.windup,
+			}
+		end
+	end
+	if f then
+		local hurt = hurtAt[model]
+		if serverNow - f.at >= SwingMath.feintRecoverTime() or (hurt and hurt > f.seenAt) then
+			f = nil
+		end
+	end
+	if not f then
+		feints[model] = nil
+		return nil
+	end
+	feints[model] = f
+	return { action = f.action, cut = f.cut, since = serverNow - f.at, late = f.late }
+end
 
 local function track(model: Instance)
 	if model:IsA("Model") and not remoteSwords[model] then
@@ -850,6 +946,10 @@ local function untrack(model: Instance)
 	memories[model :: Model] = nil
 	pitches[model :: Model] = nil
 	motions[model :: Model] = nil
+	seenAction[model :: Model] = nil
+	feints[model :: Model] = nil
+	healths[model :: Model] = nil
+	hurtAt[model :: Model] = nil
 end
 CollectionService:GetInstanceAddedSignal("Combatant"):Connect(track)
 CollectionService:GetInstanceRemovedSignal("Combatant"):Connect(untrack)
@@ -875,6 +975,9 @@ RunService.PreSimulation:Connect(function(dt)
 			memories[model] = nil
 			pitches[model] = nil
 			motions[model] = nil
+			seenAction[model] = nil
+			feints[model] = nil
+			healths[model] = nil
 			continue
 		end
 		local action = model:GetAttribute("BladeAction")
@@ -917,7 +1020,15 @@ RunService.PreSimulation:Connect(function(dt)
 			local v = root.AssemblyLinearVelocity
 			speed = Vector2.new(v.X, v.Z).Magnitude
 		end
-		local sol = ThirdPerson.solveAction(action :: string, t, pitch, speed, memory, gait)
+		if hum then
+			local lastHp = healths[model]
+			if lastHp and hum.Health < lastHp - 1e-3 then
+				hurtAt[model] = os.clock()
+			end
+			healths[model] = hum.Health
+		end
+		local feint = feintOf(model, action :: string, startedAt, serverNow, dt)
+		local sol = ThirdPerson.solveAction(action :: string, t, pitch, speed, memory, gait, feint)
 		-- standing still: we pose the legs; moving: the walk animation keeps
 		-- them (dummies have none: their walk is ours)
 		if ThirdPerson.apply(model, sol, true, gait ~= nil or speed < 1.5, at) then
