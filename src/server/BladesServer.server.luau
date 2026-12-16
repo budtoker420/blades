@@ -684,6 +684,17 @@ local function sweepDummy(dummy: Model, info: Info, root: BasePart, t: number)
 		info.sweepKey = key
 		info.sweep:reset()
 		info.lastT = el
+		-- a battle bot's blade passes through its teammates (they do not stop it short of a foe)
+		local team = dummy:GetAttribute("BattleTeam")
+		if team ~= nil then
+			local skip: { Instance } = { dummy, Dismember.folder() }
+			for _, other in CollectionService:GetTagged("Combatant") do
+				if other ~= dummy and other:GetAttribute("BattleTeam") == team then
+					table.insert(skip, other)
+				end
+			end
+			info.sweep.params.FilterDescendantsInstances = skip
+		end
 	end
 	local cfg = info.P.Actions[action]
 	local r0, r1 = cfg.windup, cfg.windup + cfg.release
