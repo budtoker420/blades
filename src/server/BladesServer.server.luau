@@ -35,6 +35,18 @@ local ActionRemote = Remotes.Action :: RemoteEvent
 local HitRemote = Remotes.Hit :: RemoteEvent
 local FeedbackRemote = Remotes.Feedback :: RemoteEvent
 local LookRemote = Remotes.Look :: UnreliableRemoteEvent
+-- team battle requests (Config.Battle); made here if setup.luau has not been rerun
+local BattleRemote: RemoteEvent = (function(): RemoteEvent
+	local r = Remotes:FindFirstChild("Battle")
+	if r and r:IsA("RemoteEvent") then
+		return r
+	end
+	local made = Instance.new("RemoteEvent")
+	made.Name = "Battle"
+	made.Parent = Remotes
+	return made
+end)()
+local BATTLE = Config.Battle
 
 -- Weapons differ (Config.Weapons): every fighter's Info carries its weapon,
 -- that weapon's parameters (P) and where it hits (geom), and the rules are
@@ -232,6 +244,10 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 	local s = info.rules
 	if Ragdoll.isDown(target) then
 		return -- a body on the ground: the blade passes through, a plain miss
+	end
+	local team = attacker:GetAttribute("BattleTeam")
+	if team ~= nil and team == target:GetAttribute("BattleTeam") then
+		return -- a teammate: the blade passes through (no friendly fire in a battle)
 	end
 	WeaponDrop.note(target) -- the pose its weapon is drawn in, should this blow drop it
 	local hum = alive(target)
@@ -489,6 +505,21 @@ for _, player in Players:GetPlayers() do
 	onPlayer(player)
 end
 
+-- A clean copy of the training dummy battle bots are cloned from, taken
+-- before anything dresses or moves it.
+local battleTemplate: Model? = nil
+do
+	local ground = workspace:FindFirstChild("TrainingGround")
+	local dummies = ground and ground:FindFirstChild("Dummies")
+	local source = dummies and dummies:FindFirstChild(BATTLE.Template)
+	if source and source:IsA("Model") then
+		local ok, copy = pcall(function()
+			return source:Clone()
+		end)
+		battleTemplate = if ok then copy else nil
+	end
+end
+
 -- Armour pieces follow every combatant's Armor attribute (dummies may start
 -- with one; the debug menu equips players and dummies through BladesArmor).
 Armor.start()
@@ -731,6 +762,9 @@ type Duel = {
 
 local DUEL_PAUSE = Config.Ragdoll.DuelPause -- seconds from a kill to the next round (the loser lies down for it)
 local duel: Duel? = nil
+-- the team battle (see "Team battle" below)
+local battle: Battle? = nil
+local stopBattle: () -> ()
 
 local groundParams = RaycastParams.new()
 groundParams.FilterType = Enum.RaycastFilterType.Include
@@ -913,6 +947,63 @@ local function spotByPlayer(playerRoot: BasePart, from: Vector3): CFrame
 	return CFrame.new(q.X, y + BotBrain.RootHeight, q.Z) * CFrame.Angles(0, BotBrain.yawToward(q, p), 0)
 end
 
+-- A bot's mind and body state, fighting `opp` from `spot`, at a
+-- Config.Dummy.Levels difficulty (nil: its plain personality).
+local function newBot(model: Model, info: Info, opp: Model, spot: CFrame, level: string?, t: number): Bot
+	local traits = BotBrain.skilled(BotBrain.personality(BotBrain.seedOf(model.Name)), level and D.Levels and D.Levels[level])
+	-- fight at the weapon's own measure: a longer weapon stands further off
+	traits = table.clone(traits)
+	traits.range += BotBrain.extraMeasure(info.geom) -- personalities' ranges were set for a 2.94-stud blade
+	local rng = Random.new()
+	return {
+		base = traits,
+		traits = traits,
+		rng = rng,
+		opp = opp,
+		original = model:GetPivot(),
+		spot = spot,
+		plans = {},
+		watchKey = nil,
+		watchAt = 0,
+		watchReact = traits.reaction,
+		judgedKey = nil,
+		nextAttack = 0,
+		idleFrom = nil,
+		regen = false,
+		parryAt = 0,
+		stoppedSeq = -1,
+		chainSeq = -1,
+		memory = {},
+		openKey = nil,
+		pressUntil = 0,
+		mind = BotBrain.newMind(traits.mind or D.Mind, t, traits.parryHabit),
+		guardUntil = 0,
+		manip = nil,
+		manipSeq = -1,
+		pitch = 0,
+		sentPitch = 0,
+		event = nil,
+		feintAt = nil,
+		forced = nil,
+		guard = nil,
+		baitAt = -1,
+		rangeNow = traits.range,
+		circleNow = 0,
+		backoffUntil = 0,
+		dodgeUntil = 0,
+		aimPhase = rng:NextNumber() * 2 * math.pi,
+		circleSign = traits.circleDir,
+		circleFlipAt = t + 2 + rng:NextNumber() * 3,
+		walkSmooth = 1,
+		vel = Vector3.zero,
+		oppSeen = Vector3.zero,
+		oppLast = nil,
+		sentVel = Vector3.zero,
+		sentAt = t,
+		stats = newStats(),
+	}
+end
+
 -- level / levelB: the Config.Dummy.Levels difficulty of side a / side b
 -- (nil: the plain personality). levelB means nothing against a player.
 local function beginDuel(a: Model, b: Model, player: Player?, level: string?, levelB: string?)
@@ -952,58 +1043,7 @@ local function beginDuel(a: Model, b: Model, player: Player?, level: string?, le
 	for _, side in sides do
 		local model, opp, mine, theirs, root, own = side[1], side[2], side[3], side[4], side[5], side[6]
 		local info = infoOf(model)
-		local traits = BotBrain.skilled(BotBrain.personality(BotBrain.seedOf(model.Name)), own and D.Levels and D.Levels[own])
-		-- fight at the weapon's own measure: a longer weapon stands further off
-		traits = table.clone(traits)
-		traits.range += BotBrain.extraMeasure(info.geom) -- personalities' ranges were set for a 2.94-stud blade
-		local rng = Random.new()
-		info.bot = {
-			base = traits,
-			traits = traits,
-			rng = rng,
-			opp = opp,
-			original = model:GetPivot(),
-			spot = if player then spotByPlayer(rb, ra.Position) else spot(mine, theirs, root.Position.Y),
-			plans = {},
-			watchKey = nil,
-			watchAt = 0,
-			watchReact = traits.reaction,
-			judgedKey = nil,
-			nextAttack = 0,
-			idleFrom = nil,
-			regen = false,
-			parryAt = 0,
-			stoppedSeq = -1,
-			chainSeq = -1,
-			memory = {},
-			openKey = nil,
-			pressUntil = 0,
-			mind = BotBrain.newMind(traits.mind or D.Mind, t, traits.parryHabit),
-			guardUntil = 0,
-			manip = nil,
-			manipSeq = -1,
-			pitch = 0,
-			sentPitch = 0,
-			event = nil,
-			feintAt = nil,
-			forced = nil,
-			guard = nil,
-			baitAt = -1,
-			rangeNow = traits.range,
-			circleNow = 0,
-			backoffUntil = 0,
-			dodgeUntil = 0,
-			aimPhase = rng:NextNumber() * 2 * math.pi,
-			circleSign = traits.circleDir,
-			circleFlipAt = t + 2 + rng:NextNumber() * 3,
-			walkSmooth = 1,
-			vel = Vector3.zero,
-			oppSeen = Vector3.zero,
-			oppLast = nil,
-			sentVel = Vector3.zero,
-			sentAt = t,
-			stats = newStats(),
-		}
+		info.bot = newBot(model, info, opp, if player then spotByPlayer(rb, ra.Position) else spot(mine, theirs, root.Position.Y), own, t)
 		resetBot(model, info, t)
 	end
 	setScore(BotBrain.scoreText(a.Name, 0, 0, b.Name))
@@ -1095,20 +1135,13 @@ end
 CollectionService:GetInstanceAddedSignal("Combatant"):Connect(watchCombatant)
 queueReconcile()
 
-duelNote = function(attacker: Model, target: Model, kind: string, flag: boolean)
-	local d = duel
-	local ainfo, tinfo = infos[attacker], infos[target]
-	local ab, tb = ainfo and ainfo.bot, tinfo and tinfo.bot
-	-- only the duel pair counts: hits from or on anyone else do not. Against a
-	-- player only one side is a bot, so only that side keeps stats.
-	local pair = d ~= nil and ((attacker == d.a and target == d.b) or (attacker == d.b and target == d.a))
-	if not d or not pair or not (ab or tb) or (not d.player and not (ab and tb)) then
-		return
-	end
+-- What a settled hit teaches the bots at either end of it (ab: the
+-- attacker's, tb: the target's; either may be nil).
+local function botLearn(ainfo: Info?, tinfo: Info?, ab: Bot?, tb: Bot?, kind: string, flag: boolean)
 	if kind == "Parried" or kind == "Chambered" then
 		if ab then
 			ab.event = "stuffed"
-			local stuffed = ainfo.rules.action
+			local stuffed = (ainfo :: Info).rules.action
 			if stuffed then
 				BotBrain.noteStuffed(ab.mind, stuffed) -- stop throwing what they keep stopping
 			end
@@ -1123,12 +1156,9 @@ duelNote = function(attacker: Model, target: Model, kind: string, flag: boolean)
 		end
 		return
 	end
-	if kind == "Kill" then
-		Ragdoll.hold(target) -- the loser stays down until the round resets it (resetBot)
-	end
 	if ab then
 		ab.stats.hits += 1
-		local landed = ainfo.rules.action
+		local landed = (ainfo :: Info).rules.action
 		if landed then
 			BotBrain.remember(ab.memory, landed, true) -- learn what gets through
 			BotBrain.noteLanded(ab.mind, landed)
@@ -1155,6 +1185,22 @@ duelNote = function(attacker: Model, target: Model, kind: string, flag: boolean)
 	end
 	if flag and tb then
 		tb.stats.flinched += 1
+	end
+end
+
+duelNote = function(attacker: Model, target: Model, kind: string, flag: boolean)
+	local d = duel
+	local ainfo, tinfo = infos[attacker], infos[target]
+	local ab, tb = ainfo and ainfo.bot, tinfo and tinfo.bot
+	-- only the duel pair counts: hits from or on anyone else do not. Against a
+	-- player only one side is a bot, so only that side keeps stats.
+	local pair = d ~= nil and ((attacker == d.a and target == d.b) or (attacker == d.b and target == d.a))
+	if not d or not pair or not (ab or tb) or (not d.player and not (ab and tb)) then
+		return
+	end
+	botLearn(ainfo, tinfo, ab, tb, kind, flag)
+	if kind == "Kill" then
+		Ragdoll.hold(target) -- the loser stays down until the round resets it (resetBot)
 	end
 	if kind == "Kill" and d.phase == "Fight" then
 		local t = now()
@@ -1188,58 +1234,10 @@ local function hasDefence(bot: Bot): boolean
 	return false
 end
 
--- One Heartbeat of a duelling bot: see, decide, act, turn and move.
-local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt: number)
-	local d = duel
-	local bot = info.bot
-	if not d or not bot then
-		return
-	end
-	local human = d.player
-	if human and not human.Parent then
-		endDuel() -- they left
-		return
-	end
-	if human then
-		-- follow the player across respawns; a death from anything pauses the round
-		local char = human.Character
-		if char and char ~= d.b and alive(char) then
-			d.b, bot.opp = char, char
-		end
-		if d.phase == "Fight" and not alive(d.b) then
-			d.phase = "Pause"
-			d.resumeAt = t + DUEL_PAUSE
-			bot.plans = {}
-		end
-	end
-	if d.phase == "Pause" then
-		local pRoot = if human then d.b:FindFirstChild("HumanoidRootPart") else nil
-		if human and not (alive(d.b) and pRoot and pRoot:IsA("BasePart")) then
-			-- wait for the player to be back on their feet
-			bot.vel = Vector3.zero
-			sendMove(model, bot, Vector3.zero, t)
-			return
-		end
-		if t >= d.resumeAt then
-			if human and pRoot and pRoot:IsA("BasePart") then
-				bot.spot = spotByPlayer(pRoot, root.Position)
-				d.center = pRoot.Position
-				heal(d.b)
-			end
-			d.phase = "Fight"
-			d.roundStart = t
-			for _, m in { d.a, d.b } do
-				local i = infos[m]
-				if i and i.bot then
-					resetBot(m, i, t)
-				end
-			end
-		else
-			bot.vel = Vector3.zero
-			sendMove(model, bot, Vector3.zero, t)
-		end
-		return
-	end
+-- One Heartbeat of a bot fighting bot.opp: see, decide, act, turn and move,
+-- keeping within `radius` of `center` (the duel's arena, or the battlefield).
+local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt: number, center: Vector3, radius: number)
+	local bot = info.bot :: Bot
 	local opp = bot.opp
 	local oinfo = infos[opp]
 	local oRoot = opp:FindFirstChild("HumanoidRootPart")
@@ -1247,9 +1245,6 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		bot.vel = Vector3.zero
 		sendMove(model, bot, Vector3.zero, t)
 		return
-	end
-	if human then
-		d.center = oRoot.Position -- the arena goes where the player goes
 	end
 	local s, os_ = info.rules, oinfo.rules
 	local P, OP = info.P, oinfo.P -- own and the opponent's weapon parameters
@@ -1586,8 +1581,8 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	local vel = BotBrain.steer({
 		pos = root.Position,
 		opp = oRoot.Position,
-		center = d.center,
-		radius = BotBrain.ArenaRadius,
+		center = center,
+		radius = radius,
 		range = if swinging
 			then math.min(bot.rangeNow, traits.range - 0.3)
 			elseif bot.regen
@@ -1625,13 +1620,14 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	bot.vel = BotBrain.accelerate(bot.vel, vel, stepDt, BotBrain.MoveAccelTime)
 	local obstacles = {}
 	for _, other in CollectionService:GetTagged("Combatant") do
-		local r = if other ~= model then other:FindFirstChild("HumanoidRootPart") else nil
+		-- (a body on the ground is stepped over)
+		local r = if other ~= model and not Ragdoll.isDown(other) then other:FindFirstChild("HumanoidRootPart") else nil
 		if r and r:IsA("BasePart") and (r.Position - root.Position).Magnitude < 10 then
 			table.insert(obstacles, r.Position)
 		end
 	end
 	local from = root.Position
-	local p = BotBrain.stepPosition(from, bot.vel * lunge, stepDt, d.center, BotBrain.ArenaRadius, obstacles, BotBrain.MinSeparation)
+	local p = BotBrain.stepPosition(from, bot.vel * lunge, stepDt, center, radius, obstacles, BotBrain.MinSeparation)
 	local y = groundY(p.X, p.Z, from.Y)
 	if not y or math.abs(y + BotBrain.RootHeight - from.Y) > 2 then
 		-- no ground there, or a step too steep: stay put
@@ -1650,6 +1646,602 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	end
 	sendMove(model, bot, moved, t)
 end
+
+-- One Heartbeat of a duelling bot: the round's pauses, then the fight.
+local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt: number)
+	local d = duel
+	local bot = info.bot
+	if not d or not bot then
+		return
+	end
+	local human = d.player
+	if human and not human.Parent then
+		endDuel() -- they left
+		return
+	end
+	if human then
+		-- follow the player across respawns; a death from anything pauses the round
+		local char = human.Character
+		if char and char ~= d.b and alive(char) then
+			d.b, bot.opp = char, char
+		end
+		if d.phase == "Fight" and not alive(d.b) then
+			d.phase = "Pause"
+			d.resumeAt = t + DUEL_PAUSE
+			bot.plans = {}
+		end
+	end
+	if d.phase == "Pause" then
+		local pRoot = if human then d.b:FindFirstChild("HumanoidRootPart") else nil
+		if human and not (alive(d.b) and pRoot and pRoot:IsA("BasePart")) then
+			-- wait for the player to be back on their feet
+			bot.vel = Vector3.zero
+			sendMove(model, bot, Vector3.zero, t)
+			return
+		end
+		if t >= d.resumeAt then
+			if human and pRoot and pRoot:IsA("BasePart") then
+				bot.spot = spotByPlayer(pRoot, root.Position)
+				d.center = pRoot.Position
+				heal(d.b)
+			end
+			d.phase = "Fight"
+			d.roundStart = t
+			for _, m in { d.a, d.b } do
+				local i = infos[m]
+				if i and i.bot then
+					resetBot(m, i, t)
+				end
+			end
+		else
+			bot.vel = Vector3.zero
+			sendMove(model, bot, Vector3.zero, t)
+		end
+		return
+	end
+	if human then
+		local pRoot = d.b:FindFirstChild("HumanoidRootPart")
+		if pRoot and pRoot:IsA("BasePart") then
+			d.center = pRoot.Position -- the arena goes where the player goes
+		end
+	end
+	fightStep(model, info, root, t, dt, d.center, BotBrain.ArenaRadius)
+end
+
+-- Team battle ------------------------------------------------------------------------
+-- Config.Battle (its contract is there). Two teams of bots, cloned from a
+-- training dummy, start in two lines facing each other and fight with the duel
+-- bots' mind (fightStep), each against the enemy that suits it best
+-- (BotBrain.pickTarget: near, not already crowded by its teammates, or the one
+-- swinging at it). A killed bot lies down for RespawnDelay and comes back at
+-- its team's line. A player who joins a side takes one of its bots' places;
+-- their kills and deaths count like a bot's. Teammates' blades pass through
+-- each other (applyHit). One battle at a time, and never with a duel: starting
+-- either ends the other.
+
+type BattleBot = { team: string, slot: number, downAt: number? }
+type BattlePlayer = { team: string, slot: number }
+type Battle = {
+	center: Vector3,
+	facing: Vector3, -- flat unit vector from the first team's line toward the second's
+	size: number, -- places per team
+	folder: Folder,
+	bots: { [Model]: BattleBot },
+	players: { [Player]: BattlePlayer },
+	scores: { [string]: number },
+	retargetAt: { [Model]: number },
+	serial: number, -- numbers the bots' names (a name seeds a bot's personality)
+}
+local BATTLE_RETARGET = 0.25 -- seconds between a battle bot's looks round for a better target
+
+local function publishBattle()
+	local ground = workspace:FindFirstChild("TrainingGround")
+	if not ground then
+		return
+	end
+	local b = battle
+	ground:SetAttribute("BattleRunning", b ~= nil)
+	ground:SetAttribute("BattleSize", if b then b.size else nil)
+	for _, team in BATTLE.Teams do
+		ground:SetAttribute("BattleScore" .. team, if b then b.scores[team] else nil)
+	end
+end
+
+local function notice(player: Player?, text: string)
+	if player and player.Parent then
+		BattleRemote:FireClient(player, "Notice", text)
+	end
+end
+
+-- Terrain height under (x, z), searched well above and below `near` (a
+-- start line may lie on a slope some way from where the battle was called).
+local function groundAt(x: number, z: number, near: number): number
+	local hit = workspace:Raycast(Vector3.new(x, near + 40, z), Vector3.new(0, -120, 0), groundParams)
+	return if hit then hit.Position.Y else near - BotBrain.RootHeight
+end
+
+-- The root CFrame of place `slot` in `team`'s line, facing the other line.
+local function slotSpot(b: Battle, team: string, slot: number): CFrame
+	local sign = if team == BATTLE.Teams[1] then -1 else 1
+	local lineCenter = b.center + b.facing * (sign * BATTLE.Gap / 2)
+	local facing = b.facing * -sign
+	local spots = BotBrain.lineSpots(lineCenter, facing, b.size, BATTLE.Spacing)
+	local p = spots[math.clamp(slot, 1, math.max(#spots, 1))] or lineCenter
+	local pos = Vector3.new(p.X, groundAt(p.X, p.Z, b.center.Y) + BotBrain.RootHeight, p.Z)
+	return CFrame.new(pos) * CFrame.Angles(0, BotBrain.yawToward(pos, pos + facing), 0)
+end
+
+-- In the fight and worth swinging at: alive, standing, on a side.
+local function fightable(model: Model?): boolean
+	if not model or not alive(model) or Ragdoll.isDown(model) or model:GetAttribute("BattleTeam") == nil then
+		return false
+	end
+	local root = model:FindFirstChild("HumanoidRootPart")
+	return root ~= nil and root:IsA("BasePart")
+end
+
+local function spawnBattleBot(b: Battle, team: string, slot: number, t: number): Model?
+	local template = battleTemplate
+	if not template then
+		return nil
+	end
+	b.serial += 1
+	local model = template:Clone()
+	model.Name = `{team} {b.serial}`
+	for name in model:GetAttributes() do
+		model:SetAttribute(name, nil) -- none of the training dummy's roles or loadout
+	end
+	model:SetAttribute("IsDummy", true)
+	model:SetAttribute("BattleTeam", team)
+	model:SetAttribute(Weapons.Attribute, Weapons.resolve(BATTLE.Weapons[rng:NextInteger(1, #BATTLE.Weapons)]))
+	local armor = BATTLE.Armor and BATTLE.Armor[team]
+	if armor and Config.Armor[armor] then
+		model:SetAttribute("Armor", armor)
+	end
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+		hum.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+		hum.Health = hum.MaxHealth
+	end
+	local root = model:FindFirstChild("HumanoidRootPart")
+	if not root or not root:IsA("BasePart") then
+		model:Destroy()
+		return nil
+	end
+	CollectionService:AddTag(model, "Combatant")
+	local spot = slotSpot(b, team, slot)
+	placeRoot(model, root, spot)
+	model.Parent = b.folder
+	local info = infoOf(model)
+	info.bot = newBot(model, info, model, spot, BATTLE.Level, t) -- no foe yet: it looks round on its first step
+	resetBot(model, info, t)
+	b.bots[model] = { team = team, slot = slot }
+	b.retargetAt[model] = 0
+	return model
+end
+
+local function removeBattleBot(b: Battle, model: Model)
+	b.bots[model] = nil
+	b.retargetAt[model] = nil
+	if Ragdoll.isDown(model) then
+		Ragdoll.up(model) -- takes its dropped weapon and severed limbs with it
+	end
+	infos[model] = nil
+	model:Destroy()
+end
+
+-- Each team keeps `size` places: its players' and, in the rest, bots. A bot
+-- standing in a player's place gives it up first; one lying down before one
+-- on its feet.
+local function balanceBattle(b: Battle, t: number)
+	for _, team in BATTLE.Teams do
+		local taken: { [number]: boolean } = {}
+		local nPlayers = 0
+		for _, p in b.players do
+			if p.team == team then
+				taken[p.slot] = true
+				nPlayers += 1
+			end
+		end
+		local bots = {}
+		for model, entry in b.bots do
+			if entry.team == team then
+				table.insert(bots, model)
+			end
+		end
+		local function giveUp(model: Model): number
+			local e = b.bots[model]
+			return (if taken[e.slot] then 2 else 0) + (if e.downAt or Ragdoll.isDown(model) then 1 else 0)
+		end
+		table.sort(bots, function(x, y)
+			local gx, gy = giveUp(x), giveUp(y)
+			if gx ~= gy then
+				return gx > gy
+			end
+			return b.bots[x].slot > b.bots[y].slot
+		end)
+		local wanted = math.max(0, b.size - nPlayers)
+		local i = 1
+		while #bots - (i - 1) > wanted do
+			removeBattleBot(b, bots[i])
+			i += 1
+		end
+		local have = #bots - (i - 1)
+		if have < wanted then
+			for j = i, #bots do
+				taken[b.bots[bots[j]].slot] = true
+			end
+			local slot = 1
+			while have < wanted do
+				while taken[slot] do
+					slot += 1
+				end
+				taken[slot] = true
+				if spawnBattleBot(b, team, slot, t) then
+					have += 1
+				else
+					break
+				end
+			end
+		end
+	end
+end
+
+local function placeInBattle(b: Battle, player: Player, character: Model)
+	local entry = b.players[player]
+	if not entry then
+		return
+	end
+	character:SetAttribute("BattleTeam", entry.team)
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if root and root:IsA("BasePart") then
+		placeRoot(character, root, slotSpot(b, entry.team, entry.slot))
+	end
+	heal(character)
+end
+
+local function leaveBattle(player: Player, quiet: boolean?)
+	local b = battle
+	player:SetAttribute("BattleTeam", nil)
+	local char = player.Character
+	if char then
+		char:SetAttribute("BattleTeam", nil)
+	end
+	if b and b.players[player] then
+		b.players[player] = nil
+		balanceBattle(b, now()) -- a bot takes the place back
+		if not quiet then
+			notice(player, "You left the battle")
+		end
+	end
+end
+
+local function joinBattle(player: Player, team: any)
+	local b = battle
+	if not b then
+		return notice(player, "No battle is running: start one first")
+	end
+	if typeof(team) ~= "string" or not table.find(BATTLE.Teams, team) then
+		return
+	end
+	local current = b.players[player]
+	if current and current.team == team then
+		return notice(player, `You are already on {team}`)
+	end
+	if current then
+		b.players[player] = nil -- switching sides: give the old place back first
+	end
+	local used: { [number]: boolean } = {}
+	for _, p in b.players do
+		if p.team == team then
+			used[p.slot] = true
+		end
+	end
+	local slot = 1
+	while used[slot] do
+		slot += 1
+	end
+	b.players[player] = { team = team, slot = slot }
+	player:SetAttribute("BattleTeam", team)
+	balanceBattle(b, now())
+	local char = player.Character
+	if char and alive(char) then
+		placeInBattle(b, player, char)
+	end
+	notice(player, `You joined {team}`)
+end
+
+stopBattle = function()
+	local b = battle
+	if not b then
+		return
+	end
+	battle = nil
+	for player in b.players do
+		player:SetAttribute("BattleTeam", nil)
+		local char = player.Character
+		if char then
+			char:SetAttribute("BattleTeam", nil)
+		end
+	end
+	for model in b.bots do
+		removeBattleBot(b, model)
+	end
+	b.folder:Destroy()
+	publishBattle()
+end
+
+-- A battle `size` a side, its field `Ahead` in front of `by` (the player who
+-- asked), the lines left and right of their view so they watch the clash.
+local function startBattle(size: number, by: Player?)
+	local root = by and by.Character and by.Character:FindFirstChild("HumanoidRootPart")
+	local origin, look
+	if root and root:IsA("BasePart") then
+		origin, look = root.Position, root.CFrame.LookVector
+	else
+		local spawn = workspace:FindFirstChildWhichIsA("SpawnLocation", true)
+		origin, look = if spawn then spawn.Position else Vector3.zero, Vector3.new(0, 0, -1)
+	end
+	look *= Vector3.new(1, 0, 1)
+	look = if look.Magnitude > 1e-3 then look.Unit else Vector3.new(0, 0, -1)
+	-- duels and the old battle make way
+	endDuel()
+	for _, model in CollectionService:GetTagged("Combatant") do
+		if model:GetAttribute("BotOpponent") ~= nil then
+			model:SetAttribute("BotOpponent", nil)
+		end
+	end
+	local keep: { [Player]: BattlePlayer } = if battle then (battle :: Battle).players else {}
+	stopBattle()
+	local c = origin + look * BATTLE.Ahead
+	local folder = Instance.new("Folder")
+	folder.Name = "Battle"
+	folder.Archivable = false
+	folder.Parent = workspace
+	local b: Battle = {
+		center = Vector3.new(c.X, groundAt(c.X, c.Z, origin.Y), c.Z),
+		facing = Vector3.new(-look.Z, 0, look.X), -- to the right of the view
+		size = size,
+		folder = folder,
+		bots = {},
+		players = {},
+		scores = {},
+		retargetAt = {},
+		serial = 0,
+	}
+	for _, team in BATTLE.Teams do
+		b.scores[team] = 0
+	end
+	battle = b
+	-- a restart keeps everyone on the side they were on
+	for player, entry in keep do
+		if player.Parent then
+			b.players[player] = { team = entry.team, slot = math.min(entry.slot, size) }
+			player:SetAttribute("BattleTeam", entry.team)
+		end
+	end
+	balanceBattle(b, now())
+	for player in b.players do
+		local char = player.Character
+		if char and alive(char) then
+			placeInBattle(b, player, char)
+		end
+	end
+	publishBattle()
+end
+
+-- Settles what a hit means for the battle; true when either side of it is
+-- in the battle (then the duel has nothing to do with it).
+local function battleNote(attacker: Model, target: Model, kind: string, flag: boolean): boolean
+	local b = battle
+	if not b then
+		return false
+	end
+	local ta, tt = attacker:GetAttribute("BattleTeam"), target:GetAttribute("BattleTeam")
+	if ta == nil and tt == nil then
+		return false
+	end
+	local ainfo, tinfo = infos[attacker], infos[target]
+	local ab = if b.bots[attacker] and ainfo then ainfo.bot else nil
+	local tb = if b.bots[target] and tinfo then tinfo.bot else nil
+	botLearn(ainfo, tinfo, ab, tb, kind, flag)
+	if kind == "Kill" then
+		local entry = b.bots[target]
+		if entry then
+			Ragdoll.hold(target) -- lies there until its respawn (battleStep)
+			entry.downAt = now()
+			if tb then
+				tb.plans = {}
+			end
+		end
+		if ab then
+			ab.stats.kills += 1
+		end
+		if typeof(ta) == "string" and b.scores[ta] and tt ~= nil and tt ~= ta then
+			b.scores[ta] += 1
+			publishBattle()
+		end
+	end
+	return true
+end
+do
+	local duelOnly = duelNote
+	duelNote = function(attacker: Model, target: Model, kind: string, flag: boolean)
+		if not battleNote(attacker, target, kind, flag) then
+			duelOnly(attacker, target, kind, flag)
+		end
+	end
+end
+
+-- The enemy a battle bot should fight now (nil: none in sight).
+local function chooseTarget(b: Battle, model: Model, team: string, root: BasePart, current: Model?, t: number): Model?
+	local candidates = {}
+	for _, other in CollectionService:GetTagged("Combatant") do
+		local theirs = other:GetAttribute("BattleTeam")
+		if other == model or theirs == nil or theirs == team or not other:IsA("Model") or not fightable(other) then
+			continue
+		end
+		local r = other:FindFirstChild("HumanoidRootPart") :: BasePart
+		local attackers = 0
+		for m, e in b.bots do
+			if m ~= model and e.team == team then
+				local i = infos[m]
+				if i and i.bot and i.bot.opp == other then
+					attackers += 1
+				end
+			end
+		end
+		-- swinging at this bot, and close enough to land it
+		local threat = false
+		local oi = infos[other]
+		if oi and attackKey(oi.rules, t, oi.P) then
+			local off = (root.Position - r.Position) * Vector3.new(1, 0, 1)
+			if off.Magnitude <= oi.geom.reach + 2 then
+				if b.bots[other] and oi.bot then
+					threat = oi.bot.opp == model
+				else
+					local look = r.CFrame.LookVector * Vector3.new(1, 0, 1)
+					threat = off.Magnitude < 1e-3 or (look.Magnitude > 1e-3 and look.Unit:Dot(off.Unit) > 0.7)
+				end
+			end
+		end
+		table.insert(candidates, { key = other, pos = r.Position, attackers = attackers, threat = threat })
+	end
+	return BotBrain.pickTarget(root.Position, current, candidates)
+end
+
+-- A new foe: what it was watching of the old one no longer applies (its own
+-- attack's follow-ups still do).
+local function switchTarget(bot: Bot, target: Model)
+	bot.opp = target
+	local keep = {}
+	for _, plan in bot.plans do
+		if plan.kind == "Follow" then
+			table.insert(keep, plan)
+		end
+	end
+	bot.plans = keep
+	bot.watchKey, bot.judgedKey, bot.openKey = nil, nil, nil
+	bot.guard = nil
+	bot.oppSeen, bot.oppLast = Vector3.zero, nil
+	bot.pressUntil, bot.dodgeUntil = 0, 0
+end
+
+-- One Heartbeat of a battle bot: look round for the best foe now and then
+-- (at once when its foe falls), then fight it.
+local function battleThink(model: Model, info: Info, root: BasePart, t: number, dt: number)
+	local b = battle
+	local bot = info.bot
+	local entry = b and b.bots[model]
+	if not b or not bot or not entry then
+		return
+	end
+	local current = if bot.opp ~= model and fightable(bot.opp) then bot.opp else nil
+	if not current or t >= (b.retargetAt[model] or 0) then
+		b.retargetAt[model] = t + BATTLE_RETARGET * (0.8 + 0.4 * bot.rng:NextNumber())
+		local target = chooseTarget(b, model, entry.team, root, current, t)
+		if target and target ~= bot.opp then
+			switchTarget(bot, target)
+		elseif not target and bot.opp ~= model then
+			switchTarget(bot, model) -- nobody to fight: stand
+		end
+	end
+	if bot.opp == model then
+		bot.vel = Vector3.zero
+		sendMove(model, bot, Vector3.zero, t)
+		return
+	end
+	fightStep(model, info, root, t, dt, b.center, BATTLE.Radius)
+end
+
+-- Once a Heartbeat: fallen bots come back at their line, and anyone gone
+-- leaves the battle.
+local function battleStep(t: number)
+	local b = battle
+	if not b then
+		return
+	end
+	for model, entry in b.bots do
+		if not model.Parent then
+			b.bots[model] = nil
+			b.retargetAt[model] = nil
+			infos[model] = nil
+			continue
+		end
+		if not entry.downAt and Ragdoll.isDown(model) then
+			Ragdoll.hold(model) -- downed some other way: it still waits for its respawn
+			entry.downAt = t
+		end
+		if entry.downAt and t >= entry.downAt + BATTLE.RespawnDelay then
+			entry.downAt = nil
+			local info = infos[model]
+			if info and info.bot then
+				info.bot.spot = slotSpot(b, entry.team, entry.slot)
+				resetBot(model, info, t) -- stands it up whole, there, at full health
+				switchTarget(info.bot, model)
+				b.retargetAt[model] = 0
+			end
+		end
+	end
+	for player in b.players do
+		if not player.Parent then
+			b.players[player] = nil
+			balanceBattle(b, t)
+		end
+	end
+end
+
+local battleAsked: { [Player]: number } = {}
+BattleRemote.OnServerEvent:Connect(function(player, kind, value)
+	local t = os.clock()
+	if t - (battleAsked[player] or -math.huge) < BATTLE.Cooldown then
+		return notice(player, "Too quick: try again in a moment")
+	end
+	battleAsked[player] = t
+	if kind == "Start" then
+		local size = if typeof(value) == "number" and value == value then math.floor(value) else BATTLE.TeamSize
+		size = math.clamp(size, BATTLE.MinTeamSize, BATTLE.MaxTeamSize)
+		if not battleTemplate then
+			return notice(player, `No battle: the training dummy {BATTLE.Template} is missing`)
+		end
+		startBattle(size, player)
+		notice(player, `Battle started: {size} a side`)
+	elseif kind == "Stop" then
+		if battle then
+			stopBattle()
+			notice(player, "Battle stopped")
+		end
+	elseif kind == "Join" then
+		joinBattle(player, value)
+	elseif kind == "Leave" then
+		leaveBattle(player)
+	end
+end)
+
+-- a joined player comes back on their side's line after every respawn
+local function onBattlePlayer(player: Player)
+	player.CharacterAdded:Connect(function(character)
+		task.defer(function()
+			local b = battle
+			if b and b.players[player] and character.Parent then
+				character:WaitForChild("HumanoidRootPart", 5)
+				if battle == b and player.Character == character then
+					placeInBattle(b, player, character)
+				end
+			end
+		end)
+	end)
+end
+Players.PlayerAdded:Connect(onBattlePlayer)
+for _, player in Players:GetPlayers() do
+	onBattlePlayer(player)
+end
+Players.PlayerRemoving:Connect(function(player)
+	battleAsked[player] = nil
+	leaveBattle(player, true)
+end)
+publishBattle()
 
 local function duelStatus(): { [string]: any }
 	local d = duel
@@ -1696,6 +2288,7 @@ controlFunction().OnInvoke = function(command: any, nameA: any, nameB: any, extr
 			out.error = "Start needs the names of two different dummies"
 			return out
 		end
+		stopBattle()
 		endDuel()
 		a:SetAttribute("BotOpponent", b.Name)
 		b:SetAttribute("BotOpponent", a.Name)
@@ -1718,6 +2311,7 @@ controlFunction().OnInvoke = function(command: any, nameA: any, nameB: any, extr
 			out.error = "Challenge needs a dummy's name and a living player"
 			return out
 		end
+		stopBattle()
 		endDuel()
 		for _, model in CollectionService:GetTagged("Combatant") do
 			if model:GetAttribute("BotOpponent") ~= nil then
@@ -1744,6 +2338,7 @@ end
 
 RunService.Heartbeat:Connect(function(dt)
 	local t = now()
+	battleStep(t)
 	for _, model in CollectionService:GetTagged("Combatant") do
 		if not model:IsA("Model") or not alive(model) then
 			continue
@@ -1763,7 +2358,9 @@ RunService.Heartbeat:Connect(function(dt)
 		local root = model:FindFirstChild("HumanoidRootPart") :: BasePart?
 		if model:GetAttribute("IsDummy") then
 			if root then
-				if info.bot then
+				if battle and battle.bots[model] then
+					battleThink(model, info, root, t, dt)
+				elseif info.bot then
 					duelThink(model, info, root, t, dt)
 				else
 					think(model, info, root, t, dt)
