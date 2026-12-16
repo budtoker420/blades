@@ -266,14 +266,28 @@ Config.Dummy = {
 	-- parried, set-ups, feinting more at one who bites, guarding later once
 	-- baited); a bot without a level has Dummy.Mind.
 	Levels = {
-		Easy = { Reaction = 1.4, Timing = 1.5, Tempo = 1.4, Tricks = 0.6, Parry = 0.6, Riposte = 0.4, GuardRead = 0.6, Punish = 0, Adapt = 0, Dodge = 0, Mind = 0.15 },
-		Normal = { Reaction = 1, Timing = 1, Tempo = 1, Tricks = 1, Parry = 0.85, GuardRead = 0.85, Punish = 0.35, Adapt = 0.3, Dodge = 0.1, Mind = 0.5 },
-		Hard = { Reaction = 0.75, Timing = 0.6, Tempo = 0.75, Tricks = 1.3, Parry = 0.93, Riposte = 0.85, GuardRead = 0.95, Punish = 0.75, Adapt = 0.7, Dodge = 0.3, Mind = 0.8 },
-		Brutal = { Reaction = 0.55, Timing = 0.35, Tempo = 0.55, Tricks = 1.5, Parry = 0.98, Riposte = 0.97, GuardRead = 0.99, Punish = 0.95, Adapt = 1, Dodge = 0.5, Mind = 1 },
+		Easy = { Reaction = 1.4, Timing = 1.5, Tempo = 1.4, Tricks = 0.6, Parry = 0.6, Riposte = 0.4, GuardRead = 0.6, Punish = 0, Adapt = 0, Dodge = 0, Mind = 0.15, Manip = 0, ManipRead = 0.1 },
+		Normal = { Reaction = 1, Timing = 1, Tempo = 1, Tricks = 1, Parry = 0.85, GuardRead = 0.85, Punish = 0.35, Adapt = 0.3, Dodge = 0.1, Mind = 0.5, Manip = 0.2, ManipRead = 0.35 },
+		Hard = { Reaction = 0.75, Timing = 0.6, Tempo = 0.75, Tricks = 1.3, Parry = 0.93, Riposte = 0.85, GuardRead = 0.95, Punish = 0.75, Adapt = 0.7, Dodge = 0.3, Mind = 0.8, Manip = 0.45, ManipRead = 0.65 },
+		Brutal = { Reaction = 0.55, Timing = 0.35, Tempo = 0.55, Tricks = 1.5, Parry = 0.98, Riposte = 0.97, GuardRead = 0.99, Punish = 0.95, Adapt = 1, Dodge = 0.5, Mind = 1, Manip = 0.7, ManipRead = 0.9 },
 	},
 	LevelOrder = { "Easy", "Normal", "Hard", "Brutal" },
 	ChallengeLevel = "Hard", -- a bot that duels a player, unless told otherwise
 	Mind = 0.5,
+	-- Swing manipulation: turning into a swing makes its blade arrive early
+	-- (an accel), turning away makes it late (a drag). Manip: chance a bot
+	-- does one or the other with an attack (a level's Manip, else this).
+	-- ManipTurn: how far it turns, degrees (it obeys the turn caps like
+	-- anyone; measured, it shifts a sideways strike about 0.05 s either way,
+	-- an Overhead or Under up to 0.016 s sooner or 0.01 to 0.065 s later, and
+	-- every turn still connects from the far end of its range: more misses
+	-- from there). ManipRead: chance a
+	-- bot times its parry on the swing as it really comes; otherwise it
+	-- parries by habit, early or late, and an accel or a drag that goes the
+	-- other way gets through.
+	Manip = 0.2,
+	ManipRead = 0.35,
+	ManipTurn = { Yaw = 40, Pitch = 20 },
 	TurnRate = 120, -- degrees per second when FaceTarget is on
 	SightRange = 14,
 }

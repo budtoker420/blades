@@ -75,6 +75,11 @@ type Bot = {
 	forced: string?, -- the attack to throw as soon as it can (after a feint)
 	guard: { key: string?, began: number, checkAt: number }?, -- its last guard, until judged
 	baitAt: number, -- the Bait intent it has already shown its fake in
+	guardUntil: number, -- when its last guard's window closed (or will)
+	manip: string?, -- "Accel" / "Drag": how it is turning its current attack `manipSeq`
+	manipSeq: number,
+	pitch: number, -- its look pitch (LookPitch attribute), eased; only manipulation moves it
+	sentPitch: number,
 	rangeNow: number, -- eased fighting distance...
 	circleNow: number, -- ...and circling speed
 	backoffUntil: number, -- stepping out after being parried
@@ -639,7 +644,9 @@ local function sweepDummy(dummy: Model, info: Info, root: BasePart, t: number)
 	local r0, r1 = cfg.windup, cfg.windup + cfg.release
 	local results = {}
 	if cfg.kind ~= "Parry" and not s.stopped and el > r0 and info.lastT < r1 then
-		local eye = SwingMath.eyeFromRoot(root.CFrame, 0)
+		-- a bot looks level unless it is turning a swing (LookPitch, as players')
+		local pitch = dummy:GetAttribute("LookPitch")
+		local eye = SwingMath.eyeFromRoot(root.CFrame, if typeof(pitch) == "number" then pitch else 0)
 		local t0, t1 = math.max(info.lastT, r0), math.min(el, r1 - 1e-6)
 		local steps = math.clamp(math.ceil((t1 - t0) * Config.SubstepHz), 1, Config.MaxSubsteps)
 		for i = (info.lastT < r0 and 0 or 1), steps do
@@ -748,6 +755,10 @@ local function newStats(): { [string]: number }
 		staminaLows = 0,
 		baited = 0,
 		bites = 0,
+		accels = 0,
+		drags = 0,
+		dragged = 0,
+		rushed = 0,
 		minStamina = Config.Stamina.Max,
 	}
 end
@@ -849,6 +860,8 @@ local function resetBot(model: Model, info: Info, t: number)
 	bot.mind.script = {}
 	bot.mind.until_ = t -- choose afresh
 	bot.rangeNow, bot.circleNow = bot.traits.range, 0
+	bot.manip, bot.pitch, bot.sentPitch = nil, 0, 0
+	model:SetAttribute("LookPitch", 0)
 	bot.backoffUntil = 0
 	bot.walkSmooth = 1
 end
@@ -949,7 +962,12 @@ local function beginDuel(a: Model, b: Model, player: Player?, level: string?, le
 			memory = {},
 			openKey = nil,
 			pressUntil = 0,
-			mind = BotBrain.newMind(traits.mind or D.Mind, t),
+			mind = BotBrain.newMind(traits.mind or D.Mind, t, traits.parryHabit),
+			guardUntil = 0,
+			manip = nil,
+			manipSeq = -1,
+			pitch = 0,
+			sentPitch = 0,
 			event = nil,
 			feintAt = nil,
 			forced = nil,
@@ -1100,6 +1118,21 @@ duelNote = function(attacker: Model, target: Model, kind: string, flag: boolean)
 	end
 	if tb then
 		tb.event = "hurt"
+		-- how the blow got past its guard: after the guard had closed (a drag,
+		-- or just a slow swing) or before it was up (an accel, or a late read)
+		local since = now() - tb.guardUntil
+		if since > 0 and since < 0.35 then
+			BotBrain.noteDragged(tb.mind)
+			tb.stats.dragged += 1
+		elseif not tb.guard then
+			for _, plan in tb.plans do
+				if plan.kind == "Parry" then
+					BotBrain.noteRushed(tb.mind)
+					tb.stats.rushed += 1
+					break
+				end
+			end
+		end
 	end
 	if flag and tb then
 		tb.stats.flinched += 1
@@ -1248,6 +1281,7 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 				action = action,
 				hitAt = BotBrain.hitEta(action, releaseAt, OP),
 				free = s.action == nil and t >= s.lockUntil,
+				lead = BotBrain.parryLeadFor(mind, traits, rng :: any, P),
 				stamina = stamina,
 			}, traits, rng :: any, P)
 			if plan then
@@ -1317,6 +1351,7 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 					if plan.kind == "Parry" then
 						local parry = P.Actions.Parry
 						bot.guard = { key = plan.key, began = t, checkAt = t + parry.windup + parry.release + P.Parry.LateTolerance }
+						bot.guardUntil = (bot.guard :: any).checkAt
 					end
 				end
 			end
@@ -1439,6 +1474,14 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 			bot.stats.attacks += 1
 			BotBrain.remember(bot.memory, action :: string, false)
 			BotBrain.noteAttack(mind, action :: string)
+			-- an accel or a drag, for an attack it means to land
+			bot.manip, bot.manipSeq = nil, s.seq
+			if not (follow and follow.input == "Feint") then
+				bot.manip = BotBrain.chooseManip(mind, traits, rng :: any, action :: string, P)
+				if bot.manip then
+					bot.stats[if bot.manip == "Accel" then "accels" else "drags"] += 1
+				end
+			end
 			if follow then
 				if follow.combo and rng:NextNumber() < D.ComboFollow then
 					-- open a named combo rather than any second attack
@@ -1462,7 +1505,29 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	local rate = BotBrain.turnRate(traits.turnRate, Rules.turnCap(s, t, P))
 	local want = BotBrain.yawToward(root.Position, oRoot.Position)
 		+ math.rad(traits.aimError) * math.sin(t * 1.3 + bot.aimPhase)
+	-- swing manipulation: turned into its swing (accel) or away from it (drag)
+	local turnYaw, turnPitch = 0, 0
+	if bot.manip and s.action and s.seq == bot.manipSeq and not s.stopped then
+		local phase, el = Rules.phaseOf(s, t, P)
+		local cfg = P.Actions[s.action]
+		local progress = if phase == "Windup"
+			then el / cfg.windup
+			elseif phase == "Release" then (el - cfg.windup) / cfg.release
+			else 0
+		turnYaw, turnPitch = BotBrain.manipOffset(bot.manip, s.action, phase, progress, D.ManipTurn)
+	else
+		bot.manip = nil
+	end
+	want += math.rad(turnYaw)
 	local yaw = BotBrain.turnStep(yawOf(root.CFrame), want, rate, stepDt)
+	-- its look pitch follows at the turn cap's pace and is published as a player's is
+	local cap = Rules.turnCap(s, t, P)
+	local pitchStep = math.rad(if cap then cap.Y else 240) * stepDt
+	bot.pitch += math.clamp(math.rad(turnPitch) - bot.pitch, -pitchStep, pitchStep)
+	if math.abs(bot.pitch - bot.sentPitch) > 0.02 or (bot.pitch == 0 and bot.sentPitch ~= 0) then
+		bot.sentPitch = bot.pitch
+		model:SetAttribute("LookPitch", bot.pitch)
+	end
 
 	-- hold range, drift sideways, keep off the arena edge and other fighters
 	if t >= bot.circleFlipAt then

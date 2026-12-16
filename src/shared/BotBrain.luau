@@ -51,6 +51,7 @@ export type Traits = {
 	moveSpeed: number, -- studs/s
 	circleSpeed: number, -- studs/s sideways while in range
 	circleDir: number, -- +1 / -1
+	parryHabit: number, -- 0 guards early (nervous), 1 late: where an unread swing finds it
 	-- set by a difficulty level (BotBrain.skilled); absent on a plain personality
 	parryCap: number?, -- parrySkill never goes above this (0.85 without a level)
 	guardRead: number?, -- chance to pick a guard that stops the attack (else Dummy.GuardRead)
@@ -58,6 +59,8 @@ export type Traits = {
 	adapt: number?, -- how much it favours the attacks that have been landing
 	dodge: number?, -- chance to also step out of reach of a noticed attack
 	mind: number?, -- 0 to 1: how much it plays the opponent (Mind); else Dummy.Mind
+	manip: number?, -- chance to accel or drag an attack; else Dummy.Manip
+	manipRead: number?, -- chance to time a parry on the swing as it really comes; else Dummy.ManipRead
 }
 
 -- What a bot has learned in this duel: per attack, how often it threw it and
@@ -106,6 +109,7 @@ function BotBrain.personality(seed: number): Traits
 		moveSpeed = range(6, 8),
 		circleSpeed = range(0.8, 2.2),
 		circleDir = if r:NextNumber() < 0.5 then -1 else 1,
+		parryHabit = range(0, 0.4), -- most fighters guard too soon rather than too late
 	}
 end
 
@@ -174,6 +178,8 @@ function BotBrain.skilled(traits: Traits, level: any): Traits
 	t.adapt = level.Adapt
 	t.dodge = level.Dodge
 	t.mind = level.Mind
+	t.manip = level.Manip
+	t.manipRead = level.ManipRead
 	t.chamberSkill = math.max(0, math.min(t.chamberSkill, (t.parryCap or 0.85) + 0.1 - t.parrySkill))
 	local follow = t.feint + t.morph + t.combo
 	if follow > 0.95 then
@@ -356,10 +362,16 @@ end
 
 -- Fighting ---------------------------------------------------------------------------
 
+-- Share of its release at which a plain strike's blade first reaches a
+-- fighter at the bots' fighting distance (4.0 to 4.9 studs plus the weapon's
+-- extra measure): measured for every weapon within 0.02 s (tests, "hitEta").
+-- A blow from above arrives last, it has the furthest to come down.
+BotBrain.HitShare = { Right = 0.57, Left = 0.57, Overhead = 0.67, Under = 0.6 }
+
 -- When the blade of an attack released at releaseAt is expected to arrive.
 function BotBrain.hitEta(action: string, releaseAt: number, P: any): number
 	local cfg = P.Actions[action]
-	local share = if cfg.kind == "Stab" then 0.3 else 0.55
+	local share = if cfg.kind == "Stab" then 0.3 else (BotBrain.HitShare[action] or 0.57)
 	return releaseAt + cfg.release * share
 end
 
@@ -404,6 +416,7 @@ export type DefendContext = {
 	t: number, -- now (the moment the bot has noticed the attack)
 	action: string, -- the incoming attack
 	hitAt: number, -- when its blade is expected to arrive
+	lead: number?, -- how long before that the guard goes up (parryLeadFor); nil = centred
 	free: boolean, -- the bot is idle and may start an attack (a chamber)
 	stamina: number,
 }
@@ -416,7 +429,7 @@ function BotBrain.defend(c: DefendContext, traits: Traits, rng: Rng, P: any): Pl
 		return { input = c.action, at = math.max(c.t, at), kind = "Chamber" }
 	end
 	if rng:NextNumber() < traits.parrySkill then
-		local at = c.hitAt - BotBrain.parryLead(P) + wobble(rng, traits.timingError * 1.5)
+		local at = c.hitAt - (c.lead or BotBrain.parryLead(P)) + wobble(rng, traits.timingError * 1.5)
 		return { input = BotBrain.chooseGuard(c.action, rng, P, traits.guardRead), at = math.max(c.t, at), kind = "Parry" }
 	end
 	return nil
@@ -582,6 +595,8 @@ export type Mind = {
 	feints: number, -- feints thrown...
 	bites: number, -- ...and those the opponent raised a guard at
 	baited: number, -- how sorely the opponent's feints have drawn its own guard
+	habit: number, -- 0 guards early, 1 late (starts at Traits.parryHabit; drags and accels move it)
+	manips: { string }, -- its own latest accels / drags, newest last
 }
 
 -- range: studs added to the bot's fighting distance; circle / speed: scale of
@@ -601,7 +616,7 @@ local INTENT_ORDER = { "Stalk", "Press", "Flank", "Bait", "Reset" }
 local ATTACKS = { "Right", "Left", "Overhead", "Under", "Stab" }
 local OPPOSITE = { Right = "Left", Left = "Right", Overhead = "Under", Under = "Overhead" }
 
-function BotBrain.newMind(level: number?, t: number?): Mind
+function BotBrain.newMind(level: number?, t: number?, habit: number?): Mind
 	return {
 		level = math.clamp(level or 0.5, 0, 1),
 		intent = "Stalk",
@@ -614,6 +629,8 @@ function BotBrain.newMind(level: number?, t: number?): Mind
 		feints = 0,
 		bites = 0,
 		baited = 0,
+		habit = math.clamp(habit or 0.2, 0, 1),
+		manips = {},
 	}
 end
 
@@ -842,6 +859,101 @@ function BotBrain.planAttack(mind: Mind, traits: Traits, rng: Rng, riposte: bool
 		return action, { input = BotBrain.pickDirection(mind, traits, rng, memory), combo = true }
 	end
 	return action, nil
+end
+
+-- Swing manipulation ---------------------------------------------------------------------
+-- A blade is carried by the view: turn into a swing and it arrives early (an
+-- accel), turn away and it arrives late (a drag). Bots do both, and are
+-- beaten by both: a bot that does not read the swing guards by habit, early
+-- or late, and its window is open on that side only.
+
+-- How long before the expected blow an unread guard goes up, as a share of
+-- the block window: an early guard leaves little of its window after the
+-- blow (a drag outlasts it), a late one little before (an accel beats it).
+-- Measured (tests, "unread guard"): a plain strike lands within 0.015 s of
+-- hitEta; from the middle of the bots' range a good drag (up to 60 degrees,
+-- at the turn cap) 0.1 to 0.13 s after it, a good sideways accel 0.07 to
+-- 0.1 s before it (from the far end, less). With the 0.425 s
+-- window that leaves 0.064 s after the blow for an early guard and 0.051 s
+-- before it for a late one: past a plain swing by about the bots' own timing
+-- error, short of a good drag or accel.
+BotBrain.EarlyLead = 0.85
+BotBrain.LateLead = 0.12
+
+-- How long before the expected blow this bot raises its guard. With chance
+-- traits.manipRead (else Dummy.ManipRead) it reads the swing and centres its
+-- window on it, which no accel or drag escapes; otherwise it goes by habit.
+function BotBrain.parryLeadFor(mind: Mind, traits: Traits, rng: Rng, P: any): number
+	local read = traits.manipRead or (P.Dummy and P.Dummy.ManipRead) or 0
+	if rng:NextNumber() < read then
+		return BotBrain.parryLead(P)
+	end
+	local cfg = P.Actions.Parry
+	local window = cfg.windup + cfg.release + P.Parry.LateTolerance
+	return window * lerp(BotBrain.EarlyLead, BotBrain.LateLead, math.clamp(mind.habit, 0, 1))
+end
+
+-- A blow that came after its guard had closed (a drag) makes the bot guard
+-- later; one that came before its guard was up (an accel) makes it guard
+-- sooner. As much as it has a mind.
+function BotBrain.noteDragged(mind: Mind)
+	mind.habit = math.clamp(mind.habit + 0.3 * mind.level, 0, 1)
+end
+function BotBrain.noteRushed(mind: Mind)
+	mind.habit = math.clamp(mind.habit - 0.3 * mind.level, 0, 1)
+end
+
+-- Whether the bot manipulates this attack: "Accel", "Drag" or nil. With
+-- chance traits.manip (else Dummy.Manip); one or the other evenly, but never
+-- the same a third time running. A thrust has nothing to turn into.
+function BotBrain.chooseManip(mind: Mind, traits: Traits, rng: Rng, action: string, P: any): string?
+	local chance = traits.manip or (P.Dummy and P.Dummy.Manip) or 0
+	if action == "Stab" or rng:NextNumber() >= chance then
+		return nil
+	end
+	local kind = if rng:NextNumber() < 0.5 then "Accel" else "Drag"
+	local n = #mind.manips
+	if mind.manips[n] == kind and mind.manips[n - 1] == kind then
+		kind = if kind == "Accel" then "Drag" else "Accel"
+	end
+	table.insert(mind.manips, kind)
+	if #mind.manips > 4 then
+		table.remove(mind.manips, 1)
+	end
+	return kind
+end
+
+-- which way each strike's blade travels: { yaw, pitch }, +yaw = to the
+-- fighter's left, +pitch = up
+local TRAVEL = { Right = { 1, 0 }, Left = { -1, 0 }, Overhead = { 0, -1 }, Under = { 0, 1 } }
+
+-- Where a manipulating bot wants to be turned, relative to facing its
+-- opponent, in degrees (yaw, pitch), at `progress` (0 to 1) through `phase`
+-- of its attack. turn = Config.Dummy.ManipTurn. An accel turns with the
+-- blade through the release; up or down only half as far, as looking into
+-- an Overhead or Under tips its arc and costs reach. A drag turns against
+-- the blade from the second half of the windup and holds it for the first
+-- 60% of the release, then comes back through, which is what finally brings
+-- the blade across. Measured (tests, "a bot's accel and drag"): both still
+-- land from anywhere in its fighting range, every weapon and strike; held
+-- any longer, or turned further, a drag from the far end of it misses.
+BotBrain.DragBack = 0.6 -- share of the release a drag is held for
+BotBrain.AccelPitch = 0.5 -- share of turn.Pitch an accel turns
+function BotBrain.manipOffset(kind: string?, action: string?, phase: string, progress: number, turn: any): (number, number)
+	local travel = action and TRAVEL[action]
+	if not kind or not travel or not turn then
+		return 0, 0
+	end
+	local amount, pitch = 0, 1
+	if kind == "Accel" then
+		amount = if phase == "Release" then 1 else 0
+		pitch = BotBrain.AccelPitch
+	elseif kind == "Drag" then
+		if (phase == "Windup" and progress > 0.5) or (phase == "Release" and progress < BotBrain.DragBack) then
+			amount = -1
+		end
+	end
+	return travel[1] * amount * turn.Yaw, travel[2] * amount * pitch * turn.Pitch
 end
 
 -- Idle gap before the next attack, around the bot's tempo.

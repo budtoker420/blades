@@ -1,7 +1,7 @@
 --!nonstrict
 -- Unit tests for ReplicatedStorage.Blades.BotBrain (pure duel decisions).
--- Runs in Edit mode; requires fresh clones of Config, CombatRules and
--- BotBrain so an edited module is always the one tested.
+-- Runs in Edit mode; requires fresh clones of Config, CombatRules, BotBrain,
+-- SwingMath and Weapons so an edited module is always the one tested.
 --   local T = require(game.ServerStorage.BladesTests.BotBrain:Clone())
 --   local res = T.run()   -- { passed, failed, report }
 --   print(res.report)
@@ -16,13 +16,19 @@ local function load()
 	local src = ReplicatedStorage:WaitForChild("Blades")
 	local holder = Instance.new("Folder")
 	holder.Name = "_BotBrainTest"
-	for _, name in { "Config", "CombatRules", "BotBrain" } do
+	for _, name in { "Config", "CombatRules", "BotBrain", "SwingMath", "Weapons" } do
 		local m = src:FindFirstChild(name)
 		assert(m and m:IsA("ModuleScript"), "missing ReplicatedStorage.Blades." .. name)
 		m:Clone().Parent = holder
 	end
 	local ok, mods = pcall(function()
-		return { P = require(holder.Config), R = require(holder.CombatRules), B = require(holder.BotBrain) }
+		return {
+			P = require(holder.Config),
+			R = require(holder.CombatRules),
+			B = require(holder.BotBrain),
+			SM = require(holder.SwingMath),
+			W = require(holder.Weapons),
+		}
 	end)
 	holder:Destroy()
 	if not ok then
@@ -77,6 +83,7 @@ end
 function Tests.run()
 	local mods = load()
 	local P, R, B = mods.P, mods.R, mods.B
+	local SM, W = mods.SM, mods.W
 	local lines, passed, failed = {}, 0, 0
 
 	local function test(name, fn)
@@ -920,6 +927,356 @@ function Tests.run()
 		local half = B.newMind(0.5)
 		B.noteBaited(half)
 		expect.near(B.parryDelay(half), 0.02, "scaled by the mind")
+	end)
+
+	-- Swing manipulation: accels and drags -----------------------------------------------------
+
+	test("levels manipulate more and read manipulation better as they get harder", function()
+		local prev
+		for _, name in P.Dummy.LevelOrder do
+			local lv = P.Dummy.Levels[name]
+			expect.truthy(lv.Manip >= 0 and lv.Manip < 1 and lv.ManipRead > 0 and lv.ManipRead < 1, name .. " in range, never certain")
+			expect.truthy(not prev or (lv.Manip > prev.Manip and lv.ManipRead > prev.ManipRead), name .. " more than the level before")
+			prev = lv
+			local t = B.skilled(B.personality(1), lv)
+			expect.eq(t.manip, lv.Manip, name .. " manip on the traits")
+			expect.eq(t.manipRead, lv.ManipRead, name .. " manipRead on the traits")
+		end
+		expect.truthy(P.Dummy.ManipTurn.Yaw > 0 and P.Dummy.ManipTurn.Yaw <= 60, "yaw turn is a lean, not a pirouette")
+		expect.truthy(P.Dummy.ManipTurn.Pitch > 0 and P.Dummy.ManipTurn.Pitch <= 45, "pitch turn")
+		for seed = 1, 30 do
+			local h = B.personality(seed).parryHabit
+			expect.truthy(h >= 0 and h <= 0.4, "personalities guard early rather than late")
+		end
+		expect.eq(B.newMind(1, 0, 0.33).habit, 0.33, "a mind starts from its fighter's habit")
+		expect.eq(B.newMind(1, 0, 9).habit, 1, "clamped")
+	end)
+
+	-- A bot that reads the swing centres its window (nothing escapes that); one
+	-- that does not guards by habit. window = the rules' block window. An early
+	-- guard goes up EarlyLead of it before the expected blow, so only the rest
+	-- of it is left after: a drag longer than that lands. A late one goes up
+	-- LateLead of it before: an accel that comes earlier than that beats it.
+	-- (What a swing can really do against these is measured below, "unread
+	-- guard".)
+	test("an unread swing is parried by habit, early or late; a read one is centred", function()
+		local window = P.Actions.Parry.windup + P.Actions.Parry.release + P.Parry.LateTolerance
+		local centre = B.parryLead(P)
+		expect.near(centre, window / 2, "centred lead")
+		expect.truthy(B.EarlyLead > 0.5 and B.EarlyLead < 1, "an early guard is up before the blow, more than half its window")
+		expect.truthy(B.LateLead > 0 and B.LateLead < 0.5, "a late guard is up before the blow too, but by less than half")
+		local t = traits({ manipRead = 0.5 })
+		local m = B.newMind(1, 0, 0)
+		expect.near(B.parryLeadFor(m, t, scripted({ 0.49 }), P), centre, "roll under manipRead: reads it")
+		expect.near(B.parryLeadFor(m, t, scripted({ 0.5 }), P), window * B.EarlyLead, "not read, early habit")
+		m.habit = 1
+		expect.near(B.parryLeadFor(m, t, scripted({ 0.5 }), P), window * B.LateLead, "not read, late habit")
+		m.habit = 0.5
+		expect.near(B.parryLeadFor(m, t, scripted({ 0.5 }), P), window * (B.EarlyLead + B.LateLead) / 2, "in between")
+		-- without a level, Dummy.ManipRead decides
+		local plain = traits({})
+		expect.near(B.parryLeadFor(B.newMind(1, 0, 0), plain, scripted({ P.Dummy.ManipRead - 0.01 }), P), centre, "plain bot reads at Dummy.ManipRead")
+		expect.near(B.parryLeadFor(B.newMind(1, 0, 0), plain, scripted({ P.Dummy.ManipRead }), P), window * B.EarlyLead, "else by habit")
+		-- defend uses the lead it is given
+		local plan = B.defend(threat({ lead = 0.3 }), traits({ chamberSkill = 0, parrySkill = 1, timingError = 0 }), scripted({ 0.99, 0, 0.5, 0.5, 0, 0 }), P)
+		expect.near(plan.at, threat().hitAt - 0.3, "guard goes up the given lead before the blow")
+	end)
+
+	test("being dragged makes a bot guard later, being rushed sooner, by as much as it has a mind", function()
+		local m = B.newMind(1, 0, 0.2)
+		B.noteDragged(m)
+		expect.near(m.habit, 0.5, "dragged: later")
+		B.noteDragged(m)
+		B.noteDragged(m)
+		expect.eq(m.habit, 1, "capped at late")
+		B.noteRushed(m)
+		expect.near(m.habit, 0.7, "rushed: sooner")
+		for _ = 1, 5 do
+			B.noteRushed(m)
+		end
+		expect.eq(m.habit, 0, "capped at early")
+		local dull = B.newMind(0, 0, 0.2)
+		B.noteDragged(dull)
+		expect.eq(dull.habit, 0.2, "no mind: no change")
+		local half = B.newMind(0.5, 0, 0.2)
+		B.noteDragged(half)
+		expect.near(half.habit, 0.35, "half a mind: half the change")
+	end)
+
+	test("chooseManip: as often as the bot manipulates, never the same three times, never a thrust", function()
+		local t = traits({ manip = 0.4 })
+		local m = B.newMind(1)
+		expect.eq(B.chooseManip(m, t, scripted({ 0.4 }), "Right", P), nil, "roll at the chance: a plain swing")
+		expect.eq(B.chooseManip(m, t, scripted({ 0.39, 0.49 }), "Right", P), "Accel", "under it, first half: accel")
+		expect.eq(B.chooseManip(m, t, scripted({ 0.39, 0.5 }), "Right", P), "Drag", "second half: drag")
+		expect.eq(B.chooseManip(m, t, scripted({ 0, 0 }), "Stab", P), nil, "a thrust is never turned")
+		m = B.newMind(1)
+		expect.eq(B.chooseManip(m, t, scripted({ 0, 0 }), "Left", P), "Accel", "accel")
+		expect.eq(B.chooseManip(m, t, scripted({ 0, 0 }), "Left", P), "Accel", "accel again")
+		expect.eq(B.chooseManip(m, t, scripted({ 0, 0 }), "Left", P), "Drag", "the third is switched")
+		expect.eq(#m.manips, 3, "remembered")
+		expect.eq(B.chooseManip(B.newMind(1), traits({ manip = 0 }), scripted({ 0, 0 }), "Right", P), nil, "a bot that never does")
+		local plain = B.chooseManip(B.newMind(1), traits({}), scripted({ P.Dummy.Manip - 0.01, 0 }), "Right", P)
+		expect.eq(plain, "Accel", "without a level, Dummy.Manip decides")
+	end)
+
+	-- Which way to turn: with the blade for an accel, against it for a drag.
+	-- A Right strike's blade travels to the fighter's left (+yaw); an Overhead
+	-- comes down (-pitch); an Under rises (+pitch). An accel turns up or down
+	-- only AccelPitch of the way; a drag is held for DragBack of the release.
+	test("manipOffset turns with the blade for an accel and against it for a drag", function()
+		expect.truthy(B.AccelPitch > 0 and B.AccelPitch <= 1, "an accel looks up or down, at most the whole turn")
+		expect.truthy(B.DragBack > 0.3 and B.DragBack < 1, "a drag comes back within the release")
+		local turn = { Yaw = 40, Pitch = 28 }
+		local function at(kind, action, phase, progress)
+			local y, p = B.manipOffset(kind, action, phase, progress, turn)
+			return y, p
+		end
+		local y, p = at("Accel", "Right", "Release", 0.3)
+		expect.eq(y, 40, "accel Right: left")
+		expect.eq(p, 0, "no pitch")
+		expect.eq((at("Accel", "Left", "Release", 0.3)), -40, "accel Left: right")
+		y, p = at("Accel", "Overhead", "Release", 0.3)
+		expect.eq(y, 0, "overhead: no yaw")
+		expect.near(p, -28 * B.AccelPitch, "accel Overhead: look down")
+		expect.near(select(2, at("Accel", "Under", "Release", 0.3)), 28 * B.AccelPitch, "accel Under: look up")
+		expect.eq((at("Accel", "Right", "Windup", 0.9)), 0, "an accel does not show in the windup")
+		expect.eq((at("Accel", "Right", "Recovery", 0.1)), 0, "nor after the release")
+		expect.eq((at("Drag", "Right", "Windup", 0.4)), 0, "a drag starts in the second half of the windup")
+		expect.eq((at("Drag", "Right", "Windup", 0.6)), -40, "drag Right: turned right, away from the blade's travel")
+		expect.eq((at("Drag", "Right", "Release", B.DragBack - 0.01)), -40, "held into the release")
+		expect.eq((at("Drag", "Right", "Release", B.DragBack + 0.01)), 0, "then back through, which brings the blade across")
+		expect.eq(select(2, at("Drag", "Overhead", "Release", 0.2)), 28, "drag Overhead: look up")
+		for _, action in { "Stab", "ParryLeft", "Nope" } do
+			y, p = at("Accel", action, "Release", 0.3)
+			expect.truthy(y == 0 and p == 0, action .. " is not turned")
+		end
+		y, p = at(nil, "Right", "Release", 0.3)
+		expect.truthy(y == 0 and p == 0, "no manipulation, no turn")
+	end)
+
+	-- Swing geometry: when a blade really arrives ----------------------------------------------
+	-- A blade's pose is fixed to its fighter's view (SwingMath, eye space), so
+	-- when it reaches a target depends on how the fighter turns as it swings.
+	-- The target is an R6 fighter at rest, standing level with the swinger,
+	-- `d` studs root to root: boxes for its torso, head, arms and legs. The
+	-- blade is the hitting line, base to tip and `edge` off the axis, as Sweep
+	-- casts it, tried every millisecond of the release. The bots fight at 4.0
+	-- to 4.9 studs plus the weapon's extra measure (BladesServer).
+	local BODY = { -- root frame: centre, half size
+		{ Vector3.new(0, 0, 0), Vector3.new(1, 1, 0.5) }, -- torso
+		{ Vector3.new(0, 1.5, 0), Vector3.new(1, 0.5, 0.5) }, -- head
+		{ Vector3.new(-1.5, 0, 0), Vector3.new(0.5, 1, 0.5) }, -- arms
+		{ Vector3.new(1.5, 0, 0), Vector3.new(0.5, 1, 0.5) },
+		{ Vector3.new(-0.5, -2, 0), Vector3.new(0.5, 1, 0.5) }, -- legs
+		{ Vector3.new(0.5, -2, 0), Vector3.new(0.5, 1, 0.5) },
+	}
+	local FIGHT = { 4.0, 4.45, 4.9 }
+	local STRIKES = { "Right", "Left", "Overhead", "Under" }
+	local function measureOf(weapon)
+		return (W.geometry(weapon).tip - 2.9415) * 0.85
+	end
+	-- whether segment a..b crosses the box (slabs)
+	local function crosses(a, b, centre, half)
+		local t0, t1 = 0, 1
+		local d = b - a
+		for _, axis in { "X", "Y", "Z" } do
+			local lo, hi = centre[axis] - half[axis], centre[axis] + half[axis]
+			local o, v = a[axis], d[axis]
+			if math.abs(v) < 1e-9 then
+				if o < lo or o > hi then
+					return false
+				end
+			else
+				local u0, u1 = (lo - o) / v, (hi - o) / v
+				if u0 > u1 then
+					u0, u1 = u1, u0
+				end
+				t0, t1 = math.max(t0, u0), math.min(t1, u1)
+				if t0 > t1 then
+					return false
+				end
+			end
+		end
+		return true
+	end
+	-- whether the blade `t` seconds into `action` touches the target, the
+	-- swinger's root at the origin turned `yaw` and looking `pitch` (radians)
+	local function touches(action, t, weapon, g, d, yaw, pitch)
+		local pose = SM.eyeFromRoot(CFrame.Angles(0, yaw, 0), pitch) * SM.poseAt(action, t, weapon)
+		local a, b = pose * Vector3.new(0, g.edge, -g.base), pose * Vector3.new(0, g.edge, -g.tip)
+		local root = Vector3.new(0, 0, -d)
+		for _, box in BODY do
+			if crosses(a, b, root + box[1], box[2]) then
+				return true
+			end
+		end
+		return false
+	end
+	-- seconds into the release of the first touch, turned yawAt(t) and
+	-- pitchAt(t) (radians, t into the action); nil: it never touches
+	local function contact(action, weapon, d, yawAt, pitchAt)
+		local cfg = P.forWeapon(weapon).Actions[action]
+		local g = W.geometry(weapon)
+		for i = 0, math.floor(cfg.release * 1000) - 1 do
+			local t = cfg.windup + i / 1000
+			if touches(action, t, weapon, g, d, yawAt and yawAt(t) or 0, pitchAt and pitchAt(t) or 0) then
+				return i / 1000
+			end
+		end
+		return nil
+	end
+	-- The soonest and the latest first touch any turn can give, turning no
+	-- more than `bound` degrees off the target and no faster than the turn
+	-- cap: sideways for Right / Left, up or down for Overhead / Under. Every
+	-- path on a 1-degree grid (a step is one degree at the cap); free to turn
+	-- through the windup, where the blade hits nothing.
+	local function bestTurns(action, weapon, d, bound)
+		local PW = P.forWeapon(weapon)
+		local cfg = PW.Actions[action]
+		local cap = PW.TurnCap.Strike.Release
+		local sideways = action == "Right" or action == "Left"
+		local rate = if sideways then cap.X else cap.Y
+		local g = W.geometry(weapon)
+		local step = 1 / rate
+		local reach = math.min(bound, math.floor(rate * cfg.windup))
+		local open = {}
+		for k = -bound, bound do
+			open[k] = math.abs(k) <= reach
+		end
+		local soonest, latest
+		for i = 0, math.floor(cfg.release / step) do
+			local t = cfg.windup + i * step
+			local nextOpen, touched = {}, false
+			for k = -bound, bound do
+				if open[k] or (i > 0 and (open[k - 1] or open[k + 1])) then
+					local r = math.rad(k)
+					if touches(action, t, weapon, g, d, if sideways then r else 0, if sideways then 0 else r) then
+						touched = true
+					else
+						nextOpen[k] = true
+					end
+				end
+			end
+			if touched then
+				soonest = soonest or i * step
+				latest = i * step
+			end
+			open = nextOpen
+		end
+		return soonest, latest
+	end
+	-- A bot's accel or drag as BladesServer turns it, 60 frames a second:
+	-- yaw by turnStep at its turn rate under the cap, pitch eased at the
+	-- cap's pitch rate and published (LookPitch) once it has moved 0.02 rad.
+	local function botTurned(action, weapon, d, kind, turnRate)
+		local PW = P.forWeapon(weapon)
+		local cfg = PW.Actions[action]
+		local s = R.new(0, PW)
+		expect.eq(R.input(s, action, 0, 1, PW).kind, "Start", "attack starts")
+		local frame = 1 / 60
+		local yaw, pitch, sent = 0, 0, 0
+		local yaws, pitches = {}, {}
+		local last = math.ceil((cfg.windup + cfg.release) / frame)
+		for k = 0, last do
+			local t = k * frame
+			local phase, el = R.phaseOf(s, t, PW)
+			local progress = if phase == "Windup"
+				then el / cfg.windup
+				elseif phase == "Release" then (el - cfg.windup) / cfg.release
+				else 0
+			local ty, tp = B.manipOffset(kind, action, phase, progress, P.Dummy.ManipTurn)
+			local cap = R.turnCap(s, t, PW)
+			yaw = B.turnStep(yaw, math.rad(ty), B.turnRate(turnRate, cap), frame)
+			local most = math.rad(if cap then cap.Y else 240) * frame
+			pitch += math.clamp(math.rad(tp) - pitch, -most, most)
+			if math.abs(pitch - sent) > 0.02 or (pitch == 0 and sent ~= 0) then
+				sent = pitch
+			end
+			yaws[k], pitches[k] = yaw, sent
+		end
+		local function frameOf(t)
+			return math.min(math.floor(t / frame), last)
+		end
+		return contact(action, weapon, d, function(t)
+			return yaws[frameOf(t)]
+		end, function(t)
+			return pitches[frameOf(t)]
+		end)
+	end
+
+	-- hitEta is where bots centre their guards: a plain strike's blade must
+	-- really first touch a fighter at their fighting distance about then.
+	test("hitEta: a plain strike's blade arrives when bots expect it, with every weapon", function()
+		for _, weapon in P.WeaponOrder do
+			local PW = P.forWeapon(weapon)
+			for _, action in STRIKES do
+				local eta = B.hitEta(action, 0, PW)
+				for _, base in FIGHT do
+					local what = string.format("%s %s at %.2f", weapon, action, base)
+					local at = contact(action, weapon, base + measureOf(weapon))
+					expect.truthy(at, what .. " reaches")
+					expect.near(at, eta, what, 0.02)
+				end
+			end
+		end
+	end)
+
+	-- A bot's own accel and drag (manipOffset, ManipTurn, at the capped rate)
+	-- land from anywhere it fights, close in to the far end of its range, with
+	-- every weapon and strike and the slowest and fastest turn a personality
+	-- has. A drag that turned the blade past and never brought it back would
+	-- be a miss. A sideways accel lands at least 0.03 s sooner than a plain
+	-- swing and a drag 0.04 s later (measured: 0.034 to 0.054, 0.044 to
+	-- 0.066); up or down the blade's arc gives less (an accel 0 to 0.016 s,
+	-- a drag 0.011 to 0.065), but never the wrong way.
+	test("a bot's accel and drag still connect at its fighting range, sooner and later", function()
+		for _, weapon in P.WeaponOrder do
+			for _, action in STRIKES do
+				local sideways = action == "Right" or action == "Left"
+				for _, base in { 3.2, 4.0, 4.45, 4.9 } do
+					local d = base + measureOf(weapon)
+					local plain = contact(action, weapon, d)
+					for _, rate in { 220, 340 } do
+						local what = string.format("%s %s at %.2f turning %d", weapon, action, base, rate)
+						local accel = botTurned(action, weapon, d, "Accel", rate)
+						local drag = botTurned(action, weapon, d, "Drag", rate)
+						expect.truthy(accel and accel <= plain - (if sideways then 0.03 else 0), what .. ": the accel lands, sooner")
+						expect.truthy(drag and drag >= plain + (if sideways then 0.04 else 0.005), what .. ": the drag lands, later")
+					end
+				end
+			end
+		end
+	end)
+
+	-- Why guarding by habit loses to manipulation: an unread early guard is
+	-- still up for a plain strike but closes before a good drag lands; an
+	-- unread late guard is up in time for a plain strike but not for a good
+	-- accel; a read (centred) guard covers the first touch of any turn. Good:
+	-- up to 60 degrees off the opponent, at the turn cap; any: up to 90.
+	-- Sideways strikes from the middle of the bots' range (a turn up or down
+	-- hardly hurries an Overhead or Under). A plain strike keeps 0.04 s of the
+	-- window either side, room for the bot's own timing error.
+	test("unread guard: an early one loses to a good drag, a late one to a good accel, neither to a plain strike", function()
+		local window = P.Actions.Parry.windup + P.Actions.Parry.release + P.Parry.LateTolerance
+		for _, weapon in P.WeaponOrder do
+			local PW = P.forWeapon(weapon)
+			local d = 4.45 + measureOf(weapon)
+			for _, action in { "Right", "Left" } do
+				local what = weapon .. " " .. action
+				local eta = B.hitEta(action, 0, PW)
+				local earlyCloses = eta + window * (1 - B.EarlyLead)
+				local lateOpens = eta - window * B.LateLead
+				local plain = contact(action, weapon, d)
+				expect.truthy(plain <= earlyCloses - 0.04, what .. ": an early guard is still up for a plain strike")
+				expect.truthy(plain >= lateOpens + 0.04, what .. ": a late guard is up in time for a plain strike")
+				local soonest, latest = bestTurns(action, weapon, d, 60)
+				expect.truthy(latest >= earlyCloses + 0.02, string.format("%s: a good drag lands %.3f, after an early guard closes (%.3f)", what, latest, earlyCloses))
+				expect.truthy(soonest <= lateOpens - 0.02, string.format("%s: a good accel lands %.3f, before a late guard is up (%.3f)", what, soonest, lateOpens))
+				local anySoonest, anyLatest = bestTurns(action, weapon, d, 90)
+				expect.truthy(anySoonest >= eta - window / 2 and anyLatest <= eta + window / 2, what .. ": a read guard covers any turn")
+			end
+		end
 	end)
 
 	-- A failed roll means no defence at all.
