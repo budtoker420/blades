@@ -1630,6 +1630,7 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 			vel = BotBrain.seek(root.Position, tac.goal, walk * traits.moveScale) -- its place in the line
 		end
 		vel += tac.push -- teammates' room, enemies at its flank, falling back
+		vel = BattleTactics.keepRoom(vel, root.Position, tac.mates) -- never into a teammate beside it
 	end
 	local lunge = 1
 	if moveStep then

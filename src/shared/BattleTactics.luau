@@ -49,6 +49,7 @@ export type Tac = {
 	odds: number, -- BotBrain.localOdds where it stands
 	reserve: boolean, -- too many on its target already: waits a step back
 	slotDeg: number?, -- its slot bearing, when it has one
+	mates: { Vector3 }, -- teammates already closer than Spacing: never walked into (keepRoom)
 }
 
 -- Studs `pos` stands ahead of the line's start, along its facing.
@@ -100,6 +101,23 @@ function BattleTactics.engages(f: Fighter, snap: Snapshot, T: any): boolean
 		end
 	end
 	return near <= T.EngageRange or (mateIn and near <= T.EngageRange * 1.6)
+end
+
+-- `vel` without what of it heads into a teammate already closer than Spacing
+-- (`mates`): it slides past them instead of walking into them. Whatever else
+-- moves the bot (its own foe, its slot, a flank) gives way to its teammates.
+function BattleTactics.keepRoom(vel: Vector3, pos: Vector3, mates: { Vector3 }): Vector3
+	for _, m in mates do
+		local off = (m - pos) * FLAT
+		if off.Magnitude > 1e-3 then
+			local dir = off.Unit
+			local into = vel:Dot(dir)
+			if into > 0 then
+				vel -= dir * into
+			end
+		end
+	end
+	return vel
 end
 
 local function capped(v: Vector3, limit: number): Vector3
@@ -170,6 +188,12 @@ function BattleTactics.plan(snap: Snapshot, T: any, spacing: number): { [any]: T
 			end
 		end
 		local push = BotBrain.spacingPush(f.pos, allies, T.Spacing, T.SpacingPush * walk)
+		local mates = {}
+		for _, a in allies do
+			if flatDist(a, f.pos) < T.Spacing then
+				table.insert(mates, a)
+			end
+		end
 		local odds = BotBrain.localOdds(f.pos, allies, enemies, T.OddsRadius)
 		local line = snap.lines[f.team]
 		if f.mode ~= "Engage" and line then
@@ -177,6 +201,7 @@ function BattleTactics.plan(snap: Snapshot, T: any, spacing: number): { [any]: T
 				mode = "Advance",
 				goal = BattleTactics.lineGoal(line, f.slot or 1, snap.fronts[f.team] or 0, spacing),
 				push = capped(push, walk),
+				mates = mates,
 				rangeAdd = 0,
 				circle = nil,
 				hold = true,
@@ -191,6 +216,7 @@ function BattleTactics.plan(snap: Snapshot, T: any, spacing: number): { [any]: T
 			mode = "Engage",
 			goal = nil,
 			push = push,
+			mates = mates,
 			rangeAdd = 0,
 			circle = nil,
 			hold = false,
@@ -220,13 +246,21 @@ function BattleTactics.plan(snap: Snapshot, T: any, spacing: number): { [any]: T
 			tac.push += BotBrain.flankPush(f.pos, target.pos, others, T.FrontArc, T.FlankRadius, T.FlankPush * walk)
 		end
 		if odds < 0 then
-			tac.push += BotBrain.retreatPush(f.pos, allies, T.RetreatPush * walk)
+			-- fall back toward the teammates it is not already with (pulled into
+			-- those beside it, it would crowd them closer than Spacing)
+			local apart = {}
+			for _, a in allies do
+				if flatDist(a, f.pos) > T.Spacing then
+					table.insert(apart, a)
+				end
+			end
+			tac.push += BotBrain.retreatPush(f.pos, apart, T.RetreatPush * walk)
 			tac.rangeAdd += T.OutnumberedRange
 			tac.gapScale = T.HoldGap
 		elseif odds > 0 then
 			tac.gapScale = T.PressGap
 		end
-		tac.push = capped(tac.push, walk)
+		tac.push = capped(BattleTactics.keepRoom(tac.push, f.pos, mates), walk)
 		tacs[f.key] = tac
 	end
 	return tacs

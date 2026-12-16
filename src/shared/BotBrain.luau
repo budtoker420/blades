@@ -636,6 +636,7 @@ end
 -- (180 - arc)); the sum times `speed`, capped at `speed`. One on the very
 -- same spot gives no direction and is left out, as is everything when the
 -- target is on its spot too.
+BotBrain.FlankFloor = 0.4 -- share of the push an enemy just outside the arc already gives (it fades no further)
 function BotBrain.flankPush(pos: Vector3, target: Vector3, others: { Vector3 }, arc: number, radius: number, speed: number): Vector3
 	local ahead = (target - pos) * FLAT
 	if ahead.Magnitude < 1e-6 or arc >= 180 or radius <= 0 then
@@ -648,7 +649,8 @@ function BotBrain.flankPush(pos: Vector3, target: Vector3, others: { Vector3 }, 
 		if d > 1e-6 and d < radius then
 			local angle = math.abs(BotBrain.bearingOffset(ahead, off))
 			if angle > arc then
-				sum -= off / d * ((1 - d / radius) * (angle - arc) / (180 - arc))
+				local outside = BotBrain.FlankFloor + (1 - BotBrain.FlankFloor) * (angle - arc) / (180 - arc)
+				sum -= off / d * ((1 - d / radius) * outside)
 			end
 		end
 	end

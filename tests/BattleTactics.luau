@@ -511,6 +511,26 @@ function Tests.run()
 		return "flank push " .. r2(t.push.Magnitude) .. " studs/s"
 	end)
 
+	test("keepRoom: nothing toward a teammate beside it, the rest kept", function()
+		local pos = Vector3.zero
+		local mate = Vector3.new(3, 0, 0)
+		local slid = BT.keepRoom(Vector3.new(10, 0, 4), pos, { mate })
+		expect.near(slid.X, 0, "nothing toward the mate")
+		expect.near(slid.Z, 4, "sideways kept")
+		local away = BT.keepRoom(Vector3.new(-6, 0, 0), pos, { mate })
+		expect.near(away.X, -6, "away from it untouched")
+		local stuck = BT.keepRoom(Vector3.new(5, 0, 5), pos, { mate, Vector3.new(0, 0, 3) })
+		expect.near(stuck.Magnitude, 0, "boxed in by two: no way through either")
+		expect.near(BT.keepRoom(Vector3.new(2, 0, 0), pos, { pos }).X, 2, "a mate on its very spot gives no direction")
+		local t = BT.plan(snapOf({
+			bot("a", "Blue", v(0, 0), "Engage", nil),
+			bot("b", "Blue", v(3, 0), "Engage", nil),
+			bot("c", "Blue", v(20, 0), "Engage", nil),
+		}), T, SPACING)
+		expect.eq(#t.a.mates, 1, "one mate inside Spacing")
+		return "slid " .. tostring(slid)
+	end)
+
 	test("plan: push is capped at walk in a crush", function()
 		local fighters = { bot("r0", "Red", v(0, 0), "Engage", "b0") }
 		for i = 1, 6 do
@@ -663,6 +683,7 @@ function Tests.run()
 					vel += dir * math.clamp(off * B.RangeGain, -WALK, WALK) + side * (tac.circle or 0)
 				end
 			end
+			vel = BT.keepRoom(vel, f.pos, tac.mates or {}) -- as BladesServer's fightStep does
 			if vel.Magnitude > WALK then
 				vel = vel.Unit * WALK
 			end
