@@ -667,6 +667,9 @@ end
 -- The shoulders turn with the hands as the chest would, and slide forward
 -- when the hands reach further than the arm. The wrist is the fist mesh, so
 -- the forearm leans towards square with the grip to keep it straight.
+-- A one-handed weapon (Config.Weapons[...].Hands = 1) is held by the right
+-- hand alone, at its pivot; the left arm is free and is carried as a
+-- counterweight (SwingMath.offHand).
 SwingMath.Arms = {
 	Width = 0.46, -- forearm part is Width x length x Width; the mesh fits a 1x2x1 arm
 	UpperWidth = 0.5,
@@ -675,6 +678,23 @@ SwingMath.Arms = {
 	Hand = v(0.14, -1.26, 0), -- knuckles of the 2.0 arm mesh's fist, in unscaled mesh units
 	RightHand = 0.2, -- grip point from the sword pivot towards the tip
 	LeftHand = -0.2,
+	OneHand = 0, -- the right hand's grip point on a one-handed weapon
+	-- The free hand of a one-handed weapon, eye space: where it floats with
+	-- the weapon at rest and the way its fist faces. It goes against the
+	-- sword hand: OffCross is added as the sword hand crosses to the left by
+	-- OffCrossAt studs (the free hand draws back to the hip, out of the
+	-- blade's way), OffCoil as the sword hand is drawn back toward the eye by
+	-- OffCoilAt (the free hand reaches forward as the shoulders coil).
+	OffHand = v(-0.58, -0.9, -1.2),
+	OffDir = v(0.3, 0.75, -0.6),
+	OffCross = v(-0.4, -0.3, 0.4),
+	OffCrossAt = 1.2,
+	OffCoil = v(0.12, 0.1, -0.3),
+	OffCoilAt = 0.4,
+	OffClear = 0.6, -- and it keeps this far from the weapon (OffBack behind the pivot to OffBlade up it)
+	OffBack = 0.3,
+	OffLeft = 0.15, -- and at least this far to the left of the sword hand
+	OffBlade = 3,
 	RightShoulder = v(1.05, -1.6, 0.3),
 	LeftShoulder = v(-1.05, -1.6, 0.3),
 	Spine = v(0, 0, 0.35), -- the chest turns about a vertical axis through here
@@ -694,7 +714,45 @@ export type ArmRig = {
 	rightUpperLength: number,
 	leftUpperLength: number,
 	foreLength: number, -- part length of the forearm mesh
+	rightHand: Vector3, -- where each fist is (on the grip, or the free hand)
+	leftHand: Vector3,
 }
+
+-- Where the hands hold a weapon, studs from its pivot toward the tip: the
+-- right hand's point, then the left's (nil: one-handed, the left arm is free).
+function SwingMath.grip(weapon: string?): (number, number?)
+	local A = SwingMath.Arms
+	if Config.forWeapon(weapon).Hands == 1 then
+		return A.OneHand, nil
+	end
+	return A.RightHand, A.LeftHand
+end
+
+local function ramp(x: number): number
+	x = math.clamp(x, 0, 1)
+	return x * x * (3 - 2 * x)
+end
+
+-- The free hand of a one-handed weapon for an eye-space weapon pose: its
+-- position, LookVector the way the fist faces. A smooth function of the pose
+-- alone, so it never jumps while the pose does not.
+function SwingMath.offHand(pose: CFrame, weapon: string?): CFrame
+	local A = SwingMath.Arms
+	local _, _, stance = tracksFor(weapon)
+	local d = pose.Position - stance.pos
+	local at = A.OffHand + A.OffCross * ramp(-d.X / A.OffCrossAt) + A.OffCoil * ramp(d.Z / A.OffCoilAt)
+	-- never across the sword arm: it stays to the left of the sword hand
+	at = v(math.min(at.X, pose.Position.X - A.OffLeft), at.Y, at.Z)
+	-- out of the weapon's way: straight away from the nearest point of it
+	local look = pose.LookVector
+	local along = math.clamp((at - pose.Position):Dot(look), -A.OffBack, A.OffBlade)
+	local away = at - (pose.Position + look * along)
+	local gap = away.Magnitude
+	if gap < A.OffClear then
+		at += (if gap > 1e-4 then away / gap else v(-1, 0, 0)) * (A.OffClear - gap)
+	end
+	return CFrame.lookAlong(at, A.OffDir.Unit)
+end
 
 -- R6 arm orientation for a segment: +Y runs from `from` to `to`, the part
 -- faces `front`.
@@ -709,8 +767,8 @@ local function segment(from: Vector3, to: Vector3, front: Vector3): CFrame
 end
 
 local function solveArm(
-	pose: CFrame,
-	along: number,
+	hand: Vector3, -- where the fist is
+	look: Vector3, -- the way the weapon (or a free fist) points out of it
 	shoulder: Vector3,
 	pole: Vector3,
 	side: number,
@@ -718,8 +776,6 @@ local function solveArm(
 	dt: number?
 )
 	local A = SwingMath.Arms
-	local look = pose.LookVector
-	local hand = pose.Position + look * along
 	local reach = A.Upper + A.Fore
 	local toHand = hand - shoulder
 	local d = toHand.Magnitude
@@ -782,13 +838,26 @@ end
 
 -- Eye-space CFrames for every arm segment for a given eye-space sword pose.
 -- Pass last frame's rig and the frame time to keep the fists from flipping
--- round when the blade crosses the line of a forearm.
-function SwingMath.viewmodelRig(pose: CFrame, last: ArmRig?, dt: number?): ArmRig
+-- round when the blade crosses the line of a forearm. `weapon`: the weapon
+-- held (nil = the default); a one-handed one leaves the left arm free.
+function SwingMath.viewmodelRig(pose: CFrame, last: ArmRig?, dt: number?, weapon: string?): ArmRig
 	local A = SwingMath.Arms
 	local rs, ls = shoulders(pose)
-	local rf, ru, rl, len = solveArm(pose, A.RightHand, rs, A.RightPole, 1, last and last.rightFore.LookVector, dt)
-	local lf, lu, ll = solveArm(pose, A.LeftHand, ls, A.LeftPole, -1, last and last.leftFore.LookVector, dt)
+	local right, left = SwingMath.grip(weapon)
+	local look = pose.LookVector
+	local rh = pose.Position + look * right
+	local lh, leftLook = rh, look
+	if left then
+		lh = pose.Position + look * left
+	else
+		local off = SwingMath.offHand(pose, weapon)
+		lh, leftLook = off.Position, off.LookVector
+	end
+	local rf, ru, rl, len = solveArm(rh, look, rs, A.RightPole, 1, last and last.rightFore.LookVector, dt)
+	local lf, lu, ll = solveArm(lh, leftLook, ls, A.LeftPole, -1, last and last.leftFore.LookVector, dt)
 	return {
+		rightHand = rh,
+		leftHand = lh,
 		rightFore = rf,
 		leftFore = lf,
 		rightUpper = ru,
@@ -801,8 +870,8 @@ end
 
 -- Eye-space CFrames for the right and left forearm parts (R6 arm
 -- orientation: +Y towards the elbow) for a given eye-space sword pose.
-function SwingMath.viewmodelArms(pose: CFrame): (CFrame, CFrame)
-	local rig = SwingMath.viewmodelRig(pose)
+function SwingMath.viewmodelArms(pose: CFrame, weapon: string?): (CFrame, CFrame)
+	local rig = SwingMath.viewmodelRig(pose, nil, nil, weapon)
 	return rig.rightFore, rig.leftFore
 end
 

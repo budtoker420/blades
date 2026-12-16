@@ -6,7 +6,8 @@
 --   local res = T.run()   -- { passed, failed, report }
 -- Targets are anchored parts in a temporary workspace folder (_SweepTest),
 -- high above the map, removed at the end. The real-pose cases measure the
--- drawn blade off the weapon models in ReplicatedStorage.Assets.
+-- drawn blade off the weapon models in ReplicatedStorage.Assets (a weapon
+-- whose model is not installed: off its Config outline).
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
@@ -245,11 +246,20 @@ function Tests.run()
 	end)
 
 	-- 3. real stabs against an arm at the edge of the drawn blade
-	local assets = ReplicatedStorage:FindFirstChild("Assets")
-	local function drawnAt(name: string, cf: CFrame, along: number, side: number): number?
-		local model = assets and assets:FindFirstChild(P.Weapons[name].Asset)
+	-- The drawn blade's side at `along`, from its own model; a weapon whose
+	-- model is not installed yet is drawn with the default weapon's (Weapons.asset)
+	-- but hits with its Config outline, which its model is built to match, so
+	-- its side comes from that outline (Span at the base to TipSpan at the tip).
+	local function drawnAt(name: string, cf: CFrame, along: number, side: number): (number?, boolean)
+		local model, own = W.asset(name)
+		if model and not own then
+			local g = W.geometry(name)
+			local k = math.clamp((along - g.base) / (g.tip - g.base), 0, 1)
+			local i = if side > 0 then 2 else 1
+			return g.span[i] + (g.tipSpan[i] - g.span[i]) * k, false
+		end
 		if not model then
-			return nil
+			return nil, false
 		end
 		local copy = model:Clone()
 		copy:PivotTo(cf)
@@ -269,7 +279,7 @@ function Tests.run()
 		local from = cf * Vector3.new(0, g.edge + side * 2, -along)
 		local r = workspace:Raycast(from, cf.UpVector * (-side * 4), params)
 		copy:Destroy()
-		return r and cf:PointToObjectSpace(r.Position).Y
+		return r and cf:PointToObjectSpace(r.Position).Y, true
 	end
 
 	-- the stab's release, stepped as the client steps it
@@ -285,13 +295,15 @@ function Tests.run()
 		return out
 	end
 
-	-- swords: the arm beside the cutting edge (+Up); the axe: beside its haft (-Up)
-	local SIDE = { Longsword = 1, Greatsword = 1, Battleaxe = -1 }
-	local ALONG = { Longsword = 0.75, Greatsword = 0.75, Battleaxe = 0.25 } -- of the way base to tip
+	-- swords and the messer: the arm beside the cutting edge (+Up); the axe:
+	-- beside its haft (-Up)
+	local SIDE = { Longsword = 1, Greatsword = 1, Battleaxe = -1, Messer = 1 }
+	local ALONG = { Longsword = 0.75, Greatsword = 0.75, Battleaxe = 0.25, Messer = 0.75 } -- of the way base to tip
 
 	test("a real stab registers on an arm at the edge of the drawn blade, for every weapon", function()
 		W.refresh()
 		for _, name in P.WeaponOrder do
+			expect.truthy(SIDE[name] and ALONG[name], name .. " has a row in SIDE and ALONG")
 			local g = W.geometry(name)
 			expect.truthy(g.span ~= nil, name .. " has an outline")
 			local eye = HIGH
@@ -299,8 +311,11 @@ function Tests.run()
 			local endCf = eye * M.poseAt("Stab", cfg.windup + cfg.release - 1e-6, name)
 			local side = SIDE[name]
 			local along = g.base + (g.tip - g.base) * ALONG[name]
-			local drawn = drawnAt(name, endCf, along, side)
+			local drawn, own = drawnAt(name, endCf, along, side)
 			expect.truthy(drawn ~= nil, name .. " drawn blade measured")
+			if not own then
+				note(name .. ": its model is not installed, its side is its Config outline's")
+			end
 			-- the arm's face 0.02 inside the drawn blade's side
 			local face = drawn - side * 0.02
 			local a = arm(endCf * CFrame.new(0, face + side * 0.5, -along), Vector3.new(2, 1, 1))
@@ -325,10 +340,14 @@ function Tests.run()
 			local eye = HIGH
 			local cfg = P.forWeapon(name).Actions.Stab
 			local endCf = eye * M.poseAt("Stab", cfg.windup + cfg.release - 1e-6, name)
+			expect.truthy(ALONG[name], name .. " has a row in ALONG")
 			local along = g.base + (g.tip - g.base) * ALONG[name]
 			for _, side in { 1, -1 } do
-				local drawn = drawnAt(name, endCf, along, side)
+				local drawn, own = drawnAt(name, endCf, along, side)
 				expect.truthy(drawn ~= nil, name .. " drawn blade measured")
+				if not own then
+					note(name .. ": its model is not installed, its side is its Config outline's")
+				end
 				local function furthest(withOutline: boolean): number
 					local lo, hi = 0, 1.5 -- gap from the edge line
 					for _ = 1, 14 do

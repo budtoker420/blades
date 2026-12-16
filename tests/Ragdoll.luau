@@ -501,7 +501,18 @@ function Tests.run()
 	local ThirdPerson = require(ReplicatedStorage.Blades.ThirdPerson)
 	local SwingMath = require(ReplicatedStorage.Blades.SwingMath)
 	local CollectionService = game:GetService("CollectionService")
-	local WEAPONS = { "Longsword", "Greatsword", "Battleaxe" }
+	-- every weapon in Config.WeaponOrder, as far as the shared modules
+	-- BladesWeaponDrop requires (ReplicatedStorage.Blades.Weapons, used here
+	-- too) know it: in a Studio session that required them before a weapon was
+	-- added, they keep the old Config until the session's scripts are reloaded
+	local WEAPONS = {}
+	for _, w in Config.WeaponOrder do
+		if Weapons.resolve(w) == w then
+			table.insert(WEAPONS, w)
+		else
+			table.insert(lines, string.format("[INFO] %s left out of the dropped-weapon tests: the shared Weapons module in this session predates it (reload Studio's scripts to cover it)", w))
+		end
+	end
 	local FLAT = Vector3.new(1, 0, 1)
 	-- studs / radians: the drop starts on the held pose (as exactly as CFrames
 	-- hold it: the test rigs stand ~8500 studs out, where a float step is ~0.0005)

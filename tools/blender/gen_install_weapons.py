@@ -10,7 +10,7 @@ import os
 import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-WEAPONS = ("greatsword", "battleaxe")
+WEAPONS = ("greatsword", "battleaxe", "messer")
 SCRIPT = os.path.join(ROOT, "tools", "studio", "install_weapons.luau")
 
 

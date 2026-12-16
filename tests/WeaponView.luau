@@ -8,8 +8,9 @@
 --   local res = T.run()   -- { passed, failed, report }
 -- The contract: every fighter is drawn with its own weapon, in its own
 -- timing, from its own rest pose (SwingMath.idleOf), in both views; the trail
--- runs where the weapon hits; both hands hold its grip. How it looks needs
--- a playtest.
+-- runs where the weapon hits; both hands hold its grip (a one-handed weapon:
+-- the right hand alone, the left free and off it). How it looks needs a
+-- playtest.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local StarterPlayer = game:GetService("StarterPlayer")
@@ -194,7 +195,7 @@ function Tests.run()
 		end
 	end)
 
-	test("both hands hold the grip of every weapon, in both views", function()
+	test("the hands hold the grip of every weapon, in both views (one hand on a one-handed one)", function()
 		-- gripSpan itself, on a grip whose span is known
 		local m = Instance.new("Model")
 		local grip = Instance.new("Part")
@@ -208,18 +209,113 @@ function Tests.run()
 		expect.near(lo, -0.2, "grip low end", 1e-4)
 		expect.near(hi, 0.8, "grip high end", 1e-4)
 		m:Destroy()
-		-- the hands: first person (SwingMath.Arms, along LookVector) and third
-		-- person (ThirdPerson.Grip, sword-space Z: along is -Z)
-		local hands = { M.Arms.RightHand, M.Arms.LeftHand, -TP.Grip[1], -TP.Grip[2] }
+		-- the hands on each weapon: first person (SwingMath.grip, along
+		-- LookVector) and third person (ThirdPerson.gripOf, sword-space Z:
+		-- along is -Z); a one-handed weapon has the right hand alone in both
 		for _, name in P.WeaponOrder do
+			local right, left = M.grip(name)
+			local tp = TP.gripOf(name)
+			local oneHanded = P.forWeapon(name).Hands == 1
+			expect.eq(left == nil, oneHanded, name .. " first person: a left hand on the grip unless one-handed")
+			expect.eq(#tp, if oneHanded then 1 else 2, name .. " third person: hands on the grip")
+			local hands = { { "first-person right", right } }
+			if left then
+				table.insert(hands, { "first-person left", left })
+			end
+			for i, z in tp do
+				table.insert(hands, { if i == 1 then "third-person right" else "third-person left", -z })
+			end
 			local copy, own = V.clone(name)
 			local a, b = V.gripSpan(copy)
 			copy:Destroy()
 			expect.truthy(a and b, name .. " has a grip part")
-			for i, h in hands do
-				expect.truthy(h >= a and h <= b, string.format("%s hand %d at %.2f on the grip [%.2f, %.2f]%s", name, i, h, a, b, if own then "" else " (stand-in)"))
+			for _, h in hands do
+				expect.truthy(h[2] >= a and h[2] <= b, string.format("%s %s hand at %.2f on the grip [%.2f, %.2f]%s", name, h[1], h[2], a, b, if own then "" else " (stand-in)"))
 			end
 		end
+		-- the two-handed pair is still ThirdPerson.Grip
+		expect.eq(TP.gripOf("Longsword"), TP.Grip, "a two-handed weapon's third-person grip")
+	end)
+
+	-- A one-handed weapon in third person: the right arm holds it at its
+	-- pivot, the sword is slid no more than the two-handed weapons' own swings
+	-- slide theirs, and the free left hand is off the weapon and out of the
+	-- torso; the two-handed weapons keep both hands on ThirdPerson.Grip.
+	test("third person: a one-handed weapon in the right hand alone, the left hand free", function()
+		local HAND = Vector3.new(0, -0.8, 0) -- the grip point in the fist, arm space
+		local function toSegment(p: Vector3, a: Vector3, b: Vector3): number
+			local ab = b - a
+			local t = math.clamp((p - a):Dot(ab) / ab:Dot(ab), 0, 1)
+			return (p - (a + ab * t)).Magnitude
+		end
+		local worst = {} -- [weapon][action] = largest slide, studs
+		local fails = {}
+		local function fail(s)
+			if #fails < 4 then
+				table.insert(fails, s)
+			end
+		end
+		local leftNearest = {}
+		for _, name in P.WeaponOrder do
+			local grip = TP.gripOf(name)
+			local g = W.geometry(name)
+			local oneHanded = P.forWeapon(name).Hands == 1
+			worst[name] = {}
+			leftNearest[name] = math.huge
+			for _, action in ATTACKS do
+				local total = M.duration(action, name)
+				for _, pitch in { -LEVEL, 0, LEVEL } do
+					for i = 0, 60 do
+						local t = total * i / 60
+						local sol = TP.solveAction(action, t, pitch, 0, nil, nil, nil, name)
+						local what = string.format("%s %s t=%.3f pitch %.2f", name, action, t, pitch)
+						worst[name][action] = math.max(worst[name][action] or 0, sol.shift.Magnitude)
+						local right = sol.arms[1] * HAND
+						expect.truthy((right - sol.sword * Vector3.new(0, 0, grip[1])).Magnitude <= 0.05, what .. ": right hand on the grip")
+						local left = sol.arms[2] * HAND
+						if oneHanded then
+							local d = toSegment(left, sol.sword.Position, sol.sword * Vector3.new(0, 0, -g.tip))
+							leftNearest[name] = math.min(leftNearest[name], d)
+							if d <= 0.6 then
+								fail(string.format("%s: left hand %.3f from the weapon", what, d))
+							end
+							local q = sol.torso:PointToObjectSpace(left)
+							if math.abs(q.X) < 1 and math.abs(q.Y) < 1 and math.abs(q.Z) < 0.5 then
+								fail(string.format("%s: left hand inside the torso (%.2f, %.2f, %.2f)", what, q.X, q.Y, q.Z))
+							end
+						else
+							expect.truthy((left - sol.sword * Vector3.new(0, 0, TP.Grip[2])).Magnitude <= 0.05, what .. ": left hand on the grip")
+							expect.truthy((right - sol.sword * Vector3.new(0, 0, TP.Grip[1])).Magnitude <= 0.05, what .. ": right hand on ThirdPerson.Grip")
+						end
+					end
+				end
+			end
+		end
+		-- the slide a one-handed weapon needs, against the two-handed weapons' worst for the same action
+		local parts = {}
+		for _, name in P.WeaponOrder do
+			local s = {}
+			for _, action in ATTACKS do
+				table.insert(s, string.format("%s %.3f", action, worst[name][action]))
+			end
+			table.insert(parts, name .. " " .. table.concat(s, " "))
+			if P.forWeapon(name).Hands == 1 then
+				table.insert(parts, string.format("%s free hand at least %.3f from the weapon", name, leftNearest[name]))
+				for _, action in ATTACKS do
+					local twoWorst = 0
+					for _, other in P.WeaponOrder do
+						if P.forWeapon(other).Hands ~= 1 then
+							twoWorst = math.max(twoWorst, worst[other][action])
+						end
+					end
+					if worst[name][action] > twoWorst + 1e-3 then
+						fail(string.format("%s %s slides %.3f, the two-handed weapons at most %.3f", name, action, worst[name][action], twoWorst))
+					end
+				end
+			end
+		end
+		table.insert(notes, "third-person slide, worst studs (looking within " .. LEVEL .. " of level): " .. table.concat(parts, "; "))
+		expect.truthy(#fails == 0, table.concat(fails, "; "))
 	end)
 
 	test("weapon menus list Config.WeaponOrder", function()

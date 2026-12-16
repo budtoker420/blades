@@ -1,7 +1,8 @@
--- Run in Edit mode after importing assets/weapons/greatsword/greatsword.glb and
--- assets/weapons/battleaxe/battleaxe.glb (File > Import 3D, into Workspace,
--- any position or scale). Builds ReplicatedStorage.Assets.Greatsword and
--- ReplicatedStorage.Assets.Battleaxe from the imported MeshParts, shaped like
+-- Run in Edit mode after importing assets/weapons/greatsword/greatsword.glb,
+-- assets/weapons/battleaxe/battleaxe.glb and assets/weapons/messer/messer.glb
+-- (File > Import 3D, into Workspace, any position or scale). Builds
+-- ReplicatedStorage.Assets.Greatsword, ReplicatedStorage.Assets.Battleaxe and
+-- ReplicatedStorage.Assets.Messer from the imported MeshParts, shaped like
 -- Assets.Longsword: a Model whose PrimaryPart (Grip / Haft) carries the pivot
 -- at the grip centre, LookVector toward the tip / head, UpVector toward the
 -- cutting edge; the other parts welded to it with WeldConstraints; every part
@@ -18,7 +19,7 @@
 -- WEAPONS is generated from assets/weapons/*/manifest.json
 -- (tools/blender/build_weapons.py): after a build, run
 -- `python tools/blender/gen_install_weapons.py` from the repo root to rewrite
--- it, then re-import both .glb files and run this again.
+-- it, then re-import the .glb files and run this again.
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 
@@ -40,6 +41,12 @@ local WEAPONS = {
 		{ name = "Haft", material = "Wood", color = {64, 42, 28}, offset = {0.0, 1.1639, 0.0}, size = {0.1027, 3.3323, 0.0945} },
 		{ name = "Langets", material = "Metal", color = {96, 98, 102}, offset = {0.0, 2.3617, 0.0}, size = {0.1149, 0.4232, 0.0378} },
 		{ name = "ButtCap", material = "Metal", color = {96, 98, 102}, offset = {0.0, -0.5051, 0.0}, size = {0.1095, 0.1185, 0.1018} },
+	} },
+	{ name = "Messer", file = "messer", primary = "Grip", attributes = { BladeBase = 0.2159, BladeTip = 2.4167 }, parts = {
+		{ name = "Blade", material = "Metal", color = {172, 175, 181}, offset = {0.013, 1.3163, 0.0}, size = {0.1445, 2.2008, 0.0169} },
+		{ name = "Guard", material = "Metal", color = {108, 110, 115}, offset = {0.0, 0.2147, 0.0356}, size = {0.5816, 0.0627, 0.1433} },
+		{ name = "Grip", material = "Wood", color = {64, 42, 28}, offset = {0.0037, -0.0028, 0.0}, size = {0.0914, 0.3866, 0.0672} },
+		{ name = "Pommel", material = "Metal", color = {108, 110, 115}, offset = {0.034, -0.072, 0.0}, size = {0.156, 0.5248, 0.0734} },
 	} },
 }
 
@@ -90,19 +97,41 @@ local function collect(root: Instance, weapon): ({ [string]: MeshPart }, number)
 	return found, count
 end
 
+-- how badly a full set of found parts fits the weapon's shape, whatever its
+-- scale: the worst size mismatch, studs (two swords both have a Blade, Guard,
+-- Grip and Pommel; only their proportions tell them apart)
+local function misfit(found: { [string]: MeshPart }, weapon): number
+	local want, have = 0, 0
+	for _, spec in weapon.parts do
+		local part = found[spec.name]
+		if not part then
+			return math.huge
+		end
+		want += vec(spec.size).Magnitude
+		have += part.Size.Magnitude
+	end
+	local worst = 0
+	for _, spec in weapon.parts do
+		worst = math.max(worst, (found[spec.name].Size * (want / have) - vec(spec.size)).Magnitude)
+	end
+	return worst
+end
+
 -- the import of <file>.glb: a Model or Folder that is named after the file
 -- or holds every one of this weapon's parts (the importer calls its model
--- "Scene"), the fuller the better; failing that, loose parts anywhere
+-- "Scene"), the fuller the better, and of equals the one shaped most like
+-- the weapon; failing that, loose parts anywhere
 local function findImport(weapon): ({ [string]: MeshPart }, string)
-	local best, bestScore, bestName = nil, 0, ""
+	local best, bestScore, bestName, bestFit = nil, 0, "", math.huge
 	for _, d in SOURCE:GetDescendants() do
 		if d:IsA("Model") or d:IsA("Folder") then
 			local named = string.find(string.lower(d.Name), weapon.file, 1, true) ~= nil
 			local found, count = collect(d, weapon)
 			if count > 0 and (named or count == #weapon.parts) then
 				local score = count * 2 + (if named then 1 else 0)
-				if score > bestScore then
-					best, bestScore, bestName = found, score, d:GetFullName()
+				local fit = misfit(found, weapon)
+				if score > bestScore or (score == bestScore and fit < bestFit) then
+					best, bestScore, bestName, bestFit = found, score, d:GetFullName(), fit
 				end
 			end
 		end
@@ -117,7 +146,8 @@ end
 -- Pass 1: find each import, its scale, and whether the importer baked a half
 -- turn about the vertical axis into the meshes (seen with GLB: x and z
 -- negated). A weapon whose parts all sit on its axis (the greatsword) cannot
--- tell; it takes the answer of one that can (the axe's head sits off-axis),
+-- tell; it takes the answer of one that can (the axe's head sits off-axis;
+-- the messer's nagel and beaked pommel put its Guard and Pommel off-axis),
 -- else the half turn seen with the armour import. A weapon that is symmetric
 -- under the half turn looks the same either way.
 local fits = {}

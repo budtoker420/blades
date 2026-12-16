@@ -240,6 +240,131 @@ function Tests.run()
 		expect.eq(plain.edge, 0, "no edge given: on the axis")
 	end)
 
+	-- One hand or two (Config.Weapons[...].Hands): where the hands hold a
+	-- weapon, studs from its pivot toward the tip (SwingMath.grip).
+	test("SwingMath.grip: two points on a two-handed weapon, the right hand alone at Arms.OneHand on a one-handed one", function()
+		local A = M.Arms
+		local oneHanded = 0
+		for _, name in P.WeaponOrder do
+			local right, left = M.grip(name)
+			if P.forWeapon(name).Hands == 1 then
+				oneHanded += 1
+				expect.eq(right, A.OneHand, name .. " right hand")
+				expect.eq(left, nil, name .. " left hand free")
+			else
+				expect.eq(right, A.RightHand, name .. " right hand")
+				expect.eq(left, A.LeftHand, name .. " left hand")
+			end
+		end
+		expect.eq(P.forWeapon("Messer").Hands, 1, "the messer is one-handed")
+		expect.truthy(oneHanded >= 1, "Config.WeaponOrder has a one-handed weapon")
+		local r, l = M.grip(nil)
+		expect.truthy(r == A.RightHand and l == A.LeftHand, "no weapon: the default's two hands")
+		expect.truthy(A.LeftHand < A.RightHand, "the left hand below the right on a two-handed grip")
+	end)
+
+	-- the poses of a weapon to check its first-person arms in: its rest, and
+	-- every attack from start to finish in 1/60 s steps (one list per attack)
+	local function runs(name: string): { { CFrame } }
+		local out = { { M.idleOf(name) } }
+		for _, action in ATTACKS do
+			local total = M.duration(action, name)
+			local run = {}
+			for i = 0, math.ceil(total * 60) do
+				table.insert(run, (M.poseAt(action, math.min(i / 60, total), name)))
+			end
+			table.insert(out, run)
+		end
+		return out
+	end
+	-- distance from p to the segment a..b
+	local function toSegment(p: Vector3, a: Vector3, b: Vector3): number
+		local ab = b - a
+		local t = math.clamp((p - a):Dot(ab) / ab:Dot(ab), 0, 1)
+		return (p - (a + ab * t)).Magnitude
+	end
+
+	-- A one-handed weapon in first person: the right fist on the pivot, the
+	-- left the free hand SwingMath.offHand gives, clear of the weapon, to the
+	-- left of the sword hand, in front of the eye, and never jumping.
+	test("first-person rig, one-handed: right fist on the grip, the free left fist clear of the weapon and never jumping", function()
+		local A = M.Arms
+		for _, name in P.WeaponOrder do
+			if P.forWeapon(name).Hands ~= 1 then
+				continue
+			end
+			local g = W.geometry(name)
+			local nearGrip, nearBlade, mostRight, mostBack, jump = math.huge, math.huge, -math.huge, -math.huge, 0
+			local fails = {}
+			local function fail(s)
+				if #fails < 4 then
+					table.insert(fails, s)
+				end
+			end
+			for r, run in runs(name) do
+				local action = if r == 1 then "rest" else ATTACKS[r - 1]
+				local last
+				for i, pose in run do
+					local at = string.format("%s %s t=%.3f", name, action, (i - 1) / 60)
+					local rig = M.viewmodelRig(pose, nil, nil, name)
+					local look = pose.LookVector
+					local grip = pose.Position + look * A.OneHand
+					expect.truthy(rig.rightHand and (rig.rightHand - grip).Magnitude < 1e-5, at .. ": right fist at Arms.OneHand on the pose line")
+					expect.truthy(rig.leftHand and (rig.leftHand - M.offHand(pose, name).Position).Magnitude < 1e-5, at .. ": left fist is SwingMath.offHand")
+					local lh = rig.leftHand
+					local dGrip = (lh - grip).Magnitude
+					local dBlade = toSegment(lh, pose.Position, pose.Position + look * g.tip)
+					nearGrip, nearBlade = math.min(nearGrip, dGrip), math.min(nearBlade, dBlade)
+					mostRight, mostBack = math.max(mostRight, lh.X - rig.rightHand.X), math.max(mostBack, lh.Z)
+					if dGrip < 0.45 then
+						fail(string.format("%s: left fist %.3f from the grip", at, dGrip))
+					end
+					if dBlade < 0.45 then
+						fail(string.format("%s: left fist %.3f from the blade line", at, dBlade))
+					end
+					if lh.X >= rig.rightHand.X then
+						fail(string.format("%s: left fist %.3f right of the right fist", at, lh.X - rig.rightHand.X))
+					end
+					if lh.Z >= -0.3 then
+						fail(string.format("%s: left fist at Z %.3f, not in front of the eye", at, lh.Z))
+					end
+					if last and (lh - last).Magnitude > 0.25 then
+						fail(string.format("%s: left fist jumps %.3f in 1/60 s", at, (lh - last).Magnitude))
+					end
+					jump = if last then math.max(jump, (lh - last).Magnitude) else jump
+					last = lh
+				end
+			end
+			table.insert(lines, string.format("[INFO] %s first-person free hand: nearest the grip %.3f, the blade line %.3f; most right of the sword hand %+.3f; furthest back Z %.3f; biggest 1/60 s step %.3f",
+				name, nearGrip, nearBlade, mostRight, mostBack, jump))
+			expect.truthy(#fails == 0, table.concat(fails, "; "))
+		end
+	end)
+
+	-- A two-handed weapon's first-person rig is what it always was: both fists
+	-- on the pose line at Arms.RightHand / Arms.LeftHand, the arms the default's.
+	test("first-person rig, two-handed: both fists on the grip, the arms as without a weapon given", function()
+		local A = M.Arms
+		for _, name in P.WeaponOrder do
+			if P.forWeapon(name).Hands == 1 then
+				continue
+			end
+			for _, run in runs(name) do
+				for i = 1, #run, 6 do
+					local pose = run[i]
+					local rig = M.viewmodelRig(pose, nil, nil, name)
+					local look = pose.LookVector
+					expect.truthy((rig.rightHand - (pose.Position + look * A.RightHand)).Magnitude < 1e-5, name .. " right fist on the grip")
+					expect.truthy((rig.leftHand - (pose.Position + look * A.LeftHand)).Magnitude < 1e-5, name .. " left fist on the grip")
+					local plain = M.viewmodelRig(pose)
+					for _, key in { "rightFore", "leftFore", "rightUpper", "leftUpper" } do
+						expect.truthy((rig[key].Position - plain[key].Position).Magnitude < 1e-5 and rig[key].LookVector:Dot(plain[key].LookVector) > 0.99999, name .. " " .. key .. " unchanged")
+					end
+				end
+			end
+		end
+	end)
+
 	return { passed = passed, failed = failed, report = table.concat(lines, "\n") }
 end
 

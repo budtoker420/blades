@@ -1,7 +1,8 @@
-"""Builds the greatsword and the battleaxe procedurally and exports them.
+"""Builds the greatsword, the battleaxe and the messer (a one-handed Grosses
+Messer) procedurally and exports them.
 
 Run headless from the repo root:
-    blender --background --factory-startup --python tools/blender/build_weapons.py -- assets/weapons [--no-render] [--only greatsword]
+    blender --background --factory-startup --python tools/blender/build_weapons.py -- assets/weapons [--no-render] [--only greatsword|battleaxe|messer]
 
 Writes, per weapon, assets/weapons/<name>/: <name>.glb, manifest.json,
 renders/*.png (sheet.png is a contact sheet of the other three) and
@@ -457,6 +458,185 @@ def build_battleaxe():
     }
 
 
+# ------------------------------------------------------------------- messer
+# A one-handed Grosses Messer: single edge (+X), straight spine (-X) with a
+# clipped point, a narrow fuller by the spine, a straight cross with a nagel
+# on one flat, a slab grip on a full tang and a beaked steel pommel cap.
+MS_BLADE = 0.78            # guard to tip
+MS_CLIP = 0.672            # the spine starts to drop to the point here
+MS_BELLY = 0.58            # the edge starts to curve up to the point here
+MS_TIP_X = -0.0010         # the point, a little toward the spine
+MS_FULLER_END = 0.47       # about 60% of the blade
+MS_GUARD_HALF = 0.100
+MS_GUARD_Z = -0.004        # centre of the cross bar
+MS_GRIP_TOP = -0.0115      # under the guard block
+MS_POMMEL_TOP = -0.1415    # 0.13 m of grip in between
+MS_NAGEL_SIDE = -1         # the nagel sticks out on the -Y flat (Roblox +Z)
+MS_NAGEL_OUT = 0.038       # from the blade's centre plane, ~3.5 cm out from the flat
+
+
+def ms_outline(z):
+    """(spine x, edge x) of the blade at height z."""
+    if z <= MS_CLIP:
+        xs = -0.021
+    else:
+        c = (z - MS_CLIP) / (MS_BLADE - MS_CLIP)
+        xs = lerp(-0.021, MS_TIP_X, c ** 0.92)   # a straight, faintly hollow clip
+    edge_belly = 0.021 + 0.0092 * (min(z, MS_BELLY) / MS_BELLY) ** 1.2
+    if z <= MS_BELLY:
+        xe = edge_belly
+    else:
+        s = (z - MS_BELLY) / (MS_BLADE - MS_BELLY)
+        xe = MS_TIP_X + (edge_belly - MS_TIP_X) * (1 - s ** 1.9)
+    return xs, xe
+
+
+def ms_section(z):
+    xs, xe = ms_outline(z)
+    w = xe - xs
+    if z <= 0.70:
+        ts = lerp(0.0030, 0.0013, (z / 0.70) ** 0.9)    # half-thickness at the spine
+    else:
+        ts = lerp(0.0013, 0.0007, (z - 0.70) / (MS_BLADE - 0.70))
+    sharp = clamp01((z - 0.012) / 0.030)
+    b = w * 0.16                                       # edge bevel width
+    tb = ts * 0.36                                     # half-thickness at the bevel line
+    e = lerp(tb * 0.8, 0.00022, sharp)                 # half-thickness at the edge
+    f = clamp01((z - 0.022) / 0.025) * clamp01((MS_FULLER_END - z) / 0.045)
+
+    def flat(x):                                       # the wedge from spine to bevel line
+        return lerp(ts, tb, (x - xs) / (w - b))
+    x_in, x_c, x_out = xs + w * 0.085, xs + w * 0.155, xs + w * 0.225
+    ch = min(0.0007, w * 0.05)
+    top = [(xe, e), (xe - b, tb), (x_out, flat(x_out)), (x_c, flat(x_c) * lerp(1.0, 0.5, f)),
+           (x_in, flat(x_in)), (xs + ch, ts), (xs, ts * 0.65)]
+    bottom = [(x, -y) for x, y in reversed(top)]
+    return [Vector((x, y, z)) for x, y in top + bottom]
+
+
+def ms_blade(p):
+    zs = [0.0, 0.012, 0.022, 0.032, 0.047, 0.08, 0.13, 0.19, 0.25, 0.31, 0.37, 0.425, 0.47,
+          0.50, 0.54, MS_BELLY, 0.615, 0.645, MS_CLIP, 0.69, 0.708, 0.725, 0.741, 0.755, 0.766, 0.774]
+    p.loft([ms_section(z) for z in zs], tip=(MS_TIP_X, 0, MS_BLADE), sharp_rings=[zs.index(MS_CLIP)])
+
+
+def ms_guard(p):
+    # straight cross bar along X, its ends turning up a little toward the blade
+    steps = 14
+    stations = [-1.02] + [s / steps for s in range(-steps, steps + 1)] + [1.02]
+    rings = []
+    for s in stations:
+        a = min(abs(s), 1.0)
+        sign = 1 if s >= 0 else -1
+        k = clamp01((a - 0.45) / 0.55)
+        z = MS_GUARD_Z + 0.011 * k * k
+        dz = 0.011 * 2 * k / 0.55 / MS_GUARD_HALF * sign if k > 0 else 0.0
+        tangent = Vector((1, 0, dz)).normalized()
+        normal = Vector((-tangent.z, 0, tangent.x))
+        knob = clamp01((a - 0.86) / 0.14)
+        h = lerp(0.0056, 0.0040, a) * (1 + 0.35 * math.sin(math.pi * knob))   # a small swell at the ends
+        d = lerp(0.0052, 0.0040, a) * (1 + 0.25 * math.sin(math.pi * knob))
+        if abs(s) > 1.0:
+            h *= 0.72
+            d *= 0.72
+        origin = Vector((s * MS_GUARD_HALF, 0, z))
+        rings.append([origin + normal * u + Vector((0, v, 0)) for u, v in octagon(h, d, 0.35)])
+    p.loft(rings)
+
+    # block the blade seats into, wide enough under it to cap the grip: (z, half-x, half-y)
+    block = [(MS_GRIP_TOP, 0.0170, 0.0124), (-0.0088, 0.0205, 0.0128), (-0.0045, 0.0235, 0.0108),
+             (0.0040, 0.0238, 0.0086), (0.0080, 0.0230, 0.0058), (0.0105, 0.0224, 0.0043)]
+    p.loft([[Vector((u, v, z)) for u, v in octagon(hx, hy, 0.3)] for z, hx, hy in block])
+
+    # the nagel: a short bar out of the block on one flat, its end turned toward the blade
+    rings = []
+    ys = [0.006, 0.012, 0.018, 0.024, 0.029, 0.033, MS_NAGEL_OUT - 0.0025, MS_NAGEL_OUT - 0.0008]
+    for y in ys:
+        k = (y - ys[0]) / (MS_NAGEL_OUT - ys[0])
+        zc = MS_GUARD_Z + 0.011 * k * k
+        hx = lerp(0.0046, 0.0034, k)
+        hz = lerp(0.0054, 0.0040, k)
+        if y >= MS_NAGEL_OUT - 0.001:
+            hx, hz = hx * 0.7, hz * 0.7
+        rings.append([Vector((u, MS_NAGEL_SIDE * y, zc + v)) for u, v in octagon(hx, hz, 0.35)])
+    p.loft(rings, tip=(0, MS_NAGEL_SIDE * MS_NAGEL_OUT, MS_GUARD_Z + 0.011))
+
+
+# grip stations: (z, centre x, half-width along X, half-thickness along Y)
+MS_GRIP = [(-0.0090, 0.0000, 0.0146, 0.0110), (-0.0200, 0.0000, 0.0149, 0.0113),
+           (-0.0450, 0.0000, 0.0143, 0.0110), (-0.0700, 0.0001, 0.0137, 0.0106),
+           (-0.0950, 0.0004, 0.0139, 0.0107), (-0.1170, 0.0009, 0.0146, 0.0112),
+           (-0.1330, 0.0014, 0.0153, 0.0117), (-0.1460, 0.0018, 0.0157, 0.0119)]
+MS_RIVETS = (-0.032, -0.077, -0.120)
+
+
+def ms_slab(z, cx, hx, hy, sides=16, p=0.55, zs=None, taper=0.0):
+    """Rounded-rectangle ring (a superellipse); zs, if given, is (z at -X, z at +X) for a
+    slanted ring; taper thins it toward +X (1 - taper at the +X end)."""
+    ring = []
+    for i in range(sides):
+        th = 2 * math.pi * i / sides
+        c, s = math.cos(th), math.sin(th)
+        u = math.copysign(abs(c) ** p, c)
+        v = math.copysign(abs(s) ** p, s) * (1 - taper * max(u, 0.0))
+        zz = z if zs is None else lerp(zs[0], zs[1], (u + 1) / 2)
+        ring.append(Vector((cx + hx * u, hy * v, zz)))
+    return ring
+
+
+def ms_grip_at(z):
+    return sample(MS_GRIP, z)
+
+
+def ms_grip(p):
+    p.loft([ms_slab(z, cx, hx, hy) for z, cx, hx, hy in MS_GRIP])
+
+
+def ms_pommel(p):
+    # the tang, a steel strip between the scales showing along spine and edge
+    p.loft([[Vector((cx + u, v, z)) for u, v in octagon(hx + 0.0007, 0.0021, 0.3)]
+            for z, cx, hx, hy in MS_GRIP])
+    # three rivets through the scales, a head on each flat
+    for z in MS_RIVETS:
+        cx, hx, hy = ms_grip_at(z)
+        for side in (1, -1):
+            p.dome((cx, side * hy, z), (0, side, 0), 0.0033, 0.0014)
+    # steel cap over the end of the grip, swelling into a beak toward the edge:
+    # (z at the spine, z at the edge, centre x, half-width, half-thickness, thinning toward the beak)
+    pt = MS_POMMEL_TOP
+    rows = [(pt + 0.0005, pt + 0.0005, 0.0018, 0.0165, 0.0124, 0.0),
+            (pt - 0.0020, pt - 0.0020, 0.0018, 0.0170, 0.0128, 0.0),
+            (pt - 0.0150, pt - 0.0170, 0.0030, 0.0172, 0.0130, 0.05),
+            (pt - 0.0270, pt - 0.0330, 0.0068, 0.0206, 0.0128, 0.25),
+            (pt - 0.0350, pt - 0.0460, 0.0115, 0.0252, 0.0119, 0.45),
+            (pt - 0.0395, pt - 0.0520, 0.0135, 0.0262, 0.0106, 0.55),
+            (pt - 0.0420, pt - 0.0535, 0.0130, 0.0236, 0.0080, 0.55)]
+    p.loft([ms_slab(0.0, cx, hx, hy, zs=(z0, z1), taper=k) for z0, z1, cx, hx, hy, k in rows])
+
+
+def build_messer():
+    parts = [Part("Blade", "BrightSteel", 9), Part("Guard", "DarkSteel", 35),
+             Part("Grip", "Wood", 50), Part("Pommel", "DarkSteel", 40)]
+    ms_blade(parts[0])
+    ms_guard(parts[1])
+    ms_grip(parts[2])
+    ms_pommel(parts[3])
+    pivot = Vector((0, 0, (MS_GRIP_TOP + MS_POMMEL_TOP) / 2))
+    _, belly = ms_outline(MS_BELLY)
+    return {
+        "name": "Messer", "file": "messer", "primary": "Grip", "parts": parts, "pivot": pivot,
+        # hits from the blade's root at the guard to the tip, as the swords
+        "hit": (0.0, MS_BLADE),
+        # hilt close-up from the nagel's side
+        "detail": ((0, 0, 0.03), (0.9, 0.75 * MS_NAGEL_SIDE, 0.3), 0.34, -45),
+        "notes": {"bladeMetres": MS_BLADE, "gripMetres": round(MS_GRIP_TOP - MS_POMMEL_TOP, 4),
+                  "bladeWidthAtGuardMetres": 0.042, "bladeWidestMetres": round(belly + 0.021, 4),
+                  "clipFromTipMetres": round(MS_BLADE - MS_CLIP, 4),
+                  "guardSpanMetres": round(2 * MS_GUARD_HALF * 1.02, 4),
+                  "nagelOutMetres": MS_NAGEL_OUT, "nagelSide": "Roblox +Z" if MS_NAGEL_SIDE < 0 else "Roblox -Z"},
+    }
+
+
 # ------------------------------------------------------------------- output
 def make_materials():
     mats = {}
@@ -632,7 +812,7 @@ def build_weapon(builder, root, do_render):
     S = STUDS_PER_M
 
     attrs = {}
-    if spec["name"] == "Greatsword":
+    if spec.get("hit"):   # a sword: hits along the blade from its root to the tip
         base, tip = (z - pivot.z for z in spec["hit"])
         attrs["BladeBase"] = round(base * S, 4)
         attrs["BladeTip"] = round(tip * S, 4)
@@ -694,7 +874,9 @@ def build_weapon(builder, root, do_render):
 
     if do_render:
         mid_z = (hi_all.z + lo_all.z) / 2
-        if spec["name"] == "Greatsword":
+        if spec.get("detail"):
+            detail = spec["detail"]
+        elif spec.get("hit"):
             detail = ((0, 0, 0.06), (0.55, -1, 0.35), 0.62, -45)
         else:
             detail = ((0.06, 0, 0.92), (0.45, -1, 0.3), 0.36, 0)
@@ -713,7 +895,7 @@ def main():
         only = argv[argv.index("--only") + 1].lower()
         paths = [p for p in paths if p.lower() != only]
     root = os.path.abspath(paths[0]) if paths else os.path.abspath("assets/weapons")
-    for builder in (build_greatsword, build_battleaxe):
+    for builder in (build_greatsword, build_battleaxe, build_messer):
         if only and only not in builder.__name__:
             continue
         build_weapon(builder, root, "--no-render" not in flags)

@@ -265,6 +265,31 @@ function Tests.run()
 		expect.truthy(S.weaponOf("Battleaxe").Whoosh.pitch < S.weaponOf("Greatsword").Whoosh.pitch, "the axe whooshes lowest")
 	end)
 
+	test("weapon sounds: every weapon has its own set", function()
+		local Config = require(ReplicatedStorage.Blades.Config:Clone())
+		for _, name in Config.WeaponOrder do
+			expect.truthy(S.Weapon[name], name .. " is listed in Sounds.Weapon")
+		end
+	end)
+
+	-- The messer, a short one-handed cleaver: lighter and higher than the
+	-- longsword in every tint, made of the shared cues alone (no chop layer).
+	test("weapon sounds: the messer swings, lands and rings higher and lighter than the longsword", function()
+		local w, long = S.weaponOf("Messer"), S.weaponOf("Longsword")
+		for _, key in { "Whoosh", "Hit", "Parry" } do
+			expect.truthy(w[key].pitch > long[key].pitch and w[key].pitch <= 1.2, "Messer " .. key .. " higher, within reason")
+			expect.truthy(w[key].volume < long[key].volume and w[key].volume >= 0.8, "Messer " .. key .. " a little quieter")
+		end
+		expect.eq(#w.Chop, 0, "no extra chop layer")
+		local highest = true
+		for name in S.Weapon do
+			if name ~= "Messer" and S.weaponOf(name).Whoosh.pitch >= w.Whoosh.pitch then
+				highest = false
+			end
+		end
+		expect.truthy(highest, "the messer whooshes highest")
+	end)
+
 	-- envelope ----------------------------------------------------------------------
 
 	test("envelope finds onset and peak of a burst", function()

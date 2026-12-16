@@ -449,6 +449,8 @@ Sounds.BotStep = {
 -- character attribute Weapon; absent or not listed = neutral, the
 -- longsword's sound). A heavier weapon swings a lower, slightly louder
 -- whoosh and lands a deeper, harder hit; an axe's strike adds a low chop. A
+-- lighter one (the messer, a short one-handed cleaver) swings a higher,
+-- quieter whoosh, bites with a higher hit and rings higher off a parry. A
 -- parry rings with both blades: the clash's pitch is the mean of the two
 -- weapons' Parry pitch. volume / pitch multiply each play's own.
 --   Whoosh  the swing
@@ -470,6 +472,11 @@ Sounds.Weapon = {
 		Hit = { volume = 1.12, pitch = 0.88 },
 		Chop = { { cue = "FleshChop", volume = 0.5, pitch = 0.78 } },
 		Parry = { volume = 1.0, pitch = 0.85 },
+	},
+	Messer = {
+		Whoosh = { volume = 0.88, pitch = 1.12 },
+		Hit = { volume = 0.94, pitch = 1.07 },
+		Parry = { volume = 0.92, pitch = 1.1 },
 	},
 } :: { [string]: any }
 

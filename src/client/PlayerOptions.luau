@@ -201,16 +201,19 @@ end
 
 -- The first-person arms (SwingMath.viewmodelRig, in eye space) as drawn
 -- through `view` (eye space, the sway) squashed by k: each forearm kept with
--- its fist on the grip (`rightHand` / `leftHand` along the pose, as
--- SwingMath.Arms gives them), each upper arm kept meeting its forearm at the
--- elbow as it does unsquashed. Camera-space frames and part lengths.
+-- its fist where the rig has it (rig.rightHand / rig.leftHand, eye space: on
+-- the grip, or a one-handed weapon's free hand; a rig without them:
+-- `rightHand` / `leftHand` along the pose, as SwingMath.Arms gives them),
+-- each upper arm kept meeting its forearm at the elbow as it does
+-- unsquashed. Camera-space frames and part lengths.
 function PlayerOptions.squashArms(rig: any, view: CFrame, pose: CFrame, k: number, rightHand: number, leftHand: number): { [string]: { cf: CFrame, length: number } }
 	local out = {}
 	for _, side in { { "right", rightHand }, { "left", leftHand } } do
 		local name, along = side[1], side[2]
 		local foreAt, upperAt = view * rig[name .. "Fore"], view * rig[name .. "Upper"]
 		local foreLen, upperLen = rig.foreLength, rig[name .. "UpperLength"]
-		local hand = view * pose * Vector3.new(0, 0, -along)
+		local fist = rig[name .. "Hand"]
+		local hand = if fist then view * fist else view * pose * Vector3.new(0, 0, -along)
 		local cf, s = PlayerOptions.squash(foreAt, k, Vector3.yAxis, foreAt:PointToObjectSpace(hand))
 		out[name .. "Fore"] = { cf = cf, length = foreLen * s }
 		local top, finish = Vector3.new(0, foreLen / 2, 0), Vector3.new(0, upperLen / 2, 0)

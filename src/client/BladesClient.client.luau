@@ -925,7 +925,7 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 		swinging = swing ~= nil,
 		hit = hitDir,
 	})
-	local rig = SwingMath.viewmodelRig(shown, lastRig, dt)
+	local rig = SwingMath.viewmodelRig(shown, lastRig, dt, myWeapon)
 	lastRig = rig
 	-- dead or down (BladesRagdoll): the weapon has left our hands (the server
 	-- drops it, BladesWeaponDrop), so the viewmodel's weapon and arms are put

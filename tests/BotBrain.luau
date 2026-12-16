@@ -1525,7 +1525,8 @@ function Tests.run()
 	-- `d` studs root to root: boxes for its torso, head, arms and legs. The
 	-- blade is the hitting line, base to tip and `edge` off the axis, as Sweep
 	-- casts it, tried every millisecond of the release. The bots fight at 4.0
-	-- to 4.9 studs plus the weapon's extra measure (BladesServer).
+	-- to 4.9 studs plus the weapon's extra measure (BotBrain.extraMeasure, as
+	-- BladesServer adds it).
 	local BODY = { -- root frame: centre, half size
 		{ Vector3.new(0, 0, 0), Vector3.new(1, 1, 0.5) }, -- torso
 		{ Vector3.new(0, 1.5, 0), Vector3.new(1, 0.5, 0.5) }, -- head
@@ -1537,7 +1538,7 @@ function Tests.run()
 	local FIGHT = { 4.0, 4.45, 4.9 }
 	local STRIKES = { "Right", "Left", "Overhead", "Under" }
 	local function measureOf(weapon)
-		return (W.geometry(weapon).tip - 2.9415) * 0.85
+		return B.extraMeasure(W.geometry(weapon))
 	end
 	-- whether segment a..b crosses the box (slabs)
 	local function crosses(a, b, centre, half)
@@ -1667,6 +1668,30 @@ function Tests.run()
 			return pitches[frameOf(t)]
 		end)
 	end
+
+	-- A weapon's measure: the blade-length rule the personalities' ranges were
+	-- tuned with (0.85 studs per stud of blade past 2.9415), capped so the far
+	-- end of the range stays inside the weapon's reach. The three two-handed
+	-- weapons keep the rule; the messer, short and held close in, is capped.
+	test("extraMeasure: the blade-length rule, never past the weapon's reach", function()
+		W.refresh()
+		for _, weapon in P.WeaponOrder do
+			local g = W.geometry(weapon)
+			local byBlade = (g.tip - 2.9415) * 0.85
+			local cap = g.reach - 4.9 - B.ReachSpare
+			local m = B.extraMeasure(g)
+			expect.truthy(m <= cap + 1e-9, weapon .. ": the far end of the range is inside its reach")
+			expect.truthy(m <= byBlade + 1e-9, weapon .. ": never further than its blade gives")
+			if weapon == "Messer" then
+				expect.truthy(m < byBlade - 0.1, weapon .. ": capped, nearer than its blade alone gives")
+			else
+				expect.near(m, byBlade, weapon .. " keeps its tuned measure", 1e-9)
+			end
+		end
+		expect.eq(B.FarRange, 4.9, "the far end of the personalities' range")
+		local t = B.personality(12345)
+		expect.truthy(t.range >= 4.0 and t.range <= B.FarRange, "a personality's range is within it")
+	end)
 
 	-- hitEta is where bots centre their guards: a plain strike's blade must
 	-- really first touch a fighter at their fighting distance about then.

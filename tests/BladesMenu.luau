@@ -405,8 +405,10 @@ function Tests.run()
 							end
 						end
 					end
-					-- the arms: both ends of every piece, and the fist on the grip
-					local rig = M.viewmodelRig(pose, nil, 0)
+					-- the arms (the weapon's own rig, as the client draws it: a
+					-- one-handed weapon's left arm is free): both ends of every
+					-- piece, and each fist where the rig has it
+					local rig = M.viewmodelRig(pose, nil, 0, name)
 					for _, piece in { { rig.rightFore, rig.foreLength }, { rig.leftFore, rig.foreLength }, { rig.rightUpper, rig.rightUpperLength }, { rig.leftUpper, rig.leftUpperLength } } do
 						local cf, len = piece[1], piece[2]
 						local sq, s = O.squash(cf, k, UP)
@@ -420,20 +422,23 @@ function Tests.run()
 						end
 					end
 					-- the arms as drawn (PlayerOptions.squashArms, through a sway):
-					-- each fist exactly on the grip, each elbow still joined
+					-- each fist exactly where the rig has it (on the grip, or a
+					-- one-handed weapon's free hand), each elbow still joined
 					local sway = CFrame.new(0.02, -0.03, 0.01) * CFrame.Angles(0.02, -0.03, 0.01)
 					local arms = O.squashArms(rig, sway, pose, k, M.Arms.RightHand, M.Arms.LeftHand)
 					local function onScreen(p: Vector3): boolean
 						local q = project(p, ref)
 						return p.Z < -0.3 and math.abs(q.X) <= 16 / 9 and math.abs(q.Y) <= 1 -- a 16:9 screen
 					end
-					for _, side in { { "right", M.Arms.RightHand }, { "left", M.Arms.LeftHand } } do
+					local right, left = M.grip(name)
+					for _, side in { { "right", right }, { "left", left } } do
 						local n, along = side[1], side[2]
 						local fore, upper = sway * rig[n .. "Fore"], sway * rig[n .. "Upper"]
 						local drawnFore, drawnUpper = arms[n .. "Fore"], arms[n .. "Upper"]
 						local s = drawnFore.length / rig.foreLength
 						local us = drawnUpper.length / rig[n .. "UpperLength"]
-						local hand = sway * pose * Vector3.new(0, 0, -along)
+						-- on the grip: `along` the pose; the free hand: SwingMath.offHand
+						local hand = sway * (if along then pose * Vector3.new(0, 0, -along) else M.offHand(pose, name).Position)
 						local l0 = fore:PointToObjectSpace(hand)
 						local drawn = drawnFore.cf * Vector3.new(l0.X, l0.Y * s, l0.Z)
 						if onScreen(hand) then
@@ -495,6 +500,50 @@ function Tests.run()
 				copy:Destroy()
 			end
 		end
+	end)
+
+	-- squashArms takes each fist from the rig (rig.rightHand / rig.leftHand):
+	-- for a two-handed weapon that is the grip along the pose, the same as a
+	-- rig without them; a one-handed weapon's free left fist is drawn where it
+	-- is, not on the pose line.
+	test("squashArms: each fist where the rig has it, a one-handed weapon's free hand too", function()
+		local sway = CFrame.new(0.02, -0.03, 0.01) * CFrame.Angles(0.02, -0.03, 0.01)
+		local A = M.Arms
+		local function same(a, b)
+			for key, piece in a do
+				local other = b[key]
+				if not other or (piece.cf.Position - other.cf.Position).Magnitude > 1e-5 or math.abs(piece.length - other.length) > 1e-6 or piece.cf.LookVector:Dot(other.cf.LookVector) < 0.99999 then
+					return false
+				end
+			end
+			return true
+		end
+		local oneHanded = 0
+		for _, name in P.WeaponOrder do
+			for _, pose in { M.idleOf(name), (M.poseAt("Right", P.forWeapon(name).Actions.Right.windup, name)), (M.poseAt("Stab", P.forWeapon(name).Actions.Stab.windup * 1.5, name)) } do
+				for _, fov in { 60, O.ViewmodelFov, 100, 130 } do
+					local k = O.depthScale(fov)
+					local rig = M.viewmodelRig(pose, nil, 0, name)
+					local bare = table.clone(rig)
+					bare.rightHand, bare.leftHand = nil, nil
+					local drawn = O.squashArms(rig, sway, pose, k, A.RightHand, A.LeftHand)
+					local alongPose = O.squashArms(bare, sway, pose, k, A.RightHand, A.LeftHand)
+					local _, left = M.grip(name)
+					if left then
+						expect.truthy(same(drawn, alongPose), `{name} at {fov}: two hands on the grip, as along the pose`)
+					else
+						oneHanded += 1
+						if math.abs(k - 1) < 1e-9 then
+							-- at the reference fov nothing is squashed: the forearm is the rig's own
+							expect.truthy((drawn.leftFore.cf.Position - (sway * rig.leftFore).Position).Magnitude < 1e-5, `{name}: left forearm unchanged at the reference`)
+						else
+							expect.truthy((drawn.leftFore.cf.Position - alongPose.leftFore.cf.Position).Magnitude > 1e-3, `{name} at {fov}: the free left fist is not put on the pose line`)
+						end
+					end
+				end
+			end
+		end
+		expect.truthy(oneHanded > 0, "a one-handed weapon was checked")
 	end)
 
 	test("the hit sweep's pose is the same at 60, 80 and 130 degrees", function()

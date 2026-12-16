@@ -13,6 +13,10 @@
 -- it the drawn sword IS the sweep's pose (eye * SwingMath pose), at rest too
 -- (the weapon's own SwingMath.idleOf stance), so what is seen is where the
 -- rules think the blade is.
+--
+-- A one-handed weapon (Config.Weapons[...].Hands = 1) is held by the right
+-- arm alone, at its pivot: only that hand has to reach the grip, and the left
+-- arm is carried free, as a counterweight to the sword arm (offHand).
 
 local Config = require(script.Parent.Config)
 local SwingMath = require(script.Parent.SwingMath)
@@ -26,7 +30,24 @@ local SHOULDER = { Vector3.new(1, 0.5, 0), Vector3.new(-1, 0.5, 0) } -- shoulder
 local ARM_PIVOT = { Vector3.new(-0.5, 0.5, 0), Vector3.new(0.5, 0.5, 0) } -- the same pivots, arm space
 local HAND = Vector3.new(0, -0.8, 0) -- where the grip passes through the fist, arm space
 local GRIP = { -0.13, 0.16 } -- sword-space Z of the right (upper) and left (lower) hand, as in first person
-ThirdPerson.Grip = GRIP -- (read by tests: both hands must land on every weapon's grip)
+ThirdPerson.Grip = GRIP -- (read by tests: both hands must land on every two-handed weapon's grip)
+local GRIP_ONE = { 0 } -- a one-handed weapon: the right hand, at the pivot
+-- The free arm of a one-handed weapon: the way it points from its shoulder
+-- (torso space) with the sword arm at rest on the right, what is added as the
+-- sword hand crosses the body to the left (the free arm swings back and out)
+-- and as the sword hand is drawn back beside or behind the chest (it reaches
+-- forward and up, the shoulders coiling).
+local OFF_REST = Vector3.new(-0.12, -0.8, -0.62)
+local OFF_CROSS = Vector3.new(-0.3, 0.08, 0.85)
+local OFF_COIL = Vector3.new(0.1, 0.25, -0.3)
+local OFF_CLEAR = 0.7 -- the free hand keeps this far from the weapon...
+local OFF_BACK, OFF_BLADE = 0.3, 3 -- ...from this far behind its pivot to this far up it
+
+-- Sword-space Z of the hands on a weapon's grip: right, then left (none for
+-- a one-handed weapon). Do not write to what it returns.
+function ThirdPerson.gripOf(weapon: string?): { number }
+	return if Config.forWeapon(weapon).Hands == 1 then GRIP_ONE else GRIP
+end
 local REACH = (HAND - ARM_PIVOT[1]).Magnitude
 local REACH_MAX = REACH + 0.3 -- shoulder pushed forward
 local REACH_MIN = REACH - 0.35 -- shoulder shrugged
@@ -139,7 +160,8 @@ export type Solution = {
 
 -- What the body is posed from: the sword before any slide (root space), the
 -- torso angles and the leg stance. Everything else is solved from these.
-type Targets = { sword: CFrame, yaw: number, lean: number, roll: number, stance: Vector2 }
+-- `grip`: where the hands hold it (gripOf).
+type Targets = { sword: CFrame, yaw: number, lean: number, roll: number, stance: Vector2, grip: { number } }
 -- drawn minus solved, for each target: the sword's grip, its turn (a
 -- rotation vector, the short way round), yaw / lean / roll and the stance
 type Offset = { Vector3 }
@@ -157,8 +179,8 @@ export type Memory = {
 	offsetVel: Offset?, -- ...and how fast it is fading
 }
 
-local function bodyAngles(sword: CFrame, pitch: number): (number, number, number)
-	local mid = sword * Vector3.new(0, 0, (GRIP[1] + GRIP[2]) / 2)
+local function bodyAngles(sword: CFrame, pitch: number, grip: { number }): (number, number, number)
+	local mid = sword * Vector3.new(0, 0, (grip[1] + grip[#grip]) / 2)
 	local blade = sword.LookVector
 	-- the chest turns toward the hands and coils with the blade; the
 	-- denominator never reaches zero, so hands behind the body stay smooth
@@ -242,13 +264,16 @@ local function keepOut(torso: CFrame, p: Vector3): Vector3
 	return push
 end
 
--- Slide the sword until both hands are within arm's reach and outside the body.
-local function solveShift(torso: CFrame, sword: CFrame): Vector3
+-- Slide the sword until every hand on it is within arm's reach and outside the body.
+local function solveShift(torso: CFrame, sword: CFrame, grip: { number }): Vector3
 	local shift = Vector3.zero
-	local pivots = { torso * SHOULDER[1], torso * SHOULDER[2] }
-	local hands = { sword * Vector3.new(0, 0, GRIP[1]), sword * Vector3.new(0, 0, GRIP[2]) }
+	local n = #grip
+	local pivots, hands = table.create(n), table.create(n)
+	for i = 1, n do
+		pivots[i], hands[i] = torso * SHOULDER[i], sword * Vector3.new(0, 0, grip[i])
+	end
 	for _ = 1, 10 do
-		for i = 1, 2 do
+		for i = 1, n do
 			local d = hands[i] + shift - pivots[i]
 			local m = d.Magnitude
 			if m > REACH_MAX then
@@ -258,12 +283,12 @@ local function solveShift(torso: CFrame, sword: CFrame): Vector3
 				shift += dir * (REACH_MIN - m)
 			end
 		end
-		for i = 1, 2 do
+		for i = 1, n do
 			shift += keepOut(torso, hands[i] + shift)
 		end
 	end
 	-- if the limits cannot all be met, keeping the hands on the arms wins
-	for i = 1, 2 do
+	for i = 1, n do
 		local d = hands[i] + shift - pivots[i]
 		local m = d.Magnitude
 		if m > REACH_MAX then
@@ -292,17 +317,39 @@ local function armFrame(torso: CFrame, side: number, hand: Vector3): CFrame
 	return CFrame.new(hand - rot:VectorToWorldSpace(HAND)) * rot
 end
 
+-- Where the free hand of a one-handed weapon is carried (root space), from
+-- where the sword hand is against the chest: a smooth function of the two,
+-- so it never jumps while they do not. The rigid arm only takes its direction.
+local function offHand(torso: CFrame, swordHand: Vector3, sword: CFrame): Vector3
+	local q = torso:PointToObjectSpace(swordHand)
+	local cross = smooth((0.5 - q.X) / 1.5)
+	local coil = smooth((q.Z + 0.9) / 0.9)
+	local dir = OFF_REST + OFF_CROSS * cross + OFF_COIL * coil
+	local at = torso * (SHOULDER[2] + dir.Unit * REACH)
+	-- out of the weapon's way: straight away from the nearest point of it
+	local look = sword.LookVector
+	local along = math.clamp((at - sword.Position):Dot(look), -OFF_BACK, OFF_BLADE)
+	local away = at - (sword.Position + look * along)
+	local gap = away.Magnitude
+	if gap < OFF_CLEAR then
+		at += (if gap > 1e-4 then away / gap else -torso.RightVector) * (OFF_CLEAR - gap)
+	end
+	return at + keepOut(torso, at) -- and never inside the body
+end
+
 -- The targets for an eye-space sword pose. `lead` is the pose a moment
 -- later (the body leads the sword), `drive` 0..1 how hard the swing is
 -- pushing right now, `still` 0..1 how much the feet are planted (1 when not
 -- walking). The sword is the pose seen from the eye, exactly as the sweep
 -- places it.
-local function targetsOf(pose: CFrame, pitch: number, lead: CFrame?, drive: number?, still: number?): Targets
+local function targetsOf(pose: CFrame, pitch: number, lead: CFrame?, drive: number?, still: number?, weapon: string?): Targets
 	local eye = CFrame.new(EYE) * CFrame.Angles(pitch, 0, 0)
 	local planted = still or 1
 	local push = drive or 0
-	local yaw, lean, roll = bodyAngles(eye * (lead or pose), pitch)
+	local grip = ThirdPerson.gripOf(weapon)
+	local yaw, lean, roll = bodyAngles(eye * (lead or pose), pitch, grip)
 	return {
+		grip = grip,
 		sword = eye * pose,
 		yaw = yaw,
 		lean = lean + LEAN_DRIVE * push, -- weight goes into the cut
@@ -314,8 +361,9 @@ local function targetsOf(pose: CFrame, pitch: number, lead: CFrame?, drive: numb
 	}
 end
 
--- The whole body from its targets: the torso, the sword slid to where both
--- rigid arms can hold it, the arms on the grip and the head. `memory`
+-- The whole body from its targets: the torso, the sword slid to where the
+-- rigid arms can hold it, the arms on the grip (a one-handed weapon: the
+-- right arm, the left carried free) and the head. `memory`
 -- smooths the sword slide over time; without it the solve is stateless.
 local function bodyOf(tg: Targets, pitch: number, memory: Memory?, gait: Gait?): Solution
 	local stance = tg.stance
@@ -334,7 +382,8 @@ local function bodyOf(tg: Targets, pitch: number, memory: Memory?, gait: Gait?):
 	end
 	local torso = torsoFrame(tg.yaw, tg.lean, tg.roll, drop)
 	local sword = tg.sword
-	local shift = solveShift(torso, sword)
+	local grip = tg.grip
+	local shift = solveShift(torso, sword, grip)
 	-- Reach: where the rigid arms cannot hold the sword where the pose puts
 	-- it (looking well up or down, a wide cut), the chest leans and turns
 	-- toward it first, within limits, and only what is left over slides the
@@ -349,7 +398,7 @@ local function bodyOf(tg: Targets, pitch: number, memory: Memory?, gait: Gait?):
 		lean = math.clamp(lean + shift.Z * REACH_LEAN, tg.lean - REACH_LEAN_BACK, tg.lean + REACH_LEAN_IN)
 		yaw = math.clamp(yaw - shift.X * REACH_TURN, tg.yaw - REACH_TURN_MAX, tg.yaw + REACH_TURN_MAX)
 		torso = torsoFrame(yaw, lean, tg.roll, drop)
-		shift = solveShift(torso, sword)
+		shift = solveShift(torso, sword, grip)
 	end
 	if gait then
 		-- where the stance alone puts the soles, for the next step of the walk
@@ -371,9 +420,10 @@ local function bodyOf(tg: Targets, pitch: number, memory: Memory?, gait: Gait?):
 	end
 	sword = CFrame.new(shift) * sword
 
+	local rightHand = sword * Vector3.new(0, 0, grip[1])
 	local arms = {
-		armFrame(torso, 1, sword * Vector3.new(0, 0, GRIP[1])),
-		armFrame(torso, 2, sword * Vector3.new(0, 0, GRIP[2])),
+		armFrame(torso, 1, rightHand),
+		armFrame(torso, 2, if grip[2] then sword * Vector3.new(0, 0, grip[2]) else offHand(torso, rightHand, sword)),
 	}
 
 	-- head looks along the eye, turning only a little with the chest
@@ -395,7 +445,8 @@ end
 
 -- Solve the body for an eye-space sword pose (see targetsOf). Pose jumps are
 -- only blended by solveAction. (`_carry` is no longer used: the sword is
--- never carried off its pose.)
+-- never carried off its pose.) `weapon`: the weapon held (nil = the default),
+-- for how many hands hold it.
 function ThirdPerson.solve(
 	pose: CFrame,
 	pitch: number,
@@ -403,9 +454,10 @@ function ThirdPerson.solve(
 	drive: number?,
 	still: number?,
 	_carry: number?,
-	memory: Memory?
+	memory: Memory?,
+	weapon: string?
 ): Solution
-	return bodyOf(targetsOf(pose, pitch, lead, drive, still), pitch, memory)
+	return bodyOf(targetsOf(pose, pitch, lead, drive, still, weapon), pitch, memory)
 end
 
 -- Jumps ---------------------------------------------------------------------------
@@ -472,6 +524,7 @@ local function withOffset(tg: Targets, off: Offset): Targets
 	end
 	local body, legs = off[3], off[4]
 	return {
+		grip = tg.grip,
 		sword = rot + (tg.sword.Position + off[1]),
 		yaw = tg.yaw + body.X,
 		lean = tg.lean + body.Y,
@@ -517,7 +570,8 @@ export type Feint = { action: string, cut: number, since: number, late: boolean?
 -- grip throughout. `gait` (from stepMotion) walks the legs under whatever the
 -- action does; its torso sway fades out through a strike. `weapon`: the
 -- fighter's weapon, whose timing the action and the feint follow (nil = the
--- default weapon); every weapon swings the same paths.
+-- default weapon); every weapon swings the same paths, and a one-handed one
+-- is held in the right hand alone.
 function ThirdPerson.solveAction(
 	action: string,
 	t: number,
@@ -564,7 +618,7 @@ function ThirdPerson.solveAction(
 		local from = 1 - smooth(feint.cut / feintCfg.windup)
 		rest = from + (1 - from) * back
 	end
-	local tg = targetsOf(pose, pitch, lead, drive, still)
+	local tg = targetsOf(pose, pitch, lead, drive, still, weapon)
 	if gait then
 		tg.roll += gait.sway * rest
 	end

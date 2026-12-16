@@ -330,7 +330,9 @@ Config.Loadout = {
 --                Tip (the sweep casts down those sides too: Sweep.outline).
 --                Measured off the models' blade meshes, plus about 0.05 stud.
 --                Swords: widest about 0.09 either side near the guard,
---                narrowing to the point. Axe: the edge (0.60) down to the
+--                narrowing to the point. Messer: its straight back 0.07 behind
+--                the axis, its belly up to 0.11 ahead of it two thirds of the
+--                way up. Axe: the edge (0.60) down to the
 --                haft (+-0.064) and the head's socket round it, which lead
 --                its thrust; the beard below the haft (to -0.23) is left out.
 --                Blades are under 0.08 thick (the axe head 0.14), so
@@ -346,6 +348,9 @@ Config.Loadout = {
 --                the blade up and to the right like the longsword, a little
 --                lower and further out; the battleaxe is carried upright at
 --                the right side, head high, and swings the widest arcs.
+--   Hands        how many hands hold it (SwingMath.grip): 2, or 1 for a weapon
+--                held in the right hand alone, at its pivot, with the left
+--                arm free (SwingMath.offHand, ThirdPerson).
 -- Timings, damage and stamina keep Mordhau's ratios to its longsword (the
 -- community stat sheet of patch 7 brought forward through the patch notes
 -- to patch 30), applied to this game's longsword numbers:
@@ -360,13 +365,24 @@ Config.Loadout = {
 -- own addition (Mordhau's is the longsword's), for the weight of an axe.
 -- Recovery after a miss was 700 ms for all three at patch 7 and has since
 -- been tied to length and speed; the longer recoveries here are a guess.
+-- Messer: the first one-handed weapon, and this game's own numbers (Mordhau's
+-- messer is a two-hander with a one-handed alternate grip; no stat sheet was
+-- used). Shorter than the longsword and quicker in every swing and combo, a
+-- cleaver whose cuts hit as hard as the longsword's on bare flesh; its thrust
+-- is weak, it has no way through armour, and one hand soaks up less of a
+-- blow, so parrying with it costs more (ParryNegation). Stance from Mordhau
+-- messer footage: carried upright in the right hand, higher than the
+-- longsword and a little further right, the left hand open in front of the
+-- chest. (Further right or closer in, its Left strike falls short of its
+-- Right: tests/BotBrain's accel and drag checks.)
 Config.DefaultWeapon = "Longsword"
-Config.WeaponOrder = { "Longsword", "Greatsword", "Battleaxe" }
+Config.WeaponOrder = { "Longsword", "Greatsword", "Battleaxe", "Messer" }
 Config.Weapons = {
 	Longsword = {
 		Asset = "Longsword",
 		Blade = { Base = 0.4321, Tip = 3.6769, Edge = 0, Span = { -0.15, 0.15 }, TipSpan = { -0.07, 0.07 } },
 		ArmorPierce = 0,
+		Hands = 2,
 	},
 	Greatsword = {
 		Asset = "Greatsword",
@@ -403,6 +419,26 @@ Config.Weapons = {
 			AttackCost = { Strike = 6, Stab = 4 },
 			MissCost = { Strike = 10, Stab = 9 },
 			Drain = { Strike = 27, Stab = 20 },
+		},
+	},
+	Messer = {
+		Asset = "Messer",
+		Hands = 1,
+		Blade = { Base = 0.2699, Tip = 3.0209, Edge = 0, Span = { -0.12, 0.15 }, TipSpan = { -0.05, 0.05 } },
+		ArmorPierce = 0,
+		Stance = { Pos = { 0.46, -0.80, -1.30 }, Dir = { 0.10, 0.96, -0.26 }, Scale = 1.0 },
+		Actions = {
+			Right = { windup = 0.46, release = 0.40, recovery = 0.56, damage = 41 },
+			Left = { windup = 0.46, release = 0.40, recovery = 0.56, damage = 41 },
+			Overhead = { windup = 0.48, release = 0.38, recovery = 0.60, damage = 46 },
+			Under = { windup = 0.44, release = 0.38, recovery = 0.54, damage = 36 },
+			Stab = { windup = 0.52, release = 0.27, recovery = 0.58, damage = 24 },
+		},
+		Combo = { Time = { Strike = 0.60, Stab = 0.70 } },
+		Stamina = {
+			AttackCost = { Strike = 4, Stab = 4 },
+			MissCost = { Strike = 8, Stab = 8 },
+			ParryNegation = 8,
 		},
 	},
 }

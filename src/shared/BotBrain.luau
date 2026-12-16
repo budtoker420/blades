@@ -120,7 +120,7 @@ function BotBrain.personality(seed: number): Traits
 		favourite = STRIKES[r:NextInteger(1, #STRIKES)],
 		tempo = range(0.4, 1.2),
 		riposte = range(0.45, 0.85),
-		range = range(4.0, 4.9),
+		range = range(4.0, BotBrain.FarRange),
 		turnRate = range(220, 340),
 		aimError = range(3, 10),
 		lowStamina = range(22, 35),
@@ -274,6 +274,25 @@ function BotBrain.measure(own: number, theirs: number?): number
 	return if theirs then (own + theirs) / 2 else own
 end
 
+-- A weapon's own measure: studs added to a personality's range (4.0 to
+-- FarRange, set for a TunedBlade-stud blade) for the blade it carries, so a
+-- longer weapon stands further off. MeasurePerStud of range per stud of
+-- blade, but never so far that the far end of the range is out past the
+-- weapon's reach (Weapons.geometry: grip plus blade) less ReachSpare: a short
+-- weapon held close in (the messer) would only graze the far end of its
+-- range late in a swing, where bots do not expect its blade (hitEta).
+-- Measured (tests, "hitEta"): the longsword, greatsword and battleaxe keep
+-- their blade-length measure (the cap is 0.04 to 0.3 studs beyond it); the
+-- messer's is capped, 0.19 studs nearer than its blade alone gives.
+BotBrain.TunedBlade = 2.9415
+BotBrain.MeasurePerStud = 0.85
+BotBrain.FarRange = 4.9
+BotBrain.ReachSpare = 0.1
+function BotBrain.extraMeasure(geom: { tip: number, reach: number }): number
+	local byBlade = (geom.tip - BotBrain.TunedBlade) * BotBrain.MeasurePerStud
+	return math.min(byBlade, geom.reach - BotBrain.FarRange - BotBrain.ReachSpare)
+end
+
 -- Wanted horizontal velocity: close in to `range`, back off when nearer,
 -- step with the opponent (follow them out as they back off, give ground as
 -- they come in), drift sideways, and keep off the arena edge.
@@ -421,7 +440,7 @@ end
 
 -- Share of its release at which a plain strike's blade first reaches a
 -- fighter at the bots' fighting distance (4.0 to 4.9 studs plus the weapon's
--- extra measure): measured for every weapon within 0.02 s (tests, "hitEta").
+-- extraMeasure): measured for every weapon within 0.02 s (tests, "hitEta").
 -- A blow from above arrives last, it has the furthest to come down.
 BotBrain.HitShare = { Right = 0.57, Left = 0.57, Overhead = 0.67, Under = 0.6 }
 
