@@ -33,6 +33,7 @@
 -- check over combatants within earshot.
 -- Gore (see the Gore section) dresses the server's dismemberment: stump
 -- spurts, severed-limb trails, thuds and pools, ground splats, sever sound.
+-- Team battle markers over heads are started from here (TeamMarkers).
 
 -- false turns every gore effect off (no instances, connections or sounds)
 local GORE = true
@@ -1660,6 +1661,10 @@ CollectionService:GetInstanceRemovedSignal("Combatant"):Connect(untrack)
 for _, model in CollectionService:GetTagged("Combatant") do
 	track(model)
 end
+
+-- Team battle: a team-coloured marker over each battle fighter's head. The
+-- module tracks the "Combatant" tag the same way, by events only.
+require(script.Parent:WaitForChild("TeamMarkers")).start()
 
 -- Footsteps ----------------------------------------------------------------------
 -- One footfall per STRIDE studs walked on the ground, by the walker's armour
