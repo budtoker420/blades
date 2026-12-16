@@ -27,16 +27,35 @@ local JOINTS: { [string]: string } = {
 -- Loose limbs live here. They collide, so they would also stop a blade
 -- sweep (CanQuery cannot be off while CanCollide is on): every sweep
 -- excludes this folder instead.
+-- There is only ever one: clients find it by name, and a second one (a copy
+-- saved into the place from an Edit-mode run) would be the one they skip
+-- while the limbs lie in the other. So an existing folder is taken over and
+-- any more are removed, and it is never saved with the place.
+local FOLDER_NAME = "BladesGore"
 local goreFolder: Folder? = nil
 local function folder(): Folder
 	local f = goreFolder
 	if not f or not f.Parent then
-		f = Instance.new("Folder")
-		f.Name = "BladesGore"
-		f.Parent = workspace
+		f = nil
+		for _, c in workspace:GetChildren() do
+			if c.Name == FOLDER_NAME then
+				if not f and c:IsA("Folder") then
+					f = c
+				else
+					c:Destroy()
+				end
+			end
+		end
+		if not f then
+			f = Instance.new("Folder")
+			f.Name = FOLDER_NAME
+			f.Parent = workspace
+		end
 		goreFolder = f
 	end
-	return f :: Folder
+	local g = f :: Folder
+	g.Archivable = false
+	return g
 end
 
 function Dismember.folder(): Folder

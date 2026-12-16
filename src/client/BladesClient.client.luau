@@ -391,6 +391,29 @@ local sweepParams = RaycastParams.new()
 sweepParams.FilterType = Enum.RaycastFilterType.Exclude
 local sweep = Sweep.new(sweepParams, geom.base, geom.tip, P.BladeSamples, geom.edge, geom.span, geom.tipSpan)
 
+-- The sweep skips the player's own body and view, and severed limbs and
+-- dropped weapons, which lie around as physics parts: a blade passes through
+-- them. Every "BladesGore" folder is skipped, not the first found (a place can
+-- carry stale empty ones), and the tagged pieces wherever they are. Rebuilt
+-- before each frame's sweep, so a folder made or replaced later is caught.
+local function filterSweep(character: Model?)
+	local skip: { Instance } = { viewmodel }
+	if character then
+		table.insert(skip, character)
+	end
+	for _, child in workspace:GetChildren() do
+		if child.Name == "BladesGore" then
+			table.insert(skip, child)
+		end
+	end
+	for _, tag in { "SeveredLimb", "DroppedWeapon" } do
+		for _, inst in CollectionService:GetTagged(tag) do
+			table.insert(skip, inst)
+		end
+	end
+	sweepParams.FilterDescendantsInstances = skip
+end
+
 -- Stamina is the server's; between its updates the local rules predict it.
 local function syncStamina(character: Model)
 	local s, at, regen = character:GetAttribute("BladeStamina"), character:GetAttribute("BladeStaminaAt"), character:GetAttribute("BladeRegenAt")
@@ -430,8 +453,7 @@ local function resetFighter()
 end
 
 local function onCharacter(character: Model)
-	-- severed limbs lie around as physics parts: a blade passes through them
-	sweepParams.FilterDescendantsInstances = { character, viewmodel, workspace:WaitForChild("BladesGore", 5) :: Instance }
+	filterSweep(character)
 	equip(character)
 	resetFighter()
 	motion:equip() -- the weapon is drawn up into view
@@ -844,6 +866,7 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 			local t0, t1 = math.max(prevT, r0), math.min(swing.elapsed, r1 - 1e-6)
 			local steps = math.clamp(math.ceil((t1 - t0) * P.SubstepHz), 1, P.MaxSubsteps)
 			local results = {}
+			filterSweep(player.Character)
 			for i = (prevT < r0 and 0 or 1), steps do
 				local t = t0 + (t1 - t0) * (i / steps)
 				local p = SwingMath.poseAt(swing.action, t, myWeapon)

@@ -9,7 +9,8 @@
 --   print(res.report)
 -- It works on copies of a training dummy in a temporary workspace folder
 -- (_RagdollTest) and on placeholder armour, and removes everything it made
--- (also the BladesGore folder its BladesDismember clone creates).
+-- (also every BladesGore folder: its BladesDismember clone takes over one
+-- already there).
 -- Physics does not step in Edit mode: the fall itself is not measured here
 -- (nor how a dropped weapon lands and lies: only where it starts, what it is
 -- made of and how it is thrown). A "fall" is faked by moving the loose parts
@@ -163,12 +164,6 @@ local function fakeFall(rig: Model)
 end
 
 function Tests.run()
-	local goreBefore = {}
-	for _, c in workspace:GetChildren() do
-		if c.Name == "BladesGore" then
-			goreBefore[c] = true
-		end
-	end
 	local mods, holder = load()
 	local Ragdoll, Dismember, Armor, Config = mods.Ragdoll, mods.Dismember, mods.Armor, mods.Config
 	local lines, passed, failed = {}, 0, 0
@@ -885,9 +880,53 @@ function Tests.run()
 	holder:Destroy()
 	for _, c in workspace:GetChildren() do
 		if c.Name == "BladesGore" then
-			if not goreBefore[c] then
-				c:Destroy() -- made by the BladesDismember clone
+			c:Destroy() -- Edit mode only: none of it is a live game's
+		end
+	end
+
+	-- Stale copies saved into the place: the first Folder is taken over, the rest go.
+	local goreHolder = Instance.new("Folder")
+	goreHolder.Name = "_RagdollTestGore"
+	test("the gore folder takes over a stale one, removes the others and is never saved", function()
+		local planted = {}
+		for i, class in { "Model", "Folder", "Folder" } do
+			local f = Instance.new(class)
+			f.Name = "BladesGore"
+			f.Archivable = true
+			f.Parent = workspace
+			planted[i] = f
+		end
+		local keep = Instance.new("BoolValue")
+		keep.Name = "Stale"
+		keep.Parent = planted[2]
+		local m = ServerScriptService.BladesDismember:Clone()
+		m.Parent = goreHolder
+		local D = require(m) -- takes it over at load
+		local named = {}
+		for _, c in workspace:GetChildren() do
+			if c.Name == "BladesGore" then
+				table.insert(named, c)
 			end
+		end
+		expect.eq(#named, 1, "BladesGore folders in workspace")
+		expect.eq(named[1], planted[2], "the first planted Folder")
+		expect.eq(planted[1].Parent, nil, "the non-Folder removed")
+		expect.eq(planted[3].Parent, nil, "the second Folder removed")
+		expect.eq(keep.Parent, planted[2], "its contents kept")
+		expect.eq(planted[2].Archivable, false, "Archivable")
+		expect.eq(D.folder(), planted[2], "folder() again")
+		expect.eq(D.folder(), planted[2], "folder() a third time")
+		-- gone: a new one, also never saved
+		planted[2]:Destroy()
+		local made = D.folder()
+		expect.truthy(made ~= planted[2] and made.Parent == workspace, "a new folder in workspace")
+		expect.truthy(made:IsA("Folder"), "a Folder")
+		expect.eq(made.Archivable, false, "new one's Archivable")
+	end)
+	goreHolder:Destroy()
+	for _, c in workspace:GetChildren() do
+		if c.Name == "BladesGore" then
+			c:Destroy()
 		end
 	end
 

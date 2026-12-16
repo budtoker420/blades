@@ -8,8 +8,8 @@
 --   print(res.report)
 -- It works on a copy of a training dummy and on placeholder armour sets in a
 -- temporary workspace folder (_ArmorTest), never on
--- ReplicatedStorage.Blades.Armor, and removes everything it made (also the
--- BladesGore folder its BladesDismember clone creates).
+-- ReplicatedStorage.Blades.Armor, and removes everything it made (also every
+-- BladesGore folder: its BladesDismember clone takes over one already there).
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local ServerScriptService = game:GetService("ServerScriptService")
@@ -151,12 +151,6 @@ local function piecesOn(rig: Model, limb: string): { BasePart }
 end
 
 function Tests.run()
-	local goreBefore = {}
-	for _, c in workspace:GetChildren() do
-		if c.Name == "BladesGore" then
-			goreBefore[c] = true
-		end
-	end
 	local mods, holder = load()
 	local Armor, Dismember, Sweep, Config = mods.Armor, mods.Dismember, mods.Sweep, mods.Config
 	local lines, passed, failed = {}, 0, 0
@@ -430,9 +424,7 @@ function Tests.run()
 	holder:Destroy()
 	for _, c in workspace:GetChildren() do
 		if c.Name == "BladesGore" then
-			if not goreBefore[c] then
-				c:Destroy() -- made by the BladesDismember clone
-			end
+			c:Destroy() -- Edit mode only: none of it is a live game's
 		end
 	end
 

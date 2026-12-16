@@ -624,17 +624,25 @@ local function goreHost(): Folder
 end
 
 -- Ground under a point: collidable world only; characters, the server's loose
--- limbs (they collide, so RespectCanCollide alone would not skip them) and
--- water excluded. Gore parts here never collide, so the ray ignores them.
+-- limbs and weapons (they collide, so RespectCanCollide alone would not skip
+-- them) and water excluded. Every "BladesGore" folder is skipped, not the first
+-- found (a place can carry stale empty ones), and the tagged pieces wherever
+-- they are. Gore parts here never collide, so the ray ignores them.
 local groundParams = RaycastParams.new()
 groundParams.FilterType = Enum.RaycastFilterType.Exclude
 groundParams.RespectCanCollide = true
 
 local function groundBelow(from: Vector3, depth: number): RaycastResult?
 	local skip: { Instance } = CollectionService:GetTagged("Combatant")
-	local loose = workspace:FindFirstChild("BladesGore")
-	if loose then
-		table.insert(skip, loose)
+	for _, child in workspace:GetChildren() do
+		if child.Name == "BladesGore" then
+			table.insert(skip, child)
+		end
+	end
+	for _, tag in { "SeveredLimb", "DroppedWeapon" } do
+		for _, inst in CollectionService:GetTagged(tag) do
+			table.insert(skip, inst)
+		end
 	end
 	groundParams.FilterDescendantsInstances = skip
 	local hit = workspace:Raycast(from, Vector3.new(0, -depth, 0), groundParams)
