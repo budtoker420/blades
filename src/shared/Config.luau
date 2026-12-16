@@ -40,11 +40,13 @@ Config.ParryFacingDot = 0.3 -- defender must face the attacker this much
 -- Camera turn limit while attacking, degrees per second; X = yaw, Y = pitch.
 -- A phase with no entry is not limited. Mordhau longsword: 253.75 / 177.625
 -- (strike), stab Y 199.5; the cap holds while swinging, not in recovery.
+-- Ours are about 25% tighter than Mordhau's, so wild drags and accels are
+-- reined in.
 Config.TurnCap = {
-	Strike = { Windup = { X = 254, Y = 178 }, Release = { X = 254, Y = 178 } },
-	Stab = { Windup = { X = 254, Y = 200 }, Release = { X = 254, Y = 200 } },
+	Strike = { Windup = { X = 190, Y = 134 }, Release = { X = 190, Y = 134 } },
+	Stab = { Windup = { X = 190, Y = 150 }, Release = { X = 190, Y = 150 } },
 	-- lifted the moment the parry blocks something (Mordhau does the same)
-	Parry = { Windup = { X = 330, Y = 240 }, Release = { X = 330, Y = 240 } },
+	Parry = { Windup = { X = 248, Y = 180 }, Release = { X = 248, Y = 180 } },
 }
 
 Config.Feint = {
@@ -240,7 +242,9 @@ Config.Validation = {
 	InputSlack = 0.08, -- feint / morph / combo windows are this lenient on the server
 	DriftGrace = 0.40, -- a client whose own action differs from the server's for this long takes the server's
 	TurnFactor = 1.35, -- attacker yaw travel may exceed the turn cap by this factor...
-	TurnSlackDeg = 25, -- ...plus this, before a hit is rejected
+	-- ...plus this, before a hit is rejected (25 went 45 when TurnCap was
+	-- tightened, keeping the old room for uncapped turning in recovery)
+	TurnSlackDeg = 45,
 }
 
 -- Dummy behaviour, switched on per dummy with attributes:
@@ -290,7 +294,9 @@ Config.Dummy = {
 	-- other way gets through.
 	Manip = 0.2,
 	ManipRead = 0.35,
-	ManipTurn = { Yaw = 40, Pitch = 20 },
+	-- (Pitch 20 went 16 with the tighter TurnCap: at 134 deg/s a battleaxe
+	-- Under dragged 20 degrees could not come back in time from range)
+	ManipTurn = { Yaw = 40, Pitch = 16 },
 	TurnRate = 120, -- degrees per second when FaceTarget is on
 	SightRange = 14,
 }
