@@ -808,10 +808,26 @@ function Tests.run()
 				end
 				table.insert(notes, a.name .. ": " .. a.rows[1].text .. " cuts, " .. a.rows[2].text .. " thrusts, speed " .. a.rows[3].text)
 			end
-			if P.Armor.Leather and P.Armor.Plate then
+			if P.Armor.Leather and P.Armor.Hunter and P.Armor.Plate then
 				expect.eq(cards[2].set, "Leather", "lighter first")
-				expect.eq(cards[3].set, "Plate", "plate last")
+				expect.eq(cards[3].set, "Hunter", "Hunter beside Leather (Config.ArmorOrder)")
+				expect.eq(cards[4].set, "Plate", "plate last")
+				expect.eq(menu.armorCards[3].title.Text, "Hunter", "labelled Hunter")
+				for j, row in cards[2].rows do
+					expect.eq(cards[3].rows[j].text, row.text, "Hunter's " .. row.label .. " is Leather's")
+					expect.near(cards[3].rows[j].fill, row.fill, "Hunter's " .. row.label .. " bar")
+				end
 			end
+			-- protection first, then Config.ArmorOrder, then the name
+			local twins = Menu.armorCards({
+				Armor = { B = { Damage = { Strike = 0.9, Stab = 0.9 } }, A = { Damage = { Strike = 0.9, Stab = 0.9 } }, C = { Damage = { Strike = 0.9, Stab = 0.9 } }, Z = { Damage = { Strike = 0.5, Stab = 0.5 } } },
+				ArmorOrder = { "Z", "C", "B" },
+			})
+			local got = {}
+			for _, a in twins do
+				table.insert(got, a.name)
+			end
+			expect.eq(table.concat(got, ","), "None,C,B,A,Z", "tie order")
 		end)
 		menu:destroy()
 		root:Destroy()
@@ -852,6 +868,11 @@ function Tests.run()
 			expect.truthy(card("Weapon", "Greatsword").marked and not card("Weapon", P.DefaultWeapon).marked, "the dummy's weapon")
 			expect.truthy(card("Armor", "Leather").marked, "the dummy's armour")
 			expect.truthy(string.find(menu.summary.Text, "Dummy2 carries the Greatsword and wears Leather", 1, true), "summary: " .. menu.summary.Text)
+			-- Hunter is a set of its own: marked alone, though it protects like Leather
+			d2:SetAttribute("Armor", "Hunter")
+			step()
+			expect.truthy(card("Armor", "Hunter").marked and not card("Armor", "Leather").marked, "the dummy's Hunter armour")
+			expect.truthy(string.find(menu.summary.Text, "wears Hunter", 1, true), "summary: " .. menu.summary.Text)
 			-- ask for the battleaxe: sent once, pending, not marked
 			menu:choose("Weapon", "Battleaxe")
 			expect.eq(#rec.sent, 1, "one request")

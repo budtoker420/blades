@@ -149,6 +149,26 @@ function Tests.run()
 			expect.eq(me:FindFirstChild("Armor"), nil, "no pieces left on")
 			keep:Destroy()
 		end)
+
+		test("every Config.Armor set, Hunter too, can be asked for, for oneself and for a dummy", function()
+			local me, d = dummy("Me4"), dummy("Dummy4")
+			CollectionService:AddTag(d, "Combatant")
+			local keep = Instance.new("Folder")
+			expect.truthy(P.Armor.Hunter, "Config.Armor has Hunter")
+			for _, set in P.ArmorOrder do
+				expect.truthy(L.apply(me, keep, "Armor", nil, set, P), set .. " applied")
+				expect.eq(me:GetAttribute("Armor"), set, set .. " on the character")
+				expect.eq(keep:GetAttribute("Armor"), set, set .. " remembered")
+				expect.truthy(L.apply(me, keep, "Armor", d, set, P), set .. " on a dummy")
+				expect.eq(d:GetAttribute("Armor"), set, set .. " on the dummy")
+			end
+			-- Hunter is its own set, not an alias the server rewrites to Leather
+			expect.truthy(L.apply(me, keep, "Armor", nil, "Hunter", P), "Hunter again")
+			expect.eq(me:GetAttribute("Armor"), "Hunter", "worn as Hunter")
+			local pieces = me:FindFirstChild("Armor")
+			expect.eq(pieces and pieces:GetAttribute("Set"), "Hunter", "pieces folder says Hunter")
+			keep:Destroy()
+		end)
 	end)
 
 	folder:Destroy()

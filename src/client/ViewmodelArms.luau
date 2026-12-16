@@ -18,12 +18,14 @@
 -- cut at the elbow and bent with the viewmodel's two pieces. The viewmodel
 -- draws each set instead from simple parts after the set's own design
 -- (tools/blender/build_armor.py: plate gauntlet, cuff, vambrace and couter
--- over a mail sleeve; leather glove and bracer under a red sleeve), every
--- part in the look (Color, Material, MaterialVariant, Reflectance) of the
--- set's own piece for that material, read from the asset (named
--- <Set>_<Limb>_<Material>). A set with no recipe here wears its largest
--- piece's look on the arm itself. A missing set, or a set without that arm,
--- leaves the arm bare; a missing material only drops what is made of it.
+-- over a mail sleeve; leather glove and bracer under a red sleeve; the
+-- hunter's studded bracer on a bare arm), every part in the look (Color,
+-- Material, MaterialVariant, Reflectance) of the set's own piece for that
+-- material, read from the asset (named <Set>_<Limb>_<Material>). A recipe
+-- with no tint leaves that piece in the body colour. A set with no recipe
+-- here wears its largest piece's look on the arm itself. A missing set, or a
+-- set without that arm, leaves the arm bare; a missing material only drops
+-- what is made of it.
 --
 -- Fitting: every armour part is placed along its arm piece in mesh units
 -- (Mesh below: the top of the mesh is 1, the knuckles about -1.26), so it
@@ -48,7 +50,8 @@ ViewmodelArms.MeshIds = { Right = "rbxassetid://27111864", Left = "rbxassetid://
 -- wrist is where the fist begins. Across, it stays within about Girth of
 -- the axis (mesh units, times the piece's width in studs) above the wrist;
 -- where it bulges a little past a tube, the arm under it wears the same set
--- material (Recipe.tint), so nothing of another colour shows through.
+-- material (Recipe.tint), so nothing of another colour shows through. A
+-- tube over a bare arm (no tint) gives it a little more room instead.
 ViewmodelArms.Mesh = { Top = 1, Wrist = -0.95, Bottom = -1.275, Girth = 0.5 }
 
 ViewmodelArms.FolderName = "Armor" -- under the viewmodel: every armour part
@@ -128,6 +131,22 @@ ViewmodelArms.Recipes = {
 				tube("Brass", 0.5, 0.58, 1.15),
 			},
 		},
+	} :: { [string]: Recipe },
+	Hunter = {
+		-- bare hand; studded bracer from the wrist, flared at the elbow end,
+		-- a steel rim at each end
+		Fore = {
+			parts = {
+				tube("Leather", -0.92, 0.22, 1.09),
+				tube("Leather", 0.2, 0.5, 1.17),
+				tube("Steel", -0.93, -0.87, 1.12),
+				tube("Steel", 0.45, 0.51, 1.2),
+				studs("Steel", 6, -0.7, 1.11),
+				studs("Steel", 6, 0.33, 1.19),
+			},
+		},
+		-- bare: no sleeve
+		Upper = { parts = {} },
 	} :: { [string]: Recipe },
 } :: { [string]: { [string]: Recipe } }
 

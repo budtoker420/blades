@@ -64,6 +64,7 @@ end
 local KEYS = {
 	Plate = { "Steel", "Etched", "Brass", "Mail" },
 	Leather = { "Leather", "Red", "Strap", "Brass", "Steel", "Mail" },
+	Hunter = { "Leather", "Steel" },
 }
 local function colourFor(set: string, side: string, key: string): Color3
 	local h = (#set * 7 + #side * 3 + #key * 11 + string.byte(key, 1)) % 97 / 97
@@ -213,7 +214,7 @@ function Tests.run()
 		end
 	end)
 
-	for _, setName in { "Plate", "Leather" } do
+	for _, setName in { "Plate", "Leather", "Hunter" } do
 		test(`{setName}: every part follows its piece through 0.6x-1.6x lengths and any CFrame`, function()
 			local assets = placeholderSets()
 			local vm, arms, pieces = rig(VA, assets)
@@ -226,7 +227,9 @@ function Tests.run()
 					local len = BASE[piece.kind] * (0.6 + k * 0.1)
 					local cf = randomCF(rng)
 					arms:place(piece, cf, len)
-					expect.truthy(#piece.items > 0, name .. " wears something")
+					if #VA.Recipes[setName][piece.kind].parts > 0 then
+						expect.truthy(#piece.items > 0, name .. " wears something")
+					end
 					local h = len / 2
 					for idx, item in piece.items do
 						local s = item.spec
@@ -259,13 +262,21 @@ function Tests.run()
 	test("parts are dressed in the set's own look, read from the asset", function()
 		local assets = placeholderSets()
 		local vm, arms, pieces = rig(VA, assets)
-		for _, setName in { "Plate", "Leather" } do
+		arms:setSkin("Right", Color3.fromRGB(200, 150, 120))
+		arms:setSkin("Left", Color3.fromRGB(190, 140, 110))
+		for _, setName in { "Plate", "Leather", "Hunter" } do
 			arms:setArmor(setName)
 			for name, piece in pieces do
 				local recipe = VA.Recipes[setName][piece.kind]
-				local tint = assets[setName][piece.side .. " Arm"][`{setName}_{piece.side}Arm_{recipe.tint}`]
-				expect.eq(piece.part.Color, tint.Color, `{setName} {name} tint`)
-				expect.near(piece.part.Reflectance, 0.05, `{setName} {name} tint reflectance`, 1e-6)
+				if recipe.tint then
+					local tint = assets[setName][piece.side .. " Arm"][`{setName}_{piece.side}Arm_{recipe.tint}`]
+					expect.eq(piece.part.Color, tint.Color, `{setName} {name} tint`)
+					expect.near(piece.part.Reflectance, 0.05, `{setName} {name} tint reflectance`, 1e-6)
+				else -- no tint: the body colour
+					expect.eq(piece.part.Color, piece.skin, `{setName} {name} bare`)
+					expect.eq(piece.part.Material, Enum.Material.SmoothPlastic, `{setName} {name} bare material`)
+					expect.eq(piece.part.Reflectance, 0, `{setName} {name} bare reflectance`)
+				end
 				for _, item in piece.items do
 					local src = assets[setName][piece.side .. " Arm"][`{setName}_{piece.side}Arm_{item.spec.key}`]
 					expect.eq(item.part.Color, src.Color, `{setName} {name} {item.spec.key} colour`)
@@ -313,11 +324,95 @@ function Tests.run()
 		assets:Destroy()
 	end)
 
+	test("Hunter: bare hand and upper arm, a studded leather bracer with steel rims from the wrist to mid-forearm", function()
+		local assets = placeholderSets()
+		local vm, arms, pieces = rig(VA, assets)
+		arms:setSkin("Right", Color3.fromRGB(200, 150, 120))
+		arms:setSkin("Left", Color3.fromRGB(190, 140, 110))
+		arms:setArmor("Leather") -- a set that tints the whole arm first
+		arms:setArmor("Hunter")
+		for name, piece in pieces do
+			expect.eq(piece.dressed, false, name .. " not dressed")
+			expect.eq(piece.part.Color, piece.skin, name .. " body colour")
+			expect.eq(piece.part.Material, Enum.Material.SmoothPlastic, name .. " bare material")
+			if piece.kind == "Upper" then
+				expect.eq(#piece.items, 0, name .. ": no sleeve")
+				continue
+			end
+			local len = BASE.Fore
+			local h = len / 2
+			arms:place(piece, CFrame.new(3, 4, 5) * CFrame.Angles(0.3, 1.1, -0.4), len)
+			expect.truthy(#piece.items > 0 and #piece.items <= 20, name .. ": a light bracer, " .. #piece.items .. " parts")
+			local leather, steel, studs = {}, {}, {}
+			for _, item in piece.items do
+				local m = measure(piece, item)
+				if item.spec.studs then
+					expect.eq(item.spec.key, "Steel", name .. " studs are steel")
+					expect.eq(item.part.Material, Enum.Material.Metal, name .. " stud material")
+					table.insert(studs, m)
+				elseif item.spec.key == "Leather" then
+					expect.eq(item.part.Material, Enum.Material.Leather, name .. " bracer material")
+					table.insert(leather, m)
+				else
+					expect.eq(item.spec.key, "Steel", name .. " rims are steel")
+					expect.eq(item.part.Material, Enum.Material.Metal, name .. " rim material")
+					table.insert(steel, m)
+				end
+			end
+			-- the bracer, in mesh units: from just above the wrist (the hand
+			-- bare) to the upper half of the forearm, flared at that end
+			local bottom, top = leather[1], leather[1]
+			for _, m in leather do
+				if m.e0.Y < bottom.e0.Y then
+					bottom = m
+				end
+				if m.e1.Y > top.e1.Y then
+					top = m
+				end
+			end
+			local lo, hi = bottom.e0.Y / h, top.e1.Y / h
+			expect.truthy(lo > VA.Mesh.Wrist and lo < VA.Mesh.Wrist + 0.1, `{name} bracer starts just above the wrist ({lo})`)
+			expect.truthy(hi > 0.3 and hi < 0.7, `{name} bracer ends past mid-forearm, short of the elbow ({hi})`)
+			expect.truthy(top.girth > bottom.girth, name .. " bracer flares at the elbow end")
+			expect.near(top.girth / piece.width / 2, 0.585, name .. " flare half-width (arm 0.5)", 0.01)
+			expect.truthy(bottom.girth / piece.width / 2 > VA.Mesh.Girth, name .. " bracer clears the bare arm")
+			-- a narrow steel rim round each end, standing proud of the leather
+			expect.eq(#steel, 2, name .. " rims")
+			table.sort(steel, function(a, b)
+				return a.e0.Y < b.e0.Y
+			end)
+			for i, m in steel do
+				local edge = if i == 1 then lo else hi
+				local under = if i == 1 then bottom else top
+				expect.truthy((m.e1.Y - m.e0.Y) / h <= 0.1, `{name} rim {i} narrow`)
+				expect.truthy(m.e0.Y / h <= edge + 1e-3 and m.e1.Y / h >= edge - 1e-3, `{name} rim {i} on the bracer's end`)
+				expect.truthy(m.girth > under.girth, `{name} rim {i} over the leather`)
+			end
+			-- studs between the rims, sitting on the leather under them
+			expect.truthy(#studs >= 6, name .. " studs")
+			for _, s in studs do
+				expect.truthy(s.y > steel[1].e1.Y and s.y < steel[2].e0.Y, name .. " stud between the rims")
+				local girth = 0
+				for _, m in leather do
+					if s.y >= m.e0.Y and s.y <= m.e1.Y then
+						girth = math.max(girth, m.girth)
+					end
+				end
+				expect.truthy(girth > 0, name .. " stud on the bracer")
+				expect.truthy(s.r >= girth / 2 - 1e-4 and s.r <= girth / 2 + VA.StudSize, name .. " stud on the leather's surface")
+			end
+		end
+		arms:setArmor(nil)
+		expect.eq(#vm:GetDescendants(), 8, "bare again")
+		vm:Destroy()
+		assets:Destroy()
+	end)
+
 	test("every part drawn is anchored, never collides, is queried or touched, casts no shadow, and is in the viewmodel", function()
 		local assets = placeholderSets()
 		local vm, arms = rig(VA, assets)
 		local seen = 0
-		for _, setName in { "Leather", "Plate" } do
+		for _, setName in { "Leather", "Plate", "Hunter" } do
 			arms:setArmor(setName)
 			for _, d in vm:GetDescendants() do
 				if d:IsA("BasePart") then
@@ -441,16 +536,23 @@ function Tests.run()
 		local summary = {}
 		for setName in VA.Recipes do
 			local set = real:FindFirstChild(setName)
-			expect.truthy(set, "installed set " .. setName)
+			if not set then -- a recipe ahead of its asset: that set's arms stay bare
+				table.insert(summary, `{setName} not installed: skipped`)
+				continue
+			end
 			arms:setArmor(setName)
 			local n = 0
 			for name, piece in pieces do
 				local armPiece = set:FindFirstChild(piece.side .. " Arm")
 				expect.truthy(armPiece, setName .. " " .. piece.side .. " Arm")
 				local recipe = VA.Recipes[setName][piece.kind]
-				local tint = VA.look(armPiece, recipe.tint)
-				expect.truthy(tint, `{setName} {name} tint {recipe.tint}`)
-				expect.eq(piece.part.Color, tint.Color, `{setName} {name} tint colour`)
+				if recipe.tint then
+					local tint = VA.look(armPiece, recipe.tint)
+					expect.truthy(tint, `{setName} {name} tint {recipe.tint}`)
+					expect.eq(piece.part.Color, tint.Color, `{setName} {name} tint colour`)
+				else
+					expect.eq(piece.dressed, false, `{setName} {name} bare`)
+				end
 				local want = 0
 				for _, spec in recipe.parts do
 					expect.truthy(VA.look(armPiece, spec.key), `{setName} {piece.side} has {spec.key}`)

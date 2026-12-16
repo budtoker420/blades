@@ -90,6 +90,7 @@ end
 -- Placeholder sets, authored at the origin (a piece's pivot = its limb's CFrame):
 -- Plate covers every limb (Torso is a two-part Model with an offset part),
 -- Leather only the head and torso; one stray child has a non-limb name.
+-- Hunter (Leather's stats, its own looks) the head and both arms.
 local function makeAssets(parent: Instance): Folder
 	local root = Instance.new("Folder")
 	root.Name = "Assets"
@@ -116,6 +117,12 @@ local function makeAssets(parent: Instance): Folder
 	part("Head", Vector3.new(2.5, 1.5, 1.5), CFrame.identity, leather)
 	part("Torso", Vector3.new(2.2, 2.1, 1.2), CFrame.identity, leather)
 	part("Cape", Vector3.new(2, 3, 0.2), CFrame.identity, leather)
+	local hunter = Instance.new("Folder")
+	hunter.Name = "Hunter"
+	hunter.Parent = root
+	part("Head", Vector3.new(2.4, 1.4, 1.4), CFrame.identity, hunter)
+	part("Left Arm", Vector3.new(1.2, 2.05, 1.2), CFrame.identity, hunter)
+	part("Right Arm", Vector3.new(1.2, 2.05, 1.2), CFrame.identity, hunter)
 	root.Parent = parent
 	return root
 end
@@ -250,15 +257,39 @@ function Tests.run()
 		expect.eq(#armourParts(rig), 2, "the stray Cape is skipped")
 	end)
 
-	-- With no assets at all the armour still counts: attribute set, nothing drawn.
+	-- Hunter is a set of its own: Leather's numbers, its own pieces.
+	test("Hunter equips its own pieces, and swaps with Leather", function()
+		expect.truthy(Config.Armor.Hunter, "Config.Armor has Hunter")
+		local rig = freshRig()
+		expect.eq(Armor.equip(rig, "Hunter"), true, "equip returns true")
+		expect.eq(rig:GetAttribute("Armor"), "Hunter", "attribute")
+		expect.eq(Armor.worn(rig), "Hunter", "worn")
+		expect.eq(rig.Armor:GetAttribute("Set"), "Hunter", "folder Set")
+		expect.eq(#piecesOn(rig, "Head"), 1, "hood")
+		expect.eq(#piecesOn(rig, "Left Arm"), 1, "left bracer")
+		expect.eq(#piecesOn(rig, "Right Arm"), 1, "right bracer")
+		expect.eq(#piecesOn(rig, "Torso"), 0, "no torso piece")
+		Armor.equip(rig, "Leather")
+		expect.eq(rig.Armor:GetAttribute("Set"), "Leather", "Leather replaces Hunter")
+		expect.eq(#piecesOn(rig, "Left Arm"), 0, "Hunter's bracers gone")
+		expect.eq(#armourParts(rig), 2, "leather pieces only")
+		Armor.equip(rig, "Hunter")
+		expect.eq(rig.Armor:GetAttribute("Set"), "Hunter", "and back")
+		expect.eq(#armourParts(rig), 3, "hunter pieces only")
+	end)
+
+	-- With no assets at all the armour still counts: attribute set, nothing drawn
+	-- (Hunter's meshes may not be in the place yet).
 	test("missing asset set: attribute set, no pieces, no error", function()
 		local saved = Armor.Assets
 		Armor.Assets = Instance.new("Folder") -- holds no sets
 		local ok, err = pcall(function()
-			local rig = freshRig()
-			expect.eq(Armor.equip(rig, "Plate"), true)
-			expect.eq(rig:GetAttribute("Armor"), "Plate", "attribute")
-			expect.eq(#armourParts(rig), 0, "nothing drawn")
+			for _, set in { "Plate", "Hunter" } do
+				local rig = freshRig()
+				expect.eq(Armor.equip(rig, set), true, set)
+				expect.eq(rig:GetAttribute("Armor"), set, set .. " attribute")
+				expect.eq(#armourParts(rig), 0, set .. ": nothing drawn")
+			end
 		end)
 		Armor.Assets = saved
 		if not ok then

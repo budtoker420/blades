@@ -136,8 +136,8 @@ function Tests.run()
 		end
 	end
 
-	test("None, Leather and Plate each define every event", function()
-		for _, mat in { "None", "Leather", "Plate" } do
+	test("None, Leather, Hunter and Plate each define every event", function()
+		for _, mat in { "None", "Leather", "Hunter", "Plate" } do
 			local m = S.Material[mat]
 			expect.truthy(m, mat)
 			checkLayers(m.Hit.Strike, mat .. ".Hit.Strike")
@@ -165,6 +165,27 @@ function Tests.run()
 		expect.eq(first.LeatherStrike, "ArmorLeather", "leather leads with the thud")
 	end)
 
+	-- Hunter only looks different: every layer of every event is Leather's.
+	test("Hunter sounds exactly like Leather", function()
+		local h, l = S.Material.Hunter, S.Material.Leather
+		expect.truthy(h and l, "both listed")
+		local function same(a, b, where)
+			expect.eq(#a, #b, where .. " layer count")
+			for i, layer in b do
+				expect.eq(a[i].cue, layer.cue, `{where}[{i}].cue`)
+				expect.eq(a[i].volume, layer.volume, `{where}[{i}].volume`)
+				expect.eq(a[i].pitch, layer.pitch, `{where}[{i}].pitch`)
+			end
+		end
+		for _, kind in { "Strike", "Stab" } do
+			same(h.Hit[kind], l.Hit[kind], "Hit." .. kind)
+		end
+		for _, event in EVENTS do
+			same(h[event], l[event], event)
+		end
+		expect.eq(h.React[1].cue, "LeatherCreak", "creaks like leather")
+	end)
+
 	test("materialOf reads the Armor attribute, unknown or absent = None", function()
 		local m = Instance.new("Model")
 		expect.eq(S.materialOf(m), "None", "absent")
@@ -172,6 +193,8 @@ function Tests.run()
 		expect.eq(S.materialOf(m), "Plate", "Plate")
 		m:SetAttribute("Armor", "Leather")
 		expect.eq(S.materialOf(m), "Leather", "Leather, changed at run time")
+		m:SetAttribute("Armor", "Hunter")
+		expect.eq(S.materialOf(m), "Hunter", "Hunter")
 		m:SetAttribute("Armor", "")
 		expect.eq(S.materialOf(m), "None", "empty")
 		m:SetAttribute("Armor", "Mithril")

@@ -369,10 +369,12 @@ Sounds.Cues = {
 
 -- Armour --------------------------------------------------------------------------
 -- What each armour set sounds like, keyed by the character attribute Armor
--- ("Plate" / "Leather"; absent, "" or a set not listed here = None). Each
--- event is a list of layers played together: a cue from Sounds.Cues, with an
--- optional volume and pitch multiplier. Read at the moment of the event, so a
--- set changed at run time is heard at once. A new set is one entry here.
+-- ("Leather" / "Hunter" / "Plate"; absent, "" or a set not listed here =
+-- None). Each event is a list of layers played together: a cue from
+-- Sounds.Cues, with an optional volume and pitch multiplier. Read at the
+-- moment of the event, so a set changed at run time is heard at once. A new
+-- set is one entry here; one that only looks different shares an entry
+-- (Hunter is Leather's).
 --   Hit     a blade landing on the wearer, per attack kind (Strike / Stab)
 --   React   the wearer's body taking that hit, just after it
 --   Step    each footstep (players also keep Roblox's default footstep sound)
@@ -431,6 +433,8 @@ Sounds.Material = {
 		Windup = { { cue = "PlateRattle", volume = 0.3 } },
 	},
 } :: { [string]: MaterialSounds }
+-- Hunter is leather of another cut: it sounds exactly like Leather.
+Sounds.Material.Hunter = Sounds.Material.Leather
 
 -- Layered on top of the target's Hit layers when the blow kills (any armour).
 Sounds.Kill = {

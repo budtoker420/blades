@@ -226,12 +226,20 @@ Config.Movement = {
 -- per attack kind, after the zone multiplier; MoveScale = multiplier of walk
 -- speed on top of every Movement rule (CombatRules.moveScale), so the server
 -- and the owning client apply the same slow. Plate stops a cut better than a
--- thrust (the point finds the gaps); leather costs no speed. Every value
--- here is a proposal, tuned by feel.
+-- thrust (the point finds the gaps); leather costs no speed. Hunter is
+-- leather of another cut: it only looks different, so it shares Leather's
+-- entry (and its sounds, Sounds.Material). Every value here is a proposal,
+-- tuned by feel.
+local leather = { Damage = { Strike = 0.85, Stab = 0.90 }, MoveScale = 1.0 }
 Config.Armor = {
-	Leather = { Damage = { Strike = 0.85, Stab = 0.90 }, MoveScale = 1.0 },
+	Leather = leather,
+	Hunter = leather,
 	Plate = { Damage = { Strike = 0.55, Stab = 0.70 }, MoveScale = 0.85 },
 }
+
+-- The order menus list the armour sets in (after None), lightest first; a set
+-- missing here comes after these, by name.
+Config.ArmorOrder = { "Leather", "Hunter", "Plate" }
 
 -- Server-side checks on client-reported hits.
 Config.Validation = {

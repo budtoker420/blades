@@ -1571,9 +1571,9 @@ function Tests.run()
 	-- Armour --------------------------------------------------------------------------------------
 	local AR = P.Armor
 
-	-- Both sets exist, with a multiplier per attack kind and a move scale.
-	test("Config.Armor has Leather and Plate with Strike / Stab damage and MoveScale", function()
-		for _, set in { "Leather", "Plate" } do
+	-- Every set exists, with a multiplier per attack kind and a move scale.
+	test("Config.Armor has Leather, Hunter and Plate with Strike / Stab damage and MoveScale", function()
+		for _, set in { "Leather", "Hunter", "Plate" } do
 			local cfg = AR[set]
 			expect.truthy(cfg, set)
 			for _, kind in { "Strike", "Stab" } do
@@ -1604,6 +1604,49 @@ function Tests.run()
 		noArmour.Armor = nil
 		expect.eq(R.armorDamage("Plate", "Strike", noArmour), 1, "no Config.Armor")
 		expect.eq(R.armorMoveScale("Plate", noArmour), 1, "no Config.Armor: full speed")
+	end)
+
+	-- Config.ArmorOrder lists every set once, lightest first, Hunter beside Leather.
+	test("Config.ArmorOrder lists every Config.Armor set once: Leather, Hunter, Plate", function()
+		local seen, n = {}, 0
+		for _, set in P.ArmorOrder do
+			expect.truthy(AR[set], set .. " is a Config.Armor set")
+			expect.truthy(not seen[set], set .. " listed once")
+			seen[set] = true
+		end
+		for set in AR do
+			n += 1
+			expect.truthy(seen[set], set .. " is in Config.ArmorOrder")
+		end
+		expect.eq(#P.ArmorOrder, n, "one entry per set")
+		expect.eq(table.concat(P.ArmorOrder, ","), "Leather,Hunter,Plate", "order")
+	end)
+
+	-- Hunter is leather of another cut: the same protection and speed as Leather.
+	test("Hunter takes Leather's damage and moves at Leather's speed", function()
+		for _, kind in { "Strike", "Stab" } do
+			expect.eq(AR.Hunter.Damage[kind], AR.Leather.Damage[kind], "Config " .. kind)
+			expect.eq(R.armorDamage("Hunter", kind, P), R.armorDamage("Leather", kind, P), kind)
+			for _, name in P.WeaponOrder do
+				local W = P.forWeapon(name)
+				expect.eq(R.armorDamage("Hunter", kind, W), R.armorDamage("Leather", kind, W), name .. " " .. kind)
+			end
+		end
+		expect.eq(AR.Hunter.MoveScale, AR.Leather.MoveScale, "Config MoveScale")
+		expect.eq(R.armorMoveScale("Hunter", P), R.armorMoveScale("Leather", P), "armorMoveScale")
+		local s = fresh()
+		for _, f in { 1, 0, -1 } do
+			expect.near((R.moveScale(s, T0, P, f, "Hunter")), (R.moveScale(s, T0, P, f, "Leather")), "idle, forward " .. f)
+		end
+		local sw = swinging("Right", T0)
+		local t = T0 + A.Right.windup * 0.5
+		expect.near((R.moveScale(sw, t, P, 1, "Hunter")), (R.moveScale(sw, t, P, 1, "Leather")), "windup")
+		local e1, e2 = 0.5, 0.5
+		for _ = 1, 60 do
+			_, e1 = R.moveStep(e1, s, T0, 1 / 60, P, nil, "Hunter")
+			_, e2 = R.moveStep(e2, s, T0, 1 / 60, P, nil, "Leather")
+		end
+		expect.near(e1, e2, "moveStep")
 	end)
 
 	-- Plate is the heavier protection: it resists more than leather against both kinds.

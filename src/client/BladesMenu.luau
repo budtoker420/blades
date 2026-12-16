@@ -218,12 +218,17 @@ end
 export type ArmorCard = { set: string, name: string, rows: { StatRow } }
 
 -- The armour cards: None, then every Config.Armor set from the lightest
--- protection to the heaviest. Rows: how much less a cut and a thrust do, and
--- the walking speed it leaves.
+-- protection to the heaviest; sets that protect alike (Leather and Hunter)
+-- keep Config.ArmorOrder's order, then go by name. Rows: how much less a cut
+-- and a thrust do, and the walking speed it leaves.
 function BladesMenu.armorCards(config: any): { ArmorCard }
 	local sets = {}
 	for name, def in config.Armor or {} do
 		table.insert(sets, { name = name, def = def })
+	end
+	local rank = {}
+	for i, name in config.ArmorOrder or {} do
+		rank[name] = rank[name] or i
 	end
 	local function guard(def: any): number
 		local d = def.Damage or {}
@@ -233,6 +238,10 @@ function BladesMenu.armorCards(config: any): { ArmorCard }
 		local ga, gb = guard(a.def), guard(b.def)
 		if math.abs(ga - gb) > 1e-9 then
 			return ga < gb
+		end
+		local ra, rb = rank[a.name] or math.huge, rank[b.name] or math.huge
+		if ra ~= rb then
+			return ra < rb
 		end
 		return a.name < b.name
 	end)

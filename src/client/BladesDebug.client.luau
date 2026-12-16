@@ -25,7 +25,7 @@
 --                 server-minus-client swing start offset.
 --   Time          scrub the viewmodel freeze (Blades DebugAction / DebugTime).
 --   Dummies       auto-attack, repeat one attack, heal (BladesDebugServer).
---   Armour        None / Leather / Plate on yourself or any dummy
+--   Armour        None / Leather / Hunter / Plate on yourself or any dummy
 --                 (BladesDebugServer -> BladesArmor).
 --   Weapon        any weapon of Config.WeaponOrder on yourself or any dummy
 --                 (BladesDebugServer sets the Weapon attribute).
@@ -1653,10 +1653,20 @@ end
 local refreshArmor
 do
 	heading("ARMOUR  (server)")
-	local choices = { "" } -- "" = none, then every set by name
+	local choices = { "" } -- "" = none, then Config.ArmorOrder, then any other set by name
+	local armour = Config.Armor or {}
+	local listed = {}
+	for _, name in (Config.ArmorOrder or {}) do
+		if armour[name] and not listed[name] then
+			listed[name] = true
+			table.insert(choices, name)
+		end
+	end
 	local sets = {}
-	for name in (Config.Armor or {}) do
-		table.insert(sets, name)
+	for name in armour do
+		if not listed[name] then
+			table.insert(sets, name)
+		end
 	end
 	table.sort(sets)
 	for _, name in sets do
