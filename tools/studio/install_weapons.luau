@@ -7,9 +7,14 @@
 -- cutting edge; the other parts welded to it with WeldConstraints; every part
 -- unanchored, Massless, no collision / touch / query; the BladeBase and
 -- BladeTip attributes (studs from the pivot along LookVector), plus EdgeOffset
--- and EdgeLength on the axe. Assets.Longsword is never touched. Safe to run
--- again: a weapon is only replaced when all its parts were found. The imported
--- models in Workspace are left alone; delete them once this reports success.
+-- and EdgeLength on the axe. Safe to run again: a weapon is only replaced when
+-- all its parts were found. The imported models in Workspace are left alone;
+-- delete them once this reports success.
+-- SCALE: every weapon is installed this much larger than life. An R6 avatar
+-- is five studs tall with limbs a stud thick, and a weapon at true scale
+-- reads as a toothpick in its hands. Assets.Longsword is brought to the same
+-- SCALE (its attribute WeaponScale records what it is at); nothing else about
+-- it is touched. Config.Weapons[...].Blade holds the same scaled numbers.
 -- WEAPONS is generated from assets/weapons/*/manifest.json
 -- (tools/blender/build_weapons.py): after a build, run
 -- `python tools/blender/gen_install_weapons.py` from the repo root to rewrite
@@ -20,6 +25,7 @@ local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local SOURCE: Instance = workspace -- where the imports are searched for
 local DESTINATION: Instance = ReplicatedStorage -- Assets folder lives here
 local TOLERANCE = 0.05 -- studs: worst acceptable position / size mismatch
+local SCALE = 1.25 -- installed size relative to the modelled (true) size
 
 local WEAPONS = {
 	{ name = "Greatsword", file = "greatsword", primary = "Grip", attributes = { BladeBase = 0.5685, BladeTip = 3.7287 }, parts = {
@@ -84,18 +90,20 @@ local function collect(root: Instance, weapon): ({ [string]: MeshPart }, number)
 	return found, count
 end
 
--- the import of <file>.glb: a Model or Folder named after the file, holding
--- the most of this weapon's parts; failing that, loose parts anywhere
+-- the import of <file>.glb: a Model or Folder that is named after the file
+-- or holds every one of this weapon's parts (the importer calls its model
+-- "Scene"), the fuller the better; failing that, loose parts anywhere
 local function findImport(weapon): ({ [string]: MeshPart }, string)
-	local best, bestCount, bestName = nil, 0, ""
+	local best, bestScore, bestName = nil, 0, ""
 	for _, d in SOURCE:GetDescendants() do
-		if
-			(d:IsA("Model") or d:IsA("Folder"))
-			and string.find(string.lower(d.Name), weapon.file, 1, true)
-		then
+		if d:IsA("Model") or d:IsA("Folder") then
+			local named = string.find(string.lower(d.Name), weapon.file, 1, true) ~= nil
 			local found, count = collect(d, weapon)
-			if count > bestCount then
-				best, bestCount, bestName = found, count, d:GetFullName()
+			if count > 0 and (named or count == #weapon.parts) then
+				local score = count * 2 + (if named then 1 else 0)
+				if score > bestScore then
+					best, bestScore, bestName = found, score, d:GetFullName()
+				end
 			end
 		end
 	end
@@ -221,8 +229,8 @@ for _, weapon in WEAPONS do
 			part.TextureID = ""
 		end)
 		part.Name = spec.name
-		part.Size = size
-		part.CFrame = CFrame.new(home) * turn
+		part.Size = size * SCALE
+		part.CFrame = CFrame.new(home * SCALE) * turn
 		part.Color = Color3.fromRGB(table.unpack(spec.color))
 		part.Material = Enum.Material[spec.material]
 		part.Anchored = false
@@ -246,8 +254,9 @@ for _, weapon in WEAPONS do
 		end
 	end
 	for key, value in weapon.attributes do
-		model:SetAttribute(key, value)
+		model:SetAttribute(key, value * SCALE) -- all of them are lengths
 	end
+	model:SetAttribute("WeaponScale", SCALE)
 	local pivotErr = (model:GetPivot().Position - PIVOT.Position).Magnitude
 		+ (model:GetPivot().LookVector - Vector3.yAxis).Magnitude
 		+ (model:GetPivot().UpVector - Vector3.xAxis).Magnitude
@@ -271,6 +280,31 @@ for _, weapon in WEAPONS do
 			worst,
 			TOLERANCE,
 			if worst < TOLERANCE then "" else "  CHECK THE IMPORT"
+		)
+	)
+end
+-- the longsword, brought to the same scale as the others
+local longsword = assets:FindFirstChild("Longsword")
+if longsword and longsword:IsA("Model") then
+	local at = longsword:GetAttribute("WeaponScale")
+	local ratio = SCALE / (if typeof(at) == "number" and at > 0 then at else 1)
+	if math.abs(ratio - 1) > 1e-6 then
+		longsword:ScaleTo(longsword:GetScale() * ratio)
+		for _, key in { "BladeBase", "BladeTip", "EdgeOffset", "EdgeLength" } do
+			local value = longsword:GetAttribute(key)
+			if typeof(value) == "number" then
+				longsword:SetAttribute(key, value * ratio)
+			end
+		end
+	end
+	longsword:SetAttribute("WeaponScale", SCALE)
+	table.insert(
+		report,
+		string.format(
+			"Longsword: at scale x%.2f, BladeBase %.4f, BladeTip %.4f",
+			SCALE,
+			longsword:GetAttribute("BladeBase"),
+			longsword:GetAttribute("BladeTip")
 		)
 	)
 end

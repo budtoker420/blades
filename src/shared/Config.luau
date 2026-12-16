@@ -280,6 +280,9 @@ Config.Dummy = {
 --   Blade        where it hits, studs from the grip along the weapon: Base to
 --                Tip, and Edge off the axis (an axe's edge stands off its
 --                haft). The model's own attributes win once it is imported.
+--                Weapons are installed 1.25 times life size (an R6 avatar's
+--                limbs are a stud thick; tools/studio/install_weapons.luau,
+--                SCALE), and these numbers are at that scale.
 --   ArmorPierce  share of the target's armour this weapon ignores (0 to 1)
 --   Stance       how it is held (SwingMath): Pos / Dir = the grip and the way
 --                the weapon points at rest, in eye space (x right, y up,
@@ -307,12 +310,12 @@ Config.WeaponOrder = { "Longsword", "Greatsword", "Battleaxe" }
 Config.Weapons = {
 	Longsword = {
 		Asset = "Longsword",
-		Blade = { Base = 0.346, Tip = 2.941, Edge = 0 },
+		Blade = { Base = 0.4321, Tip = 3.6769, Edge = 0 },
 		ArmorPierce = 0,
 	},
 	Greatsword = {
 		Asset = "Greatsword",
-		Blade = { Base = 0.5685, Tip = 3.7287, Edge = 0 },
+		Blade = { Base = 0.7106, Tip = 4.6609, Edge = 0 },
 		ArmorPierce = 0.15,
 		Stance = { Pos = { 0.36, -1.02, -1.40 }, Dir = { 0.44, 0.82, -0.36 }, Scale = 1.06 },
 		Actions = {
@@ -330,7 +333,7 @@ Config.Weapons = {
 	},
 	Battleaxe = {
 		Asset = "Battleaxe",
-		Blade = { Base = 2.229, Tip = 2.9627, Edge = 0.4807 },
+		Blade = { Base = 2.7863, Tip = 3.7034, Edge = 0.6009 },
 		ArmorPierce = 0.5,
 		Stance = { Pos = { 0.66, -1.05, -1.22 }, Dir = { 0.10, 0.97, -0.22 }, Scale = 1.10 },
 		Actions = {
