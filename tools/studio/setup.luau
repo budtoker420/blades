@@ -72,7 +72,15 @@ action("DebugMenu", Enum.InputActionType.Bool, { -- BladesDebug panel (Studio / 
 
 local blades = ensure(ReplicatedStorage, "Folder", "Blades")
 local remotes = fresh(blades, "Folder", "Remotes")
-for name, className in { Action = "RemoteEvent", Hit = "RemoteEvent", Feedback = "RemoteEvent", Look = "UnreliableRemoteEvent" } do
+-- Loadout / Settings: the in-game menu's requests (BladesLoadout on the server)
+for name, className in {
+	Action = "RemoteEvent",
+	Hit = "RemoteEvent",
+	Feedback = "RemoteEvent",
+	Look = "UnreliableRemoteEvent",
+	Loadout = "RemoteEvent",
+	Settings = "RemoteEvent",
+} do
 	local r = Instance.new(className)
 	r.Name = name
 	r.Parent = remotes

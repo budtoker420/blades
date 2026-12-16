@@ -473,6 +473,8 @@ end
 -- Armour pieces follow every combatant's Armor attribute (dummies may start
 -- with one; the debug menu equips players and dummies through BladesArmor).
 Armor.start()
+-- the in-game menu's requests: weapon, armour and saved options
+require(script.Parent:WaitForChild("BladesLoadout")).start()
 
 -- Dummies -----------------------------------------------------------------------
 local STRIKES = { "Right", "Left", "Overhead", "Under" }

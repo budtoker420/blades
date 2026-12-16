@@ -278,6 +278,19 @@ Config.Dummy = {
 	SightRange = 14,
 }
 
+-- What the in-game menu offers (BladesMenu on the client, BladesLoadout on
+-- the server). Options are per player and kept between visits; the server
+-- clamps them to these ranges.
+Config.Options = {
+	-- how much mouse movement picks a strike or guard side: 2 = half as much
+	DirectionSensitivity = { Default = 1, Min = 0.25, Max = 3 },
+	FieldOfView = { Default = 70, Min = 60, Max = 130 }, -- degrees (Roblox's default is 70)
+}
+Config.Loadout = {
+	Dummies = true, -- anyone may choose a training dummy's weapon and armour
+	Cooldown = 0.2, -- seconds between a player's loadout requests
+}
+
 -- Weapons -----------------------------------------------------------------------------
 -- Everything above describes the longsword. Each other weapon lists only what
 -- differs: a table here is merged over the table of the same name above
