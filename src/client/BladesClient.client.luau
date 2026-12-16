@@ -780,6 +780,13 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 			swinging = swing ~= nil,
 			hit = hitDir,
 		})
+	-- dead or down (BladesRagdoll): the weapon has left our hands (the server
+	-- drops it, BladesWeaponDrop), so the viewmodel's weapon and arms are put
+	-- out of sight until the respawn or the stand-up
+	local gone = character ~= nil and hum ~= nil and (hum.Health <= 0 or character:GetAttribute("Down") == true)
+	if gone then
+		view = CFrame.new(0, -500, 0)
+	end
 	vmSword:PivotTo(view * shown)
 	local rig = SwingMath.viewmodelRig(shown, lastRig, dt)
 	lastRig = rig
@@ -787,7 +794,7 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 	placeArm(leftFore, view * rig.leftFore, rig.foreLength)
 	placeArm(rightUpper, view * rig.rightUpper, rig.rightUpperLength)
 	placeArm(leftUpper, view * rig.leftUpper, rig.leftUpperLength)
-	trail.Enabled = phase == "Release" and cfg ~= nil and cfg.kind ~= "Parry"
+	trail.Enabled = not gone and phase == "Release" and cfg ~= nil and cfg.kind ~= "Parry"
 
 	hud:update(hudState(), dt)
 end)
@@ -1055,7 +1062,8 @@ RunService.PreSimulation:Connect(function(dt)
 		-- ours is drawn from the viewmodel, unless that is put away
 		local firstPerson = model == player.Character and viewmodel.Parent ~= nil
 		if firstPerson or not root or not root:IsA("BasePart") or (hum and hum.Health <= 0) or model:GetAttribute("Down") then
-			-- dead, down (a ragdoll: no sword, no pose), streamed out or ours:
+			-- dead, down (a ragdoll: no pose, and its weapon lies on the
+			-- ground as the server's BladesWeaponDrop copy), streamed out or ours:
 			-- start afresh when it is back, so a respawn, stand-up or stream-in
 			-- never blends from a stale pose
 			memories[model] = nil

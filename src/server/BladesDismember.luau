@@ -97,8 +97,20 @@ function Dismember.setHidden(part: BasePart, hidden: boolean)
 	setHidden(part, hidden)
 end
 
+-- The loose copy of each limb last severed from a model, until it is restored
+-- (BladesWeaponDrop: a weapon comes away with the arm that held it).
+local pieces: { [Model]: { [string]: BasePart } } = setmetatable({}, { __mode = "k" }) :: any
+
+-- The loose copy of `partName` severed from `target`, while it is still out.
+function Dismember.piece(target: Model, partName: string): BasePart?
+	local list = pieces[target]
+	local piece = list and list[partName]
+	return if piece and piece.Parent then piece else nil
+end
+
 -- Puts back every limb `sever` took from this model (dummies, on reset).
 function Dismember.restore(target: Model)
+	pieces[target] = nil
 	for _, d in target:GetDescendants() do
 		if d:IsA("BasePart") and d:GetAttribute("Severed") then
 			d:SetAttribute("Severed", nil)
@@ -166,6 +178,9 @@ function Dismember.sever(target: Model, partName: string, kind: string, from: Ve
 	piece:SetAttribute("Zone", partName)
 	piece:SetAttribute("SeveredAt", now)
 	piece.Parent = folder()
+	local list = pieces[target] or {}
+	pieces[target] = list
+	list[partName] = piece
 	local away = Vector3.zero
 	if from then
 		local flat = (limb.Position - from) * Vector3.new(1, 0, 1)

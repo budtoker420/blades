@@ -28,8 +28,15 @@
 -- at full health, at the spot it went down from (or a given CFrame), joints,
 -- anchoring and collision exactly as before. Players are never stood up: the
 -- respawn replaces the body.
+--
+-- The weapon leaves the hands (BladesWeaponDrop): down() drops a loose copy
+-- from where it was held, with a little of the push; up() takes it away, so
+-- the fighter stands up holding its weapon again with none left lying. A dead
+-- fighter's (a player's) lies for Config.Ragdoll.WeaponLifetime at most and
+-- goes with the body on the respawn.
 
 local Dismember = require(script.Parent:WaitForChild("BladesDismember"))
+local WeaponDrop = require(script.Parent:WaitForChild("BladesWeaponDrop"))
 
 local Ragdoll = {}
 
@@ -250,8 +257,15 @@ function Ragdoll.down(model: Model, from: Vector3?, P: any, upAfter: number?): b
 		end)
 	end
 
-	-- pushed away from the blow and tipped over that way
+	-- the weapon falls out of the hands, from where they held it (before the
+	-- push below gives the root a velocity; a fault there never stops the fall)
 	local R = (P and P.Ragdoll) or {}
+	local dropped, err = pcall(WeaponDrop.drop, model, from, P, if st.keptAlive then nil else R.WeaponLifetime)
+	if not dropped then
+		warn("[Ragdoll] weapon drop failed: " .. tostring(err))
+	end
+
+	-- pushed away from the blow and tipped over that way
 	local away = -torso.CFrame.LookVector * Vector3.new(1, 0, 1)
 	local push = 0
 	if from then
@@ -309,6 +323,7 @@ function Ragdoll.up(model: Model, at: CFrame?): boolean
 			end
 		end
 		Dismember.restore(model)
+		WeaponDrop.clear(model)
 		model:SetAttribute(Ragdoll.Attribute, nil)
 		return true
 	end
@@ -389,6 +404,9 @@ function Ragdoll.up(model: Model, at: CFrame?): boolean
 			hum:ChangeState(back :: Enum.HumanoidStateType)
 		end)
 	end
+	-- the weapon back in the hands: the dropped one goes in the same step
+	-- the Down flag clears, so clients never draw both or neither
+	WeaponDrop.clear(model)
 	model:SetAttribute(Ragdoll.Attribute, nil)
 	return true
 end
