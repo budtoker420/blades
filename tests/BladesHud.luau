@@ -125,6 +125,7 @@ local BASE = {
 	strike = "Right",
 	riposteLeft = 0,
 	riposteWindow = 0.6,
+	weapon = "Greatsword",
 }
 local function state(over)
 	local s = table.clone(BASE)
@@ -234,6 +235,32 @@ function Tests.run()
 		expect.eq(H.sequenceText({ "Under", "Mystery" }), "Under > Mystery", "unknown names pass through")
 	end)
 
+	test("the weapon carried is named over the bars, and only while alive", function()
+		expect.eq(H.weaponText("Battleaxe"), "Battleaxe", "a name")
+		expect.eq(H.weaponText(nil), "", "none")
+		expect.eq(H.weaponText(42 :: any), "", "not a name")
+		local root, safe = viewport(Vector2.new(1920, 1080))
+		local hud = H.new({ full = root, safe = safe })
+		local ok, err = pcall(function()
+			local wl = hud.weaponLabel
+			hud:update(state({ weapon = "Battleaxe" }), 0.016)
+			expect.truthy(wl.Visible, "shown")
+			expect.eq(wl.Text, "Battleaxe", "text")
+			expect.truthy(wl:IsDescendantOf(hud.vitals), "with the bars")
+			hud:update(state({ weapon = "Longsword" }), 0.016)
+			expect.eq(wl.Text, "Longsword", "follows a change of weapon")
+			hud:update(state({ weapon = "Longsword", alive = false, health = 0 }), 0.016)
+			expect.truthy(not wl.Visible, "hidden when dead")
+			hud:update(state({ weapon = false }), 0.016) -- (nil would keep BASE's)
+			expect.truthy(not wl.Visible, "hidden with no weapon")
+		end)
+		hud:destroy()
+		root:Destroy()
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
 	test("palette contrast on the iron backing", function()
 		local iron = C.iron
 		local checks = {
@@ -297,7 +324,17 @@ function Tests.run()
 						rect(hud.bannerRules[1]),
 						rect(hud.bannerRules[2]),
 					})
-					local vitals = union({ rect(hud.vitals), rect(hud.status), rect(hud.noticeLabel) })
+					local vitals = union({ rect(hud.vitals), rect(hud.status), rect(hud.noticeLabel), rect(hud.weaponLabel) })
+					-- the weapon's name (right-aligned) clear of the words above the bars
+					local wl = hud.weaponLabel
+					expect.truthy(wl.Visible and wl.Text == "Greatsword", "weapon named")
+					local wr = rect(wl)
+					local words = { x0 = wr.x1 - wl.TextBounds.X, y0 = wr.y0, x1 = wr.x1, y1 = wr.y1, name = "WeaponText" }
+					for _, o in { hud.status, hud.noticeLabel } do
+						if o.Visible and o.Text ~= "" then
+							expect.falsy(overlaps(words, textRect(o)), "weapon name vs " .. o.Name .. " " .. rs(words) .. " " .. rs(textRect(o)))
+						end
+					end
 					local help, hint = rect(hud.help), rect(hud.helpHint)
 					expect.truthy(inside(compass, full), "compass cluster on screen " .. rs(compass))
 					expect.truthy(inside(vitals, area), "vitals in the safe area " .. rs(vitals) .. " in " .. rs(area))

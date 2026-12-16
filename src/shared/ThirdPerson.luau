@@ -9,7 +9,10 @@
 -- eye-space pose's orientation exactly; when the rigid arms cannot reach
 -- where the pose puts the grip, the whole sword is slid (never turned) to
 -- the nearest place both hands can hold it. `shift` is that slide, so it is
--- also how far the drawn tip is from the tip the hit sweep uses.
+-- also how far the drawn tip is from the tip the hit sweep uses: apart from
+-- it the drawn sword IS the sweep's pose (eye * SwingMath pose), at rest too
+-- (the weapon's own SwingMath.idleOf stance), so what is seen is where the
+-- rules think the blade is.
 
 local Config = require(script.Parent.Config)
 local SwingMath = require(script.Parent.SwingMath)
@@ -23,6 +26,7 @@ local SHOULDER = { Vector3.new(1, 0.5, 0), Vector3.new(-1, 0.5, 0) } -- shoulder
 local ARM_PIVOT = { Vector3.new(-0.5, 0.5, 0), Vector3.new(0.5, 0.5, 0) } -- the same pivots, arm space
 local HAND = Vector3.new(0, -0.8, 0) -- where the grip passes through the fist, arm space
 local GRIP = { -0.13, 0.16 } -- sword-space Z of the right (upper) and left (lower) hand, as in first person
+ThirdPerson.Grip = GRIP -- (read by tests: both hands must land on every weapon's grip)
 local REACH = (HAND - ARM_PIVOT[1]).Magnitude
 local REACH_MAX = REACH + 0.3 -- shoulder pushed forward
 local REACH_MIN = REACH - 0.35 -- shoulder shrugged
@@ -41,6 +45,15 @@ local STANCE_BACK = 0.17 -- right leg back
 local STANCE_DRIVE = 0.12 -- extra stance depth at the peak of a release
 local LEAN_DRIVE = 0.06 -- extra forward lean at the peak of a release
 local SHIFT_SMOOTH = 0.03 -- seconds; eases the sword slide when given a Memory
+-- Reaching for a sword the arms cannot hold where it is (see bodyOf): per
+-- step, radians of lean per stud the sword would slide back and of turn per
+-- stud it would slide sideways, and how far either may go.
+local REACH_STEPS = 6
+local REACH_LEAN = 0.6
+local REACH_LEAN_IN = 0.35
+local REACH_LEAN_BACK = 0.2
+local REACH_TURN = 0.6
+local REACH_TURN_MAX = 0.45
 local FEINT_LEAD_TURN = 0.15 -- seconds; a feint turns the body's lead round this gently
 -- Pose jumps (given a Memory). Whenever the action pose lands somewhere its
 -- motion was not heading (a morph, combo, riposte, feint, flinch, parry, hit
@@ -52,7 +65,7 @@ local FEINT_LEAD_TURN = 0.15 -- seconds; a feint turns the body's lead round thi
 local BLEND_TIME = 0.18 -- seconds for a jump to be 98% faded out (90% by 0.12 s)
 local BLEND_RATE = 6 / BLEND_TIME -- spring rate (1/s)
 -- The check guesses each signal (grip, tip, the lead pose's grip and tip,
--- carry and drive as studs) on a straight line from the last two frames.
+-- rest and drive as studs) on a straight line from the last two frames.
 -- Normal motion strays from that guess by its change in speed (sharp starts
 -- and stops) times dt, its acceleration times dt^2, and on a curve by the
 -- step squared over the curve's radius.
@@ -62,10 +75,14 @@ local JUMP_KINK = 8 -- studs/s of sudden speed change the check allows for
 local JUMP_ACCEL = 150 -- studs/s^2
 local JUMP_BEND = 1 -- studs, the tightest curve the check allows for
 local JUMP_SPEED = 45 -- studs/s allowed on the frame after a jump (no velocity yet)
--- Out of a strike the hands rest lower and more central than the first-person
--- guard puts them (rigid arms held level at the chest read as a hug); the
--- carry blends out through the windup so the release is the true pose.
-local CARRY = Vector3.new(-0.25, -0.7, 0.05)
+-- `rest` (0..1) is how much the fighter is at rest rather than swinging: 1
+-- idle, fading out through the windup and back in through the recovery. It
+-- only weights the walk's torso sway. (The sword used to be carried lower at
+-- rest, CARRY (-0.25, -0.7, 0.05) studs off the sweep's pose, fading out
+-- through the windup: the drawn blade and the hitbox then disagreed by up to
+-- 0.75 studs at rest and half that mid-windup. Each weapon's rest stance
+-- (SwingMath.idleOf) is now the look at rest, drawn where it is.)
+local REST_SIGNAL = 0.75 -- studs the jump check counts a whole change of `rest` as
 
 -- Walking, for characters with no walk animation of their own (dummies: an
 -- anchored root slid by the server, so no velocity and no Animate). The cycle
@@ -277,9 +294,10 @@ end
 -- The targets for an eye-space sword pose. `lead` is the pose a moment
 -- later (the body leads the sword), `drive` 0..1 how hard the swing is
 -- pushing right now, `still` 0..1 how much the feet are planted (1 when not
--- walking), `carry` 0..1 how much of the resting carry offset to apply.
-local function targetsOf(pose: CFrame, pitch: number, lead: CFrame?, drive: number?, still: number?, carry: number?): Targets
-	local eye = CFrame.new(CARRY * (carry or 0)) * CFrame.new(EYE) * CFrame.Angles(pitch, 0, 0)
+-- walking). The sword is the pose seen from the eye, exactly as the sweep
+-- places it.
+local function targetsOf(pose: CFrame, pitch: number, lead: CFrame?, drive: number?, still: number?): Targets
+	local eye = CFrame.new(EYE) * CFrame.Angles(pitch, 0, 0)
 	local planted = still or 1
 	local push = drive or 0
 	local yaw, lean, roll = bodyAngles(eye * (lead or pose), pitch)
@@ -310,6 +328,24 @@ local function bodyOf(tg: Targets, pitch: number, memory: Memory?, gait: Gait?):
 		)
 		else 2 * (1 - math.cos(math.min(-stance.X, stance.Y)))
 	local torso = torsoFrame(tg.yaw, tg.lean, tg.roll, drop)
+	local sword = tg.sword
+	local shift = solveShift(torso, sword)
+	-- Reach: where the rigid arms cannot hold the sword where the pose puts
+	-- it (looking well up or down, a wide cut), the chest leans and turns
+	-- toward it first, within limits, and only what is left over slides the
+	-- sword; so the drawn blade stays on the pose the hit sweep uses.
+	local lean, yaw = tg.lean, tg.yaw
+	for _ = 1, REACH_STEPS do
+		if shift.Magnitude < 1e-3 then
+			break
+		end
+		-- the sword pushed back (+Z) means the hands are too far forward: lean
+		-- in; pushed right (+X), they are too far left: turn left
+		lean = math.clamp(lean + shift.Z * REACH_LEAN, tg.lean - REACH_LEAN_BACK, tg.lean + REACH_LEAN_IN)
+		yaw = math.clamp(yaw - shift.X * REACH_TURN, tg.yaw - REACH_TURN_MAX, tg.yaw + REACH_TURN_MAX)
+		torso = torsoFrame(yaw, lean, tg.roll, drop)
+		shift = solveShift(torso, sword)
+	end
 	if gait then
 		-- where the stance alone puts the soles, for the next step of the walk
 		local rest = table.create(2)
@@ -320,8 +356,6 @@ local function bodyOf(tg: Targets, pitch: number, memory: Memory?, gait: Gait?):
 		end
 		gait.rest = rest
 	end
-	local sword = tg.sword
-	local shift = solveShift(torso, sword)
 	-- The reach and body limits are not all convex, so the slide can switch
 	-- branch abruptly on rare frames; with a Memory it is eased instead.
 	if memory then
@@ -355,32 +389,32 @@ local function bodyOf(tg: Targets, pitch: number, memory: Memory?, gait: Gait?):
 end
 
 -- Solve the body for an eye-space sword pose (see targetsOf). Pose jumps are
--- only blended by solveAction.
+-- only blended by solveAction. (`_carry` is no longer used: the sword is
+-- never carried off its pose.)
 function ThirdPerson.solve(
 	pose: CFrame,
 	pitch: number,
 	lead: CFrame?,
 	drive: number?,
 	still: number?,
-	carry: number?,
+	_carry: number?,
 	memory: Memory?
 ): Solution
-	return bodyOf(targetsOf(pose, pitch, lead, drive, still, carry), pitch, memory)
+	return bodyOf(targetsOf(pose, pitch, lead, drive, still), pitch, memory)
 end
 
 -- Jumps ---------------------------------------------------------------------------
 
 -- What the jump check watches: only what the action timeline drives, so
 -- looking around and walking never count as a jump.
-local CARRY_STUDS = CARRY.Magnitude
-local function signalsOf(pose: CFrame, lead: CFrame, carry: number, drive: number): { Vector3 }
+local function signalsOf(pose: CFrame, lead: CFrame, rest: number, drive: number): { Vector3 }
 	local tip = Vector3.new(0, 0, -JUMP_BLADE)
 	return {
 		pose.Position,
 		pose * tip,
 		lead.Position,
 		lead * tip,
-		Vector3.new(carry * CARRY_STUDS, drive * 0.5, 0),
+		Vector3.new(rest * REST_SIGNAL, drive * 0.5, 0),
 	}
 end
 
@@ -476,7 +510,9 @@ export type Feint = { action: string, cut: number, since: number, late: boolean?
 -- while the new motion plays on underneath: nothing pops and nothing is late.
 -- The targets are blended and the body re-solved, so the hands stay on the
 -- grip throughout. `gait` (from stepMotion) walks the legs under whatever the
--- action does; its torso sway fades out through a strike.
+-- action does; its torso sway fades out through a strike. `weapon`: the
+-- fighter's weapon, whose timing the action and the feint follow (nil = the
+-- default weapon); every weapon swings the same paths.
 function ThirdPerson.solveAction(
 	action: string,
 	t: number,
@@ -484,27 +520,28 @@ function ThirdPerson.solveAction(
 	speed: number?,
 	memory: Memory?,
 	gait: Gait?,
-	feint: Feint?
+	feint: Feint?,
+	weapon: string?
 ): Solution
-	local pose, phase, progress = SwingMath.poseAt(action, t)
+	local pose, phase, progress = SwingMath.poseAt(action, t, weapon)
 	-- the lead fades in over the first LEAD seconds so starting an action
 	-- does not snap the body
-	local lead = SwingMath.poseAt(action, t + math.clamp(t, 0, LEAD))
+	local lead = SwingMath.poseAt(action, t + math.clamp(t, 0, LEAD), weapon)
 	local drive = if phase == "Release" then math.sin(math.pi * progress) else 0
 	local still = 1 - math.clamp(((speed or 0) - 1) / 5, 0, 1)
-	local carry = if phase == "Windup"
+	local rest = if phase == "Windup"
 		then 1 - smooth(progress)
 		elseif phase == "Release" then 0
 		elseif phase == "Recovery" then smooth(progress)
 		else 1
-	local feintCfg = feint and Config.Actions[feint.action]
+	local feintCfg = feint and Config.forWeapon(weapon).Actions[feint.action]
 	local feinting = false
 	if feint and feintCfg and phase == "Idle" and feint.since < SwingMath.feintRecoverTime() then
 		-- the pull-back carries on from the windup without a break (its sharp
 		-- check is meant), so the jump check stands down while it plays
 		feinting = not feint.late
 		local back
-		pose, back = SwingMath.feintPose(feint.action, feint.cut, feint.since)
+		pose, back = SwingMath.feintPose(feint.action, feint.cut, feint.since, weapon)
 		-- the lead turns from the swing that was coming to the pull-back over
 		-- FEINT_LEAD_TURN seconds; that swing stops at the end of its windup
 		-- (or where the lead already was), so the body never lurches into
@@ -513,22 +550,22 @@ function ThirdPerson.solveAction(
 			return at + math.clamp(at, 0, LEAD)
 		end
 		local stop = math.max(feintCfg.windup, leadTime(feint.cut))
-		local ahead = SwingMath.poseAt(feint.action, math.min(leadTime(feint.cut + feint.since), stop))
+		local ahead = SwingMath.poseAt(feint.action, math.min(leadTime(feint.cut + feint.since), stop), weapon)
 		lead = ahead:Lerp(
-			SwingMath.feintPose(feint.action, feint.cut, feint.since + LEAD),
+			SwingMath.feintPose(feint.action, feint.cut, feint.since + LEAD, weapon),
 			smooth(feint.since / FEINT_LEAD_TURN)
 		)
-		-- the carry goes back with the sword, from where the windup had it
+		-- back at rest as the sword comes home, from where the windup had it
 		local from = 1 - smooth(feint.cut / feintCfg.windup)
-		carry = from + (1 - from) * back
+		rest = from + (1 - from) * back
 	end
-	local tg = targetsOf(pose, pitch, lead, drive, still, carry)
+	local tg = targetsOf(pose, pitch, lead, drive, still)
 	if gait then
-		tg.roll += gait.sway * carry
+		tg.roll += gait.sway * rest
 	end
 	if memory then
 		local dt = math.max(memory.dt, 0)
-		local sig = signalsOf(pose, lead, carry, drive)
+		local sig = signalsOf(pose, lead, rest, drive)
 		local drawn = memory.drawn
 		local step = dt
 		if not feinting and jumped(memory, sig, dt) then

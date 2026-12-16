@@ -31,38 +31,30 @@ local stabAction = context:WaitForChild("Stab") :: InputAction
 local directionAction = context:WaitForChild("SwingDirection") :: InputAction
 local feintAction = context:WaitForChild("Feint", 10) :: InputAction?
 
-local swordAsset = ReplicatedStorage:WaitForChild("Assets"):WaitForChild("Longsword") :: Model
-local BLADE_BASE = swordAsset:GetAttribute("BladeBase") :: number
-local BLADE_TIP = swordAsset:GetAttribute("BladeTip") :: number
+-- Weapons: every fighter carries one (the server's "Weapon" attribute on its
+-- character); its parameters, timing, model and hit geometry come from it.
+-- Models are drawn from ReplicatedStorage.Assets (the default weapon's model
+-- stands in for one not imported yet, Weapons.asset); a change there (a model
+-- imported or replaced) rebuilds every drawn weapon.
+local Weapons = require(Blades:WaitForChild("Weapons"))
+local WeaponView = require(script.Parent:WaitForChild("WeaponView"))
+local assetsFolder = ReplicatedStorage:WaitForChild("Assets")
+assetsFolder:WaitForChild((Config :: any).Weapons[Config.DefaultWeapon].Asset) -- the stand-in for every weapon
+local assetsVersion = 0
+local function assetsChanged()
+	assetsVersion += 1
+	Weapons.refresh() -- a model's own attributes may have changed
+end
+assetsFolder.ChildAdded:Connect(assetsChanged)
+assetsFolder.ChildRemoved:Connect(assetsChanged)
 
 player.CameraMode = Enum.CameraMode.LockFirstPerson
 camera.FieldOfView = 85
-
-local function makeSword(parent: Instance): Model
-	local sword = swordAsset:Clone()
-	for _, d in sword:GetDescendants() do
-		if d:IsA("BasePart") then
-			d.Anchored = true
-			d.CanCollide = false
-			d.CanQuery = false
-			d.CanTouch = false
-		end
-	end
-	sword.Parent = parent
-	return sword
-end
 
 -- Viewmodel -------------------------------------------------------------------
 local viewmodel = Instance.new("Model")
 viewmodel.Name = "Viewmodel"
 viewmodel.Parent = camera
-
-local vmSword = makeSword(viewmodel)
-for _, d in vmSword:GetDescendants() do
-	if d:IsA("BasePart") then
-		d.CastShadow = false
-	end
-end
 
 -- Robloxian 2.0 R6 arms, each in two pieces: the package's arm mesh (asset
 -- 27112039 right, 27112052 left) as the forearm and fist, and the same mesh
@@ -122,13 +114,16 @@ local motion = ViewmodelFeel.motion()
 local lastDrawnTip: Vector3? = nil -- eye space, gives the blade's direction at a hit
 local wasHitStop = false
 
--- blade trail, visible only while the swing can hit
-vmSword:PivotTo(CFrame.identity)
-local trailHost = vmSword.PrimaryPart :: BasePart
+-- The local fighter's weapon: its name, parameters (P, every rule and timing
+-- for the local fighter reads these) and where it hits. Set by equip below.
+local myWeapon: string = Config.DefaultWeapon
+local P: any = Config
+local geom: Weapons.Geometry = Weapons.geometry(myWeapon)
+
+-- the viewmodel's weapon and its blade trail (visible only while the swing
+-- can hit), rebuilt whenever the weapon changes
+local vmSword: Model = Instance.new("Model")
 local a0, a1 = Instance.new("Attachment"), Instance.new("Attachment")
-a0.Parent, a1.Parent = trailHost, trailHost
-a0.WorldPosition = Vector3.new(0, 0, -(BLADE_BASE + (BLADE_TIP - BLADE_BASE) * 0.35))
-a1.WorldPosition = Vector3.new(0, 0, -BLADE_TIP)
 local trail = Instance.new("Trail")
 trail.Attachment0, trail.Attachment1 = a0, a1
 trail.Lifetime = 0.11
@@ -136,7 +131,37 @@ trail.LightEmission = 0.4
 trail.Color = ColorSequence.new(Color3.fromRGB(235, 238, 245))
 trail.Transparency = NumberSequence.new(0.55, 1)
 trail.Enabled = false
-trail.Parent = trailHost
+local vmKey = "" -- weapon and assets version the viewmodel was built for
+
+local function buildViewmodelWeapon()
+	local key = `{myWeapon}:{assetsVersion}`
+	if key == vmKey then
+		return
+	end
+	vmKey = key
+	trail.Enabled = false
+	trail.Parent = nil
+	a0.Parent, a1.Parent = nil, nil
+	vmSword:Destroy()
+	vmSword = WeaponView.clone(myWeapon)
+	for _, d in vmSword:GetDescendants() do
+		if d:IsA("BasePart") then
+			d.CastShadow = false
+		end
+	end
+	-- the trail runs along the hitting part (an axe: along its edge),
+	-- placed with the pivot at the origin
+	vmSword:PivotTo(CFrame.identity)
+	local host = WeaponView.trailHost(vmSword)
+	if host then
+		local p0, p1 = WeaponView.trailPoints(geom)
+		a0.Parent, a1.Parent = host, host
+		a0.WorldPosition, a1.WorldPosition = p0, p1
+		trail.Parent = host
+	end
+	vmSword.Parent = viewmodel
+end
+buildViewmodelWeapon()
 
 -- HUD ---------------------------------------------------------------------------
 -- BladesHud draws it; this script only gathers the state and forwards events.
@@ -247,7 +272,7 @@ local seq = 0
 local function clock(): number
 	return workspace:GetServerTimeNow()
 end
-local fighter: Rules.State = Rules.new(clock(), Config)
+local fighter: Rules.State = Rules.new(clock(), P)
 local swingKey = "" -- seq:action:began of the swing on screen
 local swingHit: { [Model]: boolean } = {}
 local lastElapsed = 0
@@ -257,7 +282,7 @@ local guardFromMouse: () -> string
 local shake = 0
 local directionAccum = Vector2.zero
 local lastEye: CFrame? = nil
-local drawnPose = SwingMath.Idle -- last pose put on screen
+local drawnPose = SwingMath.idleOf(nil) -- last pose put on screen
 local blendFrom: CFrame? = nil -- eases a jump in swing time (being parried)
 local blendLeft = 0
 local BLEND_TIME = 0.14
@@ -270,7 +295,7 @@ local walkSmooth = 1 -- eased movement scale (Rules.moveStep)
 
 local sweepParams = RaycastParams.new()
 sweepParams.FilterType = Enum.RaycastFilterType.Exclude
-local sweep = Sweep.new(sweepParams, BLADE_BASE, BLADE_TIP, Config.BladeSamples)
+local sweep = Sweep.new(sweepParams, geom.base, geom.tip, P.BladeSamples, geom.edge)
 
 -- Stamina is the server's; between its updates the local rules predict it.
 local function syncStamina(character: Model)
@@ -284,14 +309,43 @@ local function syncStamina(character: Model)
 	end
 end
 
+-- Takes up the weapon `character` carries (none: the default): its
+-- parameters, hit geometry and sweep, and the viewmodel's model and trail.
+-- Returns whether the weapon changed.
+local function equip(character: Model?): boolean
+	local info = WeaponView.fighter(character)
+	local changed = info.name ~= myWeapon
+	myWeapon, P, geom = info.name, info.P, info.geom
+	sweep = Sweep.new(sweepParams, geom.base, geom.tip, P.BladeSamples, geom.edge)
+	buildViewmodelWeapon()
+	return changed
+end
+
+-- A fresh local fighter, as the server makes one on a respawn or a change of
+-- weapon: whatever was swinging is dropped (mid-swing too) and the view
+-- eases back to guard; stamina follows the server's attributes again.
+local function resetFighter()
+	fighter = Rules.new(clock(), P)
+	current = nil
+	swingKey = ""
+	feintBack = nil
+	hitStopUntil = 0
+	lastEye = nil
+	blendFrom, blendLeft = drawnPose, BLEND_TIME
+end
+
 local function onCharacter(character: Model)
 	-- severed limbs lie around as physics parts: a blade passes through them
 	sweepParams.FilterDescendantsInstances = { character, viewmodel, workspace:WaitForChild("BladesGore", 5) :: Instance }
-	current = nil
-	fighter = Rules.new(clock(), Config)
-	swingKey = ""
-	feintBack = nil
+	equip(character)
+	resetFighter()
 	walkSmooth = 1
+	character:GetAttributeChangedSignal(Weapons.Attribute):Connect(function()
+		if player.Character == character and equip(character) then
+			resetFighter()
+			syncStamina(character)
+		end
+	end)
 	task.spawn(colourArms, character)
 	for _, name in { "BladeStamina", "BladeStaminaAt", "BladeRegenAt", "BladeDisarmedUntil" } do
 		character:GetAttributeChangedSignal(name):Connect(function()
@@ -304,7 +358,7 @@ local function onCharacter(character: Model)
 		if hum and hum:IsA("Humanoid") then
 			-- the same rule as the server: only a real jump costs stamina
 			hum.StateChanged:Connect(function(old, new)
-				Rules.onMoveState(fighter, old.Name, new.Name, clock(), Config)
+				Rules.onMoveState(fighter, old.Name, new.Name, clock(), P)
 			end)
 		end
 	end)
@@ -327,10 +381,10 @@ local function press(input: string)
 		return
 	end
 	local t = clock()
-	local claim = Rules.classify(fighter, input, t, Config)
+	local claim = Rules.classify(fighter, input, t, P)
 	if claim == "Ignored" then
-		if Rules.kindOf(input, Config) == "Parry" then
-			Rules.onParryMash(fighter, t, Config) -- mashing keeps parry locked
+		if Rules.kindOf(input, P) == "Parry" then
+			Rules.onParryMash(fighter, t, P) -- mashing keeps parry locked
 		end
 		return
 	end
@@ -340,11 +394,11 @@ local function press(input: string)
 		useSeq = seq
 	end
 	local was, wasStart = fighter.action, fighter.start
-	local result = Rules.input(fighter, input, t, useSeq, Config, claim)
+	local result = Rules.input(fighter, input, t, useSeq, P, claim)
 	if result.kind ~= "Ignored" then
 		ActionRemote:FireServer(useSeq, input, lookPitch(), claim)
 	end
-	local wasCfg = was and Config.Actions[was]
+	local wasCfg = was and P.Actions[was]
 	if result.kind == "Feint" and not fighter.action and wasCfg and wasCfg.kind ~= "Parry" and t - wasStart < wasCfg.windup then
 		feintBack = { action = was :: string, cut = t - wasStart, at = t, key = swingKey }
 	end
@@ -357,7 +411,7 @@ local function stepFighter(dt: number): (Swing?, number)
 		Rules.delay(fighter, dt * 0.96) -- hit-stop: the swing nearly freezes
 	end
 	local t = clock()
-	Rules.tick(fighter, t, Config)
+	Rules.tick(fighter, t, P)
 
 	local action = fighter.action
 	if not action then
@@ -392,7 +446,7 @@ local function stepFighter(dt: number): (Swing?, number)
 		prevT = el
 	end
 	lastElapsed = el
-	current = { action = action, elapsed = el, seq = fighter.seq, total = SwingMath.duration(action), hit = swingHit }
+	current = { action = action, elapsed = el, seq = fighter.seq, total = SwingMath.duration(action, myWeapon), hit = swingHit }
 	return current, prevT
 end
 
@@ -411,9 +465,9 @@ local function stepWalk(dt: number)
 	local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
 	local forward = if move.Magnitude > 0.1 and look.Magnitude > 1e-3 then look.Unit:Dot(move.Unit) else nil
 	-- armour (the server's Armor attribute) slows the same on both sides
-	local mult, eased = Rules.moveStep(walkSmooth, fighter, clock(), dt, Config, forward, (character :: Model):GetAttribute("Armor"))
+	local mult, eased = Rules.moveStep(walkSmooth, fighter, clock(), dt, P, forward, (character :: Model):GetAttribute("Armor"))
 	walkSmooth = eased
-	local speed = Config.Movement.WalkSpeed * mult
+	local speed = P.Movement.WalkSpeed * mult
 	if math.abs(hum.WalkSpeed - speed) > 1e-3 then
 		hum.WalkSpeed = speed
 	end
@@ -458,7 +512,7 @@ local function capTurn(dt: number)
 	local focus = camera.Focus.Position
 	local dist = (cf.Position - focus).Magnitude
 	local firstPerson = camera.CameraType == Enum.CameraType.Custom and dist < 2
-	local limit = if firstPerson and capYaw then Rules.turnCap(fighter, clock(), Config) else nil
+	local limit = if firstPerson and capYaw then Rules.turnCap(fighter, clock(), P) else nil
 	if limit and capYaw then
 		local maxYaw, maxPitch = math.rad(limit.X) * dt, math.rad(limit.Y) * dt
 		local dYaw = (yaw - capYaw + math.pi) % (2 * math.pi) - math.pi
@@ -488,12 +542,12 @@ end
 -- guard high. (A strike is named for where it starts, so the flick that
 -- guards a side is the same one that would throw a strike from the other.)
 function guardFromMouse(): string
-	if not Config.Parry.Directional then
+	if not P.Parry.Directional then
 		return "Parry"
 	end
 	local d = directionAccum
 	if d.Magnitude < 4 then
-		return Config.Parry.DefaultGuard
+		return P.Parry.DefaultGuard
 	end
 	if math.abs(d.X) >= math.abs(d.Y) then
 		return d.X < 0 and "ParryLeft" or "ParryRight"
@@ -548,14 +602,14 @@ local function hudState(): BladesHud.State
 	local character = player.Character
 	local hum = character and character:FindFirstChildOfClass("Humanoid")
 	local action = fighter.action
-	local parrying = Rules.kindOf(action, Config) == "Parry"
+	local parrying = Rules.kindOf(action, P) == "Parry"
 	local attack = if action and not parrying then action else nil
 	-- the combo this windup would finish: named only, the bonus needs hits
 	-- the server confirms, so the HUD does not promise it
 	local finisher: string? = nil
 	local finisherOf = (Rules :: any).finisher
-	if attack and finisherOf and Rules.phaseOf(fighter, t, Config) == "Windup" then
-		local ok, def = pcall(finisherOf, fighter, Config)
+	if attack and finisherOf and Rules.phaseOf(fighter, t, P) == "Windup" then
+		local ok, def = pcall(finisherOf, fighter, P)
 		if ok and def then
 			finisher = def.name
 		end
@@ -564,23 +618,24 @@ local function hudState(): BladesHud.State
 		alive = hum ~= nil and hum.Health > 0,
 		health = if hum then hum.Health else 0,
 		maxHealth = if hum then hum.MaxHealth else 100,
-		stamina = Rules.staminaAt(fighter, t, Config),
-		staminaMax = Config.Stamina.Max,
+		stamina = Rules.staminaAt(fighter, t, P),
+		staminaMax = P.Stamina.Max,
 		regenIn = math.max(0, fighter.regenAt - t),
-		regenDelay = Config.Stamina.RegenDelay,
+		regenDelay = P.Stamina.RegenDelay,
 		disarmedLeft = math.max(0, fighter.disarmedUntil - t),
-		disarmTime = Config.Stamina.DisarmTime,
-		parryReady = Rules.parryReady(fighter, t, Config),
-		directional = Config.Parry.Directional == true,
+		disarmTime = P.Stamina.DisarmTime,
+		parryReady = Rules.parryReady(fighter, t, P),
+		directional = P.Parry.Directional == true,
 		guard = guardFromMouse(),
 		heldGuard = if parrying then action else nil,
 		blocking = parrying and t >= fighter.parryFrom and t <= fighter.parryUntil,
 		strike = strikeFromMouse(),
 		attack = attack,
-		riposteLeft = if attack then 0 else math.max(0, fighter.parrySuccessAt + Config.Riposte.Window - t),
-		riposteWindow = Config.Riposte.Window,
+		riposteLeft = if attack then 0 else math.max(0, fighter.parrySuccessAt + P.Riposte.Window - t),
+		riposteWindow = P.Riposte.Window,
 		finisher = finisher,
 		threat = threatFinisher(),
+		weapon = myWeapon,
 	}
 end
 
@@ -618,7 +673,7 @@ local function registerHit(swing: Swing, result: RaycastResult)
 	fighter.hitAny = true -- a connecting swing costs no miss stamina
 	HitRemote:FireServer(swing.seq, target, result.Instance.Name)
 	DebugBus.hitSent(swing.seq, target, result)
-	hitStopUntil = os.clock() + Config.HitStop
+	hitStopUntil = os.clock() + P.HitStop
 	shake = 1
 end
 
@@ -628,22 +683,21 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 		directionAccum = directionAccum * math.exp(-dt / 0.12) + d
 	end
 
+	if vmKey ~= `{myWeapon}:{assetsVersion}` then
+		equip(player.Character) -- a weapon model was imported or replaced
+	end
 	local swing, prevT = stepFighter(dt)
 	stepWalk(dt)
 	stepArmorVisibility()
-	local pose, phase, progress = SwingMath.Idle, "Idle", 0
-	-- the drawn motion and how far into it (a feint goes on as its swing did)
+	-- the swing, a feint's pull-back or the weapon's own rest pose, and the
+	-- drawn motion and how far into it (a feint goes on as its swing did)
+	local now = clock()
+	local pose, phase, progress, feinting = WeaponView.viewPose(myWeapon, swing, if swing then nil else feintBack, now)
 	local drawKey, drawT = swingKey, if swing then swing.elapsed else 0
-	if swing then
-		pose, phase, progress = SwingMath.poseAt(swing.action, swing.elapsed)
-	elseif feintBack then
-		local since = clock() - feintBack.at
-		if since < SwingMath.feintRecoverTime() then
-			pose = SwingMath.feintPose(feintBack.action, feintBack.cut, since)
-			drawKey, drawT = feintBack.key, feintBack.cut + since
-		else
-			feintBack = nil
-		end
+	if feinting and feintBack then
+		drawKey, drawT = feintBack.key, feintBack.cut + (now - feintBack.at)
+	elseif not swing then
+		feintBack = nil
 	end
 	capTurn(dt)
 
@@ -665,7 +719,7 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 
 	local eye = camera.CFrame
 
-	local cfg = swing and Config.Actions[swing.action]
+	local cfg = swing and P.Actions[swing.action]
 	if swing and cfg and cfg.kind ~= "Parry" and not fighter.stopped then
 		-- sweep the slice of this frame that overlaps the release window,
 		-- starting from the exact release-start pose and including its tail
@@ -673,11 +727,11 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 		if swing.elapsed > r0 and prevT < r1 then
 			local span = swing.elapsed - prevT
 			local t0, t1 = math.max(prevT, r0), math.min(swing.elapsed, r1 - 1e-6)
-			local steps = math.clamp(math.ceil((t1 - t0) * Config.SubstepHz), 1, Config.MaxSubsteps)
+			local steps = math.clamp(math.ceil((t1 - t0) * P.SubstepHz), 1, P.MaxSubsteps)
 			local results = {}
 			for i = (prevT < r0 and 0 or 1), steps do
 				local t = t0 + (t1 - t0) * (i / steps)
-				local p = SwingMath.poseAt(swing.action, t)
+				local p = SwingMath.poseAt(swing.action, t, myWeapon)
 				local e = lastEye and span > 0 and lastEye:Lerp(eye, (t - prevT) / span) or eye
 				DebugBus.sweep(sweep, e * p, results, swing.action, t)
 				sweep:step(e * p, results)
@@ -703,7 +757,7 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 	local debugAction = Blades:GetAttribute("DebugAction")
 	if typeof(debugAction) == "string" and debugAction ~= "" then
 		local debugTime = Blades:GetAttribute("DebugTime")
-		shown = SwingMath.poseAt(debugAction, typeof(debugTime) == "number" and debugTime or 0)
+		shown = SwingMath.poseAt(debugAction, typeof(debugTime) == "number" and debugTime or 0, myWeapon)
 	end
 
 	-- secondary motion: turn lag, walk bob, landing dip, breathing, hit recoil
@@ -712,7 +766,7 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 	local hum = character and character:FindFirstChildOfClass("Humanoid")
 	local vel = if root and root:IsA("BasePart") then root.AssemblyLinearVelocity else Vector3.zero
 	local hitStop = os.clock() < hitStopUntil
-	local tip = shown * Vector3.new(0, 0, -BLADE_TIP)
+	local tip = shown * Vector3.new(0, geom.edge, -geom.tip)
 	local hitDir: Vector3? = nil
 	if hitStop and not wasHitStop and lastDrawnTip and (tip - lastDrawnTip).Magnitude > 1e-3 then
 		hitDir = (tip - lastDrawnTip).Unit
@@ -733,7 +787,7 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 	placeArm(leftFore, view * rig.leftFore, rig.foreLength)
 	placeArm(rightUpper, view * rig.rightUpper, rig.rightUpperLength)
 	placeArm(leftUpper, view * rig.leftUpper, rig.leftUpperLength)
-	trail.Enabled = phase == "Release" and swing ~= nil and Config.Actions[swing.action].kind ~= "Parry"
+	trail.Enabled = phase == "Release" and cfg ~= nil and cfg.kind ~= "Parry"
 
 	hud:update(hudState(), dt)
 end)
@@ -752,9 +806,9 @@ local function resync(deniedSeq: any, action: any, start: any, serverSeq: any)
 		return
 	end
 	local t = clock()
-	local cfg = Config.Actions[action]
+	local cfg = P.Actions[action]
 	fighter.queued, fighter.combo, fighter.riposte, fighter.stopped = nil, nil, false, false
-	if not cfg or t - start >= SwingMath.duration(action) then
+	if not cfg or t - start >= SwingMath.duration(action, myWeapon) then
 		fighter.action = nil
 		fighter.endedAt = t
 	else
@@ -778,7 +832,7 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage, _p
 		if attacker == me then
 			hud:parried(chamber)
 			if fighter.action then -- knocked straight into recovery
-				Rules.onStopped(fighter, clock(), Config)
+				Rules.onStopped(fighter, clock(), P)
 				blendFrom, blendLeft = drawnPose, BLEND_TIME
 			end
 			shake = 1.5
@@ -786,7 +840,7 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage, _p
 			if chamber then
 				hud:blocked(nil, true) -- our attack goes on
 			else
-				Rules.onParrySuccess(fighter, clock(), Config) -- riposte now
+				Rules.onParrySuccess(fighter, clock(), P) -- riposte now
 				hud:blocked(fighter.parryGuard, false)
 			end
 			shake = 0.8
@@ -796,8 +850,9 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage, _p
 			-- the guards that would have stopped the blow that just landed
 			local attack = if typeof(attacker) == "Instance" then attacker:GetAttribute("BladeAction") else nil
 			local open = {}
-			if typeof(attack) == "string" and Config.Actions[attack] then
-				for _, guard in Rules.guardsFor(attack, Config) do
+			local AP = Weapons.params(attacker) -- the attacker's weapon
+			if typeof(attack) == "string" and AP.Actions[attack] then
+				for _, guard in Rules.guardsFor(attack, AP) do
 					if guard ~= "Parry" then
 						table.insert(open, guard)
 					end
@@ -807,7 +862,7 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage, _p
 		end
 	elseif kind == "Flinched" then
 		if target == me then
-			Rules.onFlinched(fighter, clock(), Config)
+			Rules.onFlinched(fighter, clock(), P)
 			hud:flinched()
 			if feintBack then -- hit as we pulled back: knocked out of it
 				feintBack = nil
@@ -816,7 +871,7 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage, _p
 		end
 	elseif kind == "Disarmed" then
 		if target == me then
-			Rules.onDisarmed(fighter, clock(), Config)
+			Rules.onDisarmed(fighter, clock(), P)
 			hud:disarmed()
 			if feintBack then
 				feintBack = nil
@@ -833,7 +888,7 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, damage, _p
 				hud:hitConfirmed(amount, targetName)
 			end
 		elseif target == me then
-			Rules.onHurt(fighter, clock(), Config) -- slowed for a moment
+			Rules.onHurt(fighter, clock(), P) -- slowed for a moment
 			local hum = me and me:FindFirstChildOfClass("Humanoid")
 			hud:hurt(angleTo(attacker), amount, if hum then hum.MaxHealth else 100)
 			shake = 1.5
@@ -858,13 +913,19 @@ end)
 -- walk animation and an anchored root the server slides (its velocity reads
 -- zero), so ThirdPerson.stepMotion walks their legs from how they really move
 -- and draws them from a root that moves smoothly between replicated steps.
+-- Each fighter is drawn with its own weapon (its Weapon attribute): that
+-- model in its hands, that weapon's timing for the pose and the feint. The
+-- model is swapped when the attribute (or the imported assets) change. Our
+-- own character is drawn this way too while the viewmodel is put away
+-- (BladesDebug's spectator camera), so it is never seen empty-handed.
 local ThirdPerson = require(Blades:WaitForChild("ThirdPerson"))
 
 local remoteFolder = Instance.new("Folder")
 remoteFolder.Name = "BladesRemote"
 remoteFolder.Parent = workspace
 
-local remoteSwords: { [Model]: Model } = {}
+type Drawn = { model: Model, weapon: string, key: string }
+local remoteSwords: { [Model]: Drawn } = {}
 local held: { [Model]: CFrame } = {} -- this frame's sword, root space
 local memories: { [Model]: ThirdPerson.Memory } = {}
 local pitches: { [Model]: number } = {} -- drawn look pitch
@@ -882,7 +943,7 @@ local hurtAt: { [Model]: number } = {} -- os.clock() its health last dropped
 -- pull-back is timed from when it was seen here, so it starts from the pose
 -- on screen. A hurt seen after that (a late flinch) drops it.
 local FEINT_HURT = 0.2 -- seconds: a health drop this recent makes a cancel a flinch
-local function feintOf(model: Model, action: string, startedAt: any, serverNow: number, dt: number): ThirdPerson.Feint?
+local function feintOf(model: Model, action: string, startedAt: any, serverNow: number, dt: number, weapon: string): ThirdPerson.Feint?
 	local prev = seenAction[model]
 	seenAction[model] = { action = action, start = startedAt }
 	local f = feints[model]
@@ -890,7 +951,7 @@ local function feintOf(model: Model, action: string, startedAt: any, serverNow: 
 		f = nil
 	elseif prev and prev.action ~= "" then
 		f = nil
-		local cfg = Config.Actions[prev.action]
+		local cfg = Weapons.params(weapon).Actions[prev.action]
 		local hurt = hurtAt[model]
 		local disarmed = model:GetAttribute("BladeDisarmedUntil")
 		if
@@ -931,15 +992,38 @@ local function feintOf(model: Model, action: string, startedAt: any, serverNow: 
 	return { action = f.action, cut = f.cut, since = serverNow - f.at, late = f.late }
 end
 
+-- The weapon model drawn for `model`, made or swapped to match the weapon it
+-- carries now (and the assets as they are now).
+local HIDDEN = CFrame.new(0, -500, 0)
+local function drawnWeapon(model: Model): Drawn
+	local weapon = Weapons.of(model)
+	local key = `{weapon}:{assetsVersion}`
+	local drawn = remoteSwords[model]
+	if not drawn or drawn.key ~= key then
+		if drawn then
+			drawn.model:Destroy()
+			-- the old weapon's feint timing no longer applies
+			seenAction[model] = nil
+			feints[model] = nil
+		end
+		local sword = WeaponView.clone(weapon)
+		sword:PivotTo(HIDDEN)
+		sword.Parent = remoteFolder
+		drawn = { model = sword, weapon = weapon, key = key }
+		remoteSwords[model] = drawn
+	end
+	return drawn :: Drawn
+end
+
 local function track(model: Instance)
 	if model:IsA("Model") and not remoteSwords[model] then
-		remoteSwords[model] = makeSword(remoteFolder)
+		drawnWeapon(model)
 	end
 end
 local function untrack(model: Instance)
-	local sword = remoteSwords[model :: Model]
-	if sword then
-		sword:Destroy()
+	local drawn = remoteSwords[model :: Model]
+	if drawn then
+		drawn.model:Destroy()
 		remoteSwords[model :: Model] = nil
 	end
 	held[model :: Model] = nil
@@ -957,7 +1041,6 @@ for _, model in CollectionService:GetTagged("Combatant") do
 	track(model)
 end
 
-local HIDDEN = CFrame.new(0, -500, 0)
 -- LookPitch arrives 15 times a second; the drawn pitch eases after it so the
 -- body and sword do not step
 local PITCH_SMOOTH = 0.04
@@ -966,9 +1049,12 @@ RunService.PreSimulation:Connect(function(dt)
 	local serverNow = workspace:GetServerTimeNow()
 	for model in remoteSwords do
 		held[model] = nil
+		local weapon = drawnWeapon(model).weapon
 		local root = model:FindFirstChild("HumanoidRootPart")
 		local hum = model:FindFirstChildOfClass("Humanoid")
-		if model == player.Character or not root or not root:IsA("BasePart") or (hum and hum.Health <= 0) or model:GetAttribute("Down") then
+		-- ours is drawn from the viewmodel, unless that is put away
+		local firstPerson = model == player.Character and viewmodel.Parent ~= nil
+		if firstPerson or not root or not root:IsA("BasePart") or (hum and hum.Health <= 0) or model:GetAttribute("Down") then
 			-- dead, down (a ragdoll: no sword, no pose), streamed out or ours:
 			-- start afresh when it is back, so a respawn, stand-up or stream-in
 			-- never blends from a stale pose
@@ -1027,8 +1113,8 @@ RunService.PreSimulation:Connect(function(dt)
 			end
 			healths[model] = hum.Health
 		end
-		local feint = feintOf(model, action :: string, startedAt, serverNow, dt)
-		local sol = ThirdPerson.solveAction(action :: string, t, pitch, speed, memory, gait, feint)
+		local feint = feintOf(model, action :: string, startedAt, serverNow, dt, weapon)
+		local sol = ThirdPerson.solveAction(action :: string, t, pitch, speed, memory, gait, feint, weapon)
 		-- standing still: we pose the legs; moving: the walk animation keeps
 		-- them (dummies have none: their walk is ours)
 		if ThirdPerson.apply(model, sol, true, gait ~= nil or speed < 1.5, at) then
@@ -1040,13 +1126,13 @@ end)
 -- Placed after physics from the root's final CFrame, so the sword stays in
 -- the hands of a moving character instead of trailing a frame behind.
 RunService.PostSimulation:Connect(function()
-	for model, sword in remoteSwords do
+	for model, drawn in remoteSwords do
 		local grip = held[model]
 		local root = model:FindFirstChild("HumanoidRootPart")
 		if grip and root and root:IsA("BasePart") then
-			sword:PivotTo(root.CFrame * grip)
+			drawn.model:PivotTo(root.CFrame * grip)
 		else
-			sword:PivotTo(HIDDEN)
+			drawn.model:PivotTo(HIDDEN)
 		end
 	end
 end)

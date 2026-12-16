@@ -27,6 +27,8 @@
 --   Dummies       auto-attack, repeat one attack, heal (BladesDebugServer).
 --   Armour        None / Leather / Plate on yourself or any dummy
 --                 (BladesDebugServer -> BladesArmor).
+--   Weapon        any weapon of Config.WeaponOrder on yourself or any dummy
+--                 (BladesDebugServer sets the Weapon attribute).
 --   Bot duel      pick two dummies and start / stop a duel the server bot AI
 --                 runs (BladesDebugServer relays to BladesBotControl); live
 --                 score, health and stamina. Spectate swaps first person for
@@ -75,12 +77,14 @@ local Rules = require(Blades:WaitForChild("CombatRules"))
 local SpectateMath = require(script.Parent:WaitForChild("SpectateMath"))
 local FeedbackRemote = Blades:WaitForChild("Remotes"):WaitForChild("Feedback")
 
-local swordAsset = ReplicatedStorage:WaitForChild("Assets"):WaitForChild("Longsword")
-local BLADE_BASE = swordAsset:GetAttribute("BladeBase")
-local BLADE_TIP = swordAsset:GetAttribute("BladeTip")
+-- Every fighter's blade is drawn where its own weapon hits (Weapons.geometry
+-- of its Weapon attribute) and timed by that weapon; the local swing and the
+-- Time tools by the local player's weapon, read fresh each time.
+local Weapons = require(Blades:WaitForChild("Weapons"))
 local SAMPLES = Config.BladeSamples
-local MAX_REACH = SwingMath.maxReach(BLADE_TIP)
-local SERVER_REACH = MAX_REACH + ((Config.Validation and Config.Validation.RangeTolerance) or 0)
+local function myWeapon(): string
+	return Weapons.of(player.Character)
+end
 
 local FAN_LIFE = 1.0
 local MARKER_LIFE = 6
@@ -128,11 +132,12 @@ local function ms(seconds: number): number
 	return math.floor(seconds * 1000 + 0.5)
 end
 
-local function bladePoints(sword: CFrame, base: number, tip: number, n: number): { Vector3 }
+-- n points along the hitting part, `edge` off the axis (an axe), as Sweep samples it
+local function bladePoints(sword: CFrame, base: number, tip: number, n: number, edge: number?): { Vector3 }
 	local pts = table.create(n)
 	for i = 1, n do
 		local along = base + (tip - base) * ((i - 1) / (n - 1))
-		pts[i] = sword * Vector3.new(0, 0, -along)
+		pts[i] = sword * Vector3.new(0, edge or 0, -along)
 	end
 	return pts
 end
@@ -470,9 +475,9 @@ local function drawLocalSteps()
 		local hit = last > e.first
 		local sw = e.sweep
 		local n = sw.samples
-		local cur = bladePoints(e.cf, sw.base, sw.tip, n)
+		local cur = bladePoints(e.cf, sw.base, sw.tip, n, sw.edge)
 		local phase = if type(e.action) == "string" and type(e.t) == "number"
-			then select(2, SwingMath.poseAt(e.action, e.t))
+			then select(2, SwingMath.poseAt(e.action, e.t, myWeapon()))
 			else "Release"
 		local colour = if hit then RED else phaseColour(phase)
 		-- the guard-to-tip ray (and its reverse) ...
@@ -510,8 +515,10 @@ local function drawRemoteBlade(model: Model, serverNow: number)
 		t = serverNow - start
 	end
 	local eye = SwingMath.eyeFromRoot(root.CFrame, if typeof(pitch) == "number" then pitch else 0)
-	local pose, phase = SwingMath.poseAt(action, t)
-	local pts = bladePoints(eye * pose, BLADE_BASE, BLADE_TIP, SAMPLES)
+	local weapon = Weapons.of(model)
+	local g = Weapons.geometry(weapon)
+	local pose, phase = SwingMath.poseAt(action, t, weapon)
+	local pts = bladePoints(eye * pose, g.base, g.tip, SAMPLES, g.edge)
 	local colour = phaseColour(phase)
 	line(bladeCh, pts[1], pts[SAMPLES], colour, 3, nil, 0, true)
 	for k = 1, SAMPLES do
@@ -524,8 +531,8 @@ local function drawRemoteBlade(model: Model, serverNow: number)
 		local prev = mem.prev
 		for i = 1, steps do
 			local ti = mem.t + (t - mem.t) * (i / steps)
-			local p, ph = SwingMath.poseAt(action, ti)
-			local cur = if i == steps then pts else bladePoints(eye * p, BLADE_BASE, BLADE_TIP, SAMPLES)
+			local p, ph = SwingMath.poseAt(action, ti, weapon)
+			local cur = if i == steps then pts else bladePoints(eye * p, g.base, g.tip, SAMPLES, g.edge)
 			local c = phaseColour(ph)
 			local release = ph == "Release"
 			line(bladeCh, cur[1], cur[SAMPLES], c, if release then 2 else 1, FAN_LIFE, if release then 0.25 else 0.6, false)
@@ -560,21 +567,23 @@ local function drawBlades(serverNow: number)
 	local swing = localSwing
 	local action = if type(swing) == "table" and type(swing.action) == "string" then swing.action else ""
 	local elapsed = if type(swing) == "table" and type(swing.elapsed) == "number" then swing.elapsed else 0
-	local pose, phase = SwingMath.poseAt(action, elapsed)
-	local pts = bladePoints(camera.CFrame * pose, BLADE_BASE, BLADE_TIP, SAMPLES)
+	local weapon = myWeapon()
+	local geom = Weapons.geometry(weapon)
+	local pose, phase = SwingMath.poseAt(action, elapsed, weapon)
+	local pts = bladePoints(camera.CFrame * pose, geom.base, geom.tip, SAMPLES, geom.edge)
 	line(bladeCh, pts[1], pts[SAMPLES], phaseColour(phase), 1.5, nil, 0.3, true)
 	-- the frozen action's whole path, and the frozen pose
 	if timeAction then
 		local eye = camera.CFrame
-		local duration = SwingMath.duration(timeAction)
+		local duration = SwingMath.duration(timeAction, weapon)
 		local n = math.clamp(math.floor(duration * 30), 2, 90)
 		for i = 0, n do
-			local p, ph = SwingMath.poseAt(timeAction, duration * i / n)
-			local g = bladePoints(eye * p, BLADE_BASE, BLADE_TIP, 2)
+			local p, ph = SwingMath.poseAt(timeAction, duration * i / n, weapon)
+			local g = bladePoints(eye * p, geom.base, geom.tip, 2, geom.edge)
 			line(bladeCh, g[1], g[2], phaseColour(ph), 1.5, nil, 0.4, false)
 		end
-		local p, ph = SwingMath.poseAt(timeAction, timeT)
-		local f = bladePoints(eye * p, BLADE_BASE, BLADE_TIP, SAMPLES)
+		local p, ph = SwingMath.poseAt(timeAction, timeT, weapon)
+		local f = bladePoints(eye * p, geom.base, geom.tip, SAMPLES, geom.edge)
 		line(bladeCh, f[1], f[SAMPLES], phaseColour(ph), 4, nil, 0, true)
 		for k = 1, SAMPLES do
 			dot(bladeCh, f[k], 0.04, WHITE, nil, 0, true)
@@ -618,7 +627,7 @@ local function onHitSent(seq, target, result)
 	}
 	local e = stepOf(result)
 	if e then
-		local pts = bladePoints(e.cf, e.sweep.base, e.sweep.tip, 2)
+		local pts = bladePoints(e.cf, e.sweep.base, e.sweep.tip, 2, e.sweep.edge)
 		rec.clientBlade = pts
 	end
 	table.insert(records, rec)
@@ -843,17 +852,20 @@ local function drawArcs()
 		end
 		local ground = root.Position - Vector3.new(0, root.Size.Y / 2 + 1.8, 0) -- R6 legs are 2 studs; sit 0.2 above the feet
 		local look = root.CFrame.LookVector
-		disc(arcCh, ground, look, MAX_REACH, MAX_REACH - 0.12, 360, Color3.fromRGB(60, 210, 255), 0.15)
-		disc(arcCh, ground, look, SERVER_REACH, SERVER_REACH - 0.06, 360, Color3.fromRGB(255, 150, 40), 0.45)
+		-- this fighter's weapon's reach, and the server's limit on it
+		local reach = Weapons.geometry(Weapons.of(model)).reach
+		local limit = reach + ((Config.Validation and Config.Validation.RangeTolerance) or 0)
+		disc(arcCh, ground, look, reach, reach - 0.12, 360, Color3.fromRGB(60, 210, 255), 0.15)
+		disc(arcCh, ground, look, limit, limit - 0.06, 360, Color3.fromRGB(255, 150, 40), 0.45)
 		local parrying = isParryAction(model:GetAttribute("BladeAction"))
 		if type(PARRY_FACING) == "number" then
 			-- where the attacker must stand for this defender's parry to count
 			local half = math.deg(math.acos(math.clamp(PARRY_FACING, -1, 1)))
-			disc(arcCh, ground + Vector3.new(0, 0.02, 0), look, MAX_REACH, 0, half * 2, Color3.fromRGB(110, 170, 255), if parrying then 0.45 else 0.8)
+			disc(arcCh, ground + Vector3.new(0, 0.02, 0), look, reach, 0, half * 2, Color3.fromRGB(110, 170, 255), if parrying then 0.45 else 0.8)
 		end
 		if type(PARRY_CONE) == "number" then
 			-- the angle the blade must come from, relative to the view
-			disc(arcCh, ground + Vector3.new(0, 0.04, 0), look, MAX_REACH * 0.6, MAX_REACH * 0.6 - 0.1, PARRY_CONE * 2, Color3.fromRGB(200, 120, 255), if parrying then 0.1 else 0.5)
+			disc(arcCh, ground + Vector3.new(0, 0.04, 0), look, reach * 0.6, reach * 0.6 - 0.1, PARRY_CONE * 2, Color3.fromRGB(200, 120, 255), if parrying then 0.1 else 0.5)
 		end
 	end
 end
@@ -915,12 +927,12 @@ local function fields(tbl, serverNow: number): string
 	return table.concat(out, "  ")
 end
 
-local function phaseText(action, phase, progress): string
+local function phaseText(action, phase, progress, weapon: string?): string
 	if type(phase) ~= "string" then
 		return "-"
 	end
 	progress = if type(progress) == "number" then progress else 0
-	local cfg = type(action) == "string" and Config.Actions[action]
+	local cfg = type(action) == "string" and Weapons.params(weapon).Actions[action]
 	local len = cfg and cfg[string.lower(phase)]
 	if type(len) == "number" then
 		return string.format("%s %d/%d ms (%d%%)", phase, ms(progress * len), ms(len), math.floor(progress * 100))
@@ -953,7 +965,7 @@ local function stateText(serverNow: number): string
 	local lines = {}
 	local swing = localSwing
 	local action = type(swing) == "table" and swing.action or nil
-	table.insert(lines, string.format("LOCAL   %s   %s", tostring(action or "-"), phaseText(action, localPhase, localProgress)))
+	table.insert(lines, string.format("LOCAL   %s   %s   %s", tostring(action or "-"), phaseText(action, localPhase, localProgress, myWeapon()), myWeapon()))
 	table.insert(lines, "swing   " .. (if type(swing) == "table" then fields(swing, serverNow) else "none"))
 	table.insert(lines, "rules   " .. (if type(localRules) == "table" then fields(localRules, serverNow) else "none"))
 	local me = player.Character
@@ -969,15 +981,16 @@ local function stateText(serverNow: number): string
 		local tAction = target:GetAttribute("BladeAction")
 		local tStart = target:GetAttribute("BladeStart")
 		local phase, progress = "Idle", 0
+		local tWeapon = Weapons.of(target)
 		if type(tAction) == "string" and type(tStart) == "number" then
 			local _
-			_, phase, progress = SwingMath.poseAt(tAction, serverNow - tStart)
+			_, phase, progress = SwingMath.poseAt(tAction, serverNow - tStart, tWeapon)
 		end
 		local hum = target:FindFirstChildOfClass("Humanoid")
 		local root = target:FindFirstChild("HumanoidRootPart")
 		local fromRoot = from and from:FindFirstChild("HumanoidRootPart")
 		local dist = if root and fromRoot then (root.Position - fromRoot.Position).Magnitude else nil
-		table.insert(lines, string.format("%-7s %s   %s   %s", label, target.Name, tostring(if tAction == "" then "-" else tAction), phaseText(tAction, phase, progress)))
+		table.insert(lines, string.format("%-7s %s   %s   %s   %s", label, target.Name, tostring(if tAction == "" then "-" else tAction), phaseText(tAction, phase, progress, tWeapon), tWeapon))
 		table.insert(lines, string.format("health  %s   dist %s", if hum then string.format("%d/%d", math.floor(hum.Health + 0.5), math.floor(hum.MaxHealth + 0.5)) else "-", if dist then string.format("%.1f", dist) else "-"))
 		table.insert(lines, "attrs   " .. fields(target:GetAttributes(), serverNow))
 	end
@@ -1285,9 +1298,9 @@ do
 			.. "  "
 			.. swatch(OUTCOME_COLOURS.Rejected, "rejected")
 			.. "\nrings  "
-			.. swatch(Color3.fromRGB(60, 210, 255), string.format("reach %.1f", MAX_REACH))
+			.. swatch(Color3.fromRGB(60, 210, 255), "weapon reach")
 			.. "  "
-			.. swatch(Color3.fromRGB(255, 150, 40), string.format("server limit %.1f", SERVER_REACH))
+			.. swatch(Color3.fromRGB(255, 150, 40), string.format("server limit +%.1f", (Config.Validation and Config.Validation.RangeTolerance) or 0))
 			.. "  "
 			.. swatch(Color3.fromRGB(110, 170, 255), "parry facing")
 			.. (if PARRY_CONE then "  " .. swatch(Color3.fromRGB(200, 120, 255), "parry cone") else ""),
@@ -1315,8 +1328,10 @@ local function rebuildPhaseBar()
 	if not timeAction then
 		return
 	end
-	-- colour runs of the same phase, sampled through the action
-	local duration = SwingMath.duration(timeAction)
+	-- colour runs of the same phase, sampled through the action (timed by the
+	-- local player's weapon, as the frozen viewmodel is)
+	local weapon = myWeapon()
+	local duration = SwingMath.duration(timeAction, weapon)
 	local N = 120
 	local runStart, runPhase = 0, nil
 	local function flush(u: number)
@@ -1332,7 +1347,7 @@ local function rebuildPhaseBar()
 	end
 	for i = 0, N do
 		local u = i / N
-		local _, phase = SwingMath.poseAt(timeAction, math.min(u * duration, duration - 1e-4))
+		local _, phase = SwingMath.poseAt(timeAction, math.min(u * duration, duration - 1e-4), weapon)
 		if phase ~= runPhase then
 			flush(u)
 			runStart, runPhase = u, phase
@@ -1352,17 +1367,18 @@ local function updateTimeUI()
 		timeLabel.Text = "off: pick an action to freeze on"
 		return
 	end
-	local duration = SwingMath.duration(timeAction)
+	local weapon = myWeapon()
+	local duration = SwingMath.duration(timeAction, weapon)
 	local u = if duration > 0 then math.clamp(timeT / duration, 0, 1) else 0
 	sliderFill.Size = UDim2.fromScale(u, 1)
 	sliderKnob.Position = UDim2.fromScale(u, 0.5)
-	local _, phase, progress = SwingMath.poseAt(timeAction, timeT)
+	local _, phase, progress = SwingMath.poseAt(timeAction, timeT, weapon)
 	timeLabel.Text = string.format(
 		"%s  t=%d/%d ms  %s%s",
 		timeAction,
 		ms(timeT),
 		ms(duration),
-		phaseText(timeAction, phase, progress),
+		phaseText(timeAction, phase, progress, weapon),
 		if playSpeed then string.format("  playing x%g", playSpeed) else ""
 	)
 end
@@ -1371,7 +1387,7 @@ local function setFreeze(action: string?, t: number)
 	local changed = action ~= timeAction
 	timeAction = action
 	if action then
-		local duration = SwingMath.duration(action)
+		local duration = SwingMath.duration(action, myWeapon())
 		timeT = math.clamp(t, 0, math.max(duration - 1e-4, 0))
 		Blades:SetAttribute("DebugAction", action)
 		Blades:SetAttribute("DebugTime", timeT)
@@ -1430,7 +1446,7 @@ local function setFromX(x: number)
 		return
 	end
 	local u = math.clamp((x - slider.AbsolutePosition.X) / math.max(slider.AbsoluteSize.X, 1), 0, 1)
-	setFreeze(action, u * SwingMath.duration(action))
+	setFreeze(action, u * SwingMath.duration(action, myWeapon()))
 end
 slider.InputBegan:Connect(function(input)
 	local kind = input.UserInputType
@@ -1702,6 +1718,90 @@ do
 	end
 end
 
+-- Weapon ------------------------------------------------------------------------------
+-- One row for your own character and one per dummy: a button per weapon
+-- (Config.WeaponOrder). The server (BladesDebugServer) sets the Weapon
+-- attribute, which resets that fighter's combat state; the lit button is the
+-- attribute as it replicated back (absent = the default weapon).
+local refreshWeapons
+do
+	heading("WEAPON  (server)")
+	local choices = require(script.Parent:WaitForChild("WeaponView")).choices()
+	local list = make("Frame", { LayoutOrder = nextOrder(), Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, panel)
+	make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+	local rows = {} -- [key] = row; key = "self" or the dummy model
+	local NAME_WIDTH = 72
+	local cellWidth = math.floor((300 - NAME_WIDTH - 4 * #choices) / math.max(#choices, 1))
+
+	local function weaponRow(key, i: number)
+		local row = rows[key]
+		if row then
+			row.frame.LayoutOrder = i
+			return row
+		end
+		local f = make("Frame", { LayoutOrder = i, Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1 }, list)
+		make("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, f)
+		local name = make("TextLabel", {
+			LayoutOrder = 0,
+			Size = UDim2.new(0, NAME_WIDTH, 1, 0),
+			BackgroundTransparency = 1,
+			Font = FONT,
+			TextSize = 12,
+			TextColor3 = THEME.text,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			Text = "",
+		}, f)
+		local buttons = {}
+		for j, choice in choices do
+			local b = button(f, choice, j)
+			b.Size = UDim2.new(0, cellWidth, 1, 0)
+			b.Activated:Connect(function()
+				local target = if key == "self" then player.Character else key
+				if target then
+					dummyCommand("Weapon", target, choice)
+				end
+			end)
+			buttons[choice] = b
+		end
+		row = { frame = f, name = name, buttons = buttons }
+		rows[key] = row
+		return row
+	end
+
+	local function show(row, model: Model?, label: string)
+		row.name.Text = label
+		local current = Weapons.of(model)
+		for choice, b in row.buttons do
+			b.BackgroundColor3 = if choice == current then THEME.itemOn else THEME.item
+		end
+	end
+
+	function refreshWeapons()
+		local keep = { self = true }
+		show(weaponRow("self", 0), player.Character, "you")
+		local dummies = {}
+		for _, model in CollectionService:GetTagged("Combatant") do
+			if model:IsA("Model") and model:GetAttribute("IsDummy") then
+				table.insert(dummies, model)
+			end
+		end
+		table.sort(dummies, function(a, b)
+			return a.Name < b.Name
+		end)
+		for i, model in dummies do
+			keep[model] = true
+			show(weaponRow(model, i), model, model.Name)
+		end
+		for key, row in rows do
+			if not keep[key] then
+				row.frame:Destroy()
+				rows[key] = nil
+			end
+		end
+	end
+end
+
 -- Bot duel and spectator camera are built inside one block so their many
 -- helpers stay off the script's top level (Luau allows 200 locals there);
 -- the rest of the script uses only these four.
@@ -1891,7 +1991,7 @@ do
 			stamina = s,
 			staminaAt = if type(at) == "number" then at else 0,
 			regenAt = if type(regenAt) == "number" then regenAt else 0,
-		}, serverNow, Config)
+		}, serverNow, Weapons.params(model))
 		return if ok and type(now) == "number" then now else s
 	end
 
@@ -1912,7 +2012,7 @@ do
 		local start = model:GetAttribute("BladeStart")
 		local phase = "Idle"
 		if type(action) == "string" and action ~= "" and type(start) == "number" then
-			local _, p = SwingMath.poseAt(action, serverNow - start)
+			local _, p = SwingMath.poseAt(action, serverNow - start, Weapons.of(model))
 			phase = if p == "Idle" then "Idle" else action .. " " .. p
 		end
 		row.label.Text = string.format(
@@ -2411,6 +2511,7 @@ local function setPanel(open: boolean)
 			while panelFrame.Visible do
 				refreshDummies()
 				refreshArmor()
+				refreshWeapons()
 				refreshBots()
 				task.wait(0.25)
 			end
@@ -2462,7 +2563,7 @@ local function step(dt: number)
 	perf.frameSweep = 0
 
 	if playSpeed and timeAction then
-		local duration = SwingMath.duration(timeAction)
+		local duration = SwingMath.duration(timeAction, myWeapon())
 		local t = timeT + dt * playSpeed
 		if t >= duration then
 			t = 0

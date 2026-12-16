@@ -14,6 +14,8 @@
 --     mover's armour (plate clanks and rattles, leather creaks).
 -- Armour is read from the character's Armor attribute at the moment of each
 -- event (Sounds.materialOf), so a set changed at run time is heard at once.
+-- Likewise the Weapon attribute: a fighter's weapon times its whoosh and its
+-- feint check, and tints its whoosh, hits and parries (Sounds.Weapon).
 -- Footsteps: players keep Roblox's default footstep sound as the plain step
 -- and armour layers go on top of it (the licensed library has no clean single
 -- footstep to replace it with); bots and dummies, which get no default step,
@@ -46,8 +48,13 @@ local player = Players.LocalPlayer
 
 local Blades = ReplicatedStorage:WaitForChild("Blades")
 local Config = require(Blades:WaitForChild("Config"))
+local Weapons = require(Blades:WaitForChild("Weapons"))
 local FeedbackRemote = Blades:WaitForChild("Remotes"):WaitForChild("Feedback") :: RemoteEvent
-local Actions: { [string]: any } = Config.Actions :: any
+-- A fighter's actions are timed by its own weapon (the Weapon attribute on
+-- its character), read at the moment of each event.
+local function actionsOf(model: Instance?): { [string]: any }
+	return Weapons.params(model).Actions
+end
 
 -- Sounds ----------------------------------------------------------------------
 -- The cues (asset ids, volumes, pitch and range) are in Sounds.Cues; this
@@ -55,6 +62,10 @@ local Actions: { [string]: any } = Config.Actions :: any
 local Sounds = require(Blades:WaitForChild("Sounds"))
 type Cue = Sounds.Cue
 local CUES: { [string]: Cue } = Sounds.Cues
+-- How a fighter's weapon colours its sounds (Sounds.Weapon).
+local function weaponSounds(model: any): Sounds.WeaponSounds
+	return Sounds.weaponOf(if typeof(model) == "Instance" then Weapons.of(model) else nil)
+end
 
 local WHOOSH_FOR_ACTION: { [string]: string } = {
 	Right = "WhooshStrike",
@@ -1346,13 +1357,20 @@ end
 -- A blade landing on a body: the target's armour (read now) picks the layers
 -- for a stab or a strike (Sounds.Material[...].Hit); a kill adds the heavier
 -- Sounds.Kill layers on top; the body reacts a beat later (React).
+-- The attacker's weapon colours the blow (Sounds.Weapon): pitch and weight,
+-- and an axe's extra chop on a strike.
 local function playHit(attacker: any, target: any, at: Vector3, kill: boolean, near: boolean)
 	local mat = materialSounds(if isModel(target) then target else nil)
 	local stab = isModel(attacker) and attacker:GetAttribute("BladeAction") == "Stab"
 	local layers = mat.Hit[if stab then "Stab" else "Strike"] or mat.Hit.Strike
-	playLayers(layers, at, { volume = if kill then 1.15 else 1, near = near })
+	local w = weaponSounds(attacker)
+	local tint = { volume = (if kill then 1.15 else 1) * w.Hit.volume, pitch = w.Hit.pitch, near = near }
+	playLayers(layers, at, tint)
+	if not stab then
+		playLayers(w.Chop, at, tint)
+	end
 	if kill then
-		playLayers(Sounds.Kill, at, { near = near })
+		playLayers(Sounds.Kill, at, { volume = w.Hit.volume, pitch = w.Hit.pitch, near = near })
 	end
 	local root = rootOf(target)
 	if root then
@@ -1404,13 +1422,16 @@ FeedbackRemote.OnClientEvent:Connect(function(kind, attacker, target, _damage, w
 		dir = camera and camera.CFrame.LookVector or Vector3.zAxis
 	end
 	if kind == "Parried" then
+		-- both weapons ring: the mean of their tints
+		local wa, wd = weaponSounds(attacker).Parry, weaponSounds(target).Parry
+		local pitch, volume = (wa.pitch + wd.pitch) / 2, (wa.volume + wd.volume) / 2
 		if how == "Chamber" then
 			-- head-on: a lower, harder strike and the blades grinding along
-			play("ParryClash", worldPosition, { pitch = 0.86, volume = 1.15, near = near })
-			play("ChamberScrape", worldPosition, { near = near })
+			play("ParryClash", worldPosition, { pitch = 0.86 * pitch, volume = 1.15 * volume, near = near })
+			play("ChamberScrape", worldPosition, { pitch = pitch, volume = volume, near = near })
 		else
-			play("ParryClash", worldPosition, { near = near })
-			play("ParryRing", worldPosition, { near = near })
+			play("ParryClash", worldPosition, { pitch = pitch, volume = volume, near = near })
+			play("ParryRing", worldPosition, { pitch = pitch, volume = volume, near = near })
 		end
 		sparkBurst(worldPosition, -dir)
 	elseif kind == "Hit" then
@@ -1450,8 +1471,9 @@ end
 -- An attack dropped during its windup (to nothing, or into a parry) is a
 -- feint, unless its fighter was just hurt (a flinch cancels the same way).
 local function checkFeint(model: Model, entry: Tracked, prevAction: string, prevStart: number, action: string)
-	local prev = Actions[prevAction]
-	local next_ = Actions[action]
+	local actions = actionsOf(model)
+	local prev = actions[prevAction]
+	local next_ = actions[action]
 	if not prev or prev.kind == "Parry" or (action ~= "" and not (next_ and next_.kind == "Parry")) then
 		return
 	end
@@ -1492,7 +1514,7 @@ local function onSwingStart(model: Model)
 	if prevAction ~= "" and prevAction ~= action then
 		checkFeint(model, entry, prevAction, prevStart, action)
 	end
-	local cfg = Actions[action]
+	local cfg = actionsOf(model)[action]
 	local mine = model == player.Character
 	if cfg and cfg.kind ~= "Parry" and workspace:GetServerTimeNow() - startedAt < cfg.windup * 0.6 then
 		-- a fresh attack (not a stopped one, whose start moves back): the
@@ -1507,9 +1529,11 @@ local function onSwingStart(model: Model)
 	if not cfg or not bank then
 		return
 	end
-	-- the variant and its speed are fixed now, so its peak can be timed
+	-- the variant and its speed are fixed now, so its peak can be timed; the
+	-- weapon's whoosh tint (a heavier weapon: lower, louder) is in both
+	local whoosh = weaponSounds(model).Whoosh
 	local variant = pickVariant(bank)
-	local speed = randomIn(bank.cue.pitch)
+	local speed = randomIn(bank.cue.pitch) * whoosh.pitch
 	local trim = if bank.cue.trim then math.max(variant.onset - 0.01, 0) else 0
 	local peakIn = math.max(variant.peakAt - trim, 0) / speed -- real seconds from play to peak
 	local startAt = startedAt + cfg.windup + WHOOSH_PEAK_AT * cfg.release - peakIn
@@ -1539,6 +1563,7 @@ local function onSwingStart(model: Model)
 			variant = variant,
 			speed = speed,
 			skip = skip,
+			volume = whoosh.volume,
 		})
 	end)
 end

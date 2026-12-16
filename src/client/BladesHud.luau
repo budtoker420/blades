@@ -70,6 +70,7 @@ export type State = {
 	riposteWindow: number?,
 	finisher: string?, -- the named combo our attack in windup would finish (a hint, not a promise)
 	threat: string?, -- the named combo the opponent in front of us is finishing
+	weapon: string?, -- the weapon carried, named small above the right end of the bars
 }
 
 export type Combo = { name: string, sequence: { string } }
@@ -623,6 +624,21 @@ function BladesHud.new(roots: { full: Instance, safe: Instance? }): any
 		Parent = vitals,
 	})
 	self.noticeStroke = self.noticeLabel:FindFirstChildOfClass("UIStroke")
+	-- the weapon carried, small and dim over the right end of the health bar
+	self.weaponLabel = label({
+		Name = "Weapon",
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, 0, 0, -1),
+		Size = UDim2.fromOffset(130, 16),
+		FontFace = SANS,
+		TextSize = 14,
+		TextColor3 = COLOURS.parchmentDim,
+		TextTransparency = 0.25,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		Text = "",
+		Visible = false,
+		Parent = vitals,
+	})
 
 	-- controls panel and the hint that brings it back ------------------------------
 	local rowH, gap, pad, titleH = 20, 3, 9, 20
@@ -836,6 +852,14 @@ end
 -- Short names for the attacks in a combo sequence.
 local ATTACK_SHORT = { Right = "Right", Left = "Left", Overhead = "Over", Under = "Under", Stab = "Stab" }
 BladesHud.AttackShort = ATTACK_SHORT
+
+-- The weapon line over the bars: the weapon's name, "" for none (pure).
+function BladesHud.weaponText(name: string?): string
+	if typeof(name) ~= "string" then
+		return ""
+	end
+	return name
+end
 
 -- The text of a combo's sequence for the panel (pure; exposed for tests).
 function BladesHud.sequenceText(sequence: { string }): string
@@ -1103,6 +1127,11 @@ function BladesHud:update(s: State, dt: number)
 	self.healthTrim.Color = if low then COLOURS.danger else COLOURS.brassDim
 	self.healthTrim.Transparency = if low then 0.1 + 0.5 * beat else 0.1
 	self.healthText.TextColor3 = if low then COLOURS.danger else COLOURS.parchment
+	local weapon = BladesHud.weaponText(s.weapon)
+	if self.weaponLabel.Text ~= weapon then
+		self.weaponLabel.Text = weapon
+	end
+	self.weaponLabel.Visible = weapon ~= "" and alive
 
 	-- stamina: brass refilling, dim while the regen delay holds, red when low,
 	-- ash while disarmed

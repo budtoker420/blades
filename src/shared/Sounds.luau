@@ -444,6 +444,50 @@ Sounds.BotStep = {
 	{ cue = "Footstep", volume = 0.6, pitch = 1.05 },
 } :: { Layer }
 
+-- Weapons ---------------------------------------------------------------------------
+-- How each weapon colours the shared cues, keyed by weapon name (the
+-- character attribute Weapon; absent or not listed = neutral, the
+-- longsword's sound). A heavier weapon swings a lower, slightly louder
+-- whoosh and lands a deeper, harder hit; an axe's strike adds a low chop. A
+-- parry rings with both blades: the clash's pitch is the mean of the two
+-- weapons' Parry pitch. volume / pitch multiply each play's own.
+--   Whoosh  the swing
+--   Hit     the blade landing (every Hit and Kill layer)
+--   Chop    extra layers on a strike hit (not a stab)
+--   Parry   the clash and ring of a parry or chamber
+export type Tint = { volume: number, pitch: number }
+export type WeaponSounds = { Whoosh: Tint, Hit: Tint, Parry: Tint, Chop: { Layer } }
+
+Sounds.Weapon = {
+	Longsword = {},
+	Greatsword = {
+		Whoosh = { volume = 1.12, pitch = 0.9 },
+		Hit = { volume = 1.08, pitch = 0.93 },
+		Parry = { volume = 1.08, pitch = 0.92 },
+	},
+	Battleaxe = {
+		Whoosh = { volume = 1.15, pitch = 0.82 },
+		Hit = { volume = 1.12, pitch = 0.88 },
+		Chop = { { cue = "FleshChop", volume = 0.5, pitch = 0.78 } },
+		Parry = { volume = 1.0, pitch = 0.85 },
+	},
+} :: { [string]: any }
+
+local NEUTRAL = { volume = 1, pitch = 1 }
+
+-- What a weapon's sounds are, every field filled (neutral where not listed).
+function Sounds.weaponOf(name: any): WeaponSounds
+	local def = if typeof(name) == "string" then Sounds.Weapon[name] else nil
+	def = def or {}
+	local function tint(t: any): Tint
+		if type(t) ~= "table" then
+			return NEUTRAL
+		end
+		return { volume = t.volume or 1, pitch = t.pitch or 1 }
+	end
+	return { Whoosh = tint(def.Whoosh), Hit = tint(def.Hit), Parry = tint(def.Parry), Chop = def.Chop or {} }
+end
+
 -- The armour set a character wears, as a Sounds.Material key: its Armor
 -- attribute when that set is listed, else "None".
 function Sounds.materialOf(character: Instance?): string

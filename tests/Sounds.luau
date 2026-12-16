@@ -231,6 +231,40 @@ function Tests.run()
 		end), 1)
 	end)
 
+	-- weapons -----------------------------------------------------------------------
+
+	test("weapon sounds: every field filled, neutral for the default and the unknown", function()
+		for _, name in { "Longsword", "NoSuchWeapon", 42, nil } do
+			local w = S.weaponOf(name)
+			for _, key in { "Whoosh", "Hit", "Parry" } do
+				expect.near(w[key].volume, 1, tostring(name) .. " " .. key .. " volume")
+				expect.near(w[key].pitch, 1, tostring(name) .. " " .. key .. " pitch")
+			end
+			expect.eq(#w.Chop, 0, tostring(name) .. " no extra chop")
+		end
+	end)
+
+	test("weapon sounds: heavier weapons swing and land lower and louder, the axe chops", function()
+		local Config = require(ReplicatedStorage.Blades.Config:Clone())
+		for name in S.Weapon do
+			expect.truthy(Config.Weapons[name], name .. " is a weapon in Config")
+		end
+		for _, name in { "Greatsword", "Battleaxe" } do
+			local w = S.weaponOf(name)
+			for _, key in { "Whoosh", "Hit" } do
+				expect.truthy(w[key].pitch < 1, name .. " " .. key .. " lower")
+				expect.truthy(w[key].volume > 1 and w[key].volume <= 1.3, name .. " " .. key .. " a little louder")
+			end
+			expect.truthy(w.Parry.pitch < 1, name .. " parry rings lower")
+		end
+		local axe = S.weaponOf("Battleaxe")
+		expect.truthy(#axe.Chop > 0, "axe strikes chop")
+		for _, layer in axe.Chop do
+			expect.truthy(S.Cues[layer.cue], "chop cue " .. tostring(layer.cue) .. " exists")
+		end
+		expect.truthy(S.weaponOf("Battleaxe").Whoosh.pitch < S.weaponOf("Greatsword").Whoosh.pitch, "the axe whooshes lowest")
+	end)
+
 	-- envelope ----------------------------------------------------------------------
 
 	test("envelope finds onset and peak of a burst", function()
