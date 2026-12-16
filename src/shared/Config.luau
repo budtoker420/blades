@@ -148,6 +148,18 @@ Config.Movement = {
 	-- to a full one; add Sprint = { Scale, ... } here when it is.
 }
 
+-- Armour sets, worn as the character attribute Armor = "<set name>" (set by
+-- the server only; absent = none). Damage = multiplier of the damage taken
+-- per attack kind, after the zone multiplier; MoveScale = multiplier of walk
+-- speed on top of every Movement rule (CombatRules.moveScale), so the server
+-- and the owning client apply the same slow. Plate stops a cut better than a
+-- thrust (the point finds the gaps); leather costs no speed. Every value
+-- here is a proposal, tuned by feel.
+Config.Armor = {
+	Leather = { Damage = { Strike = 0.85, Stab = 0.90 }, MoveScale = 1.0 },
+	Plate = { Damage = { Strike = 0.55, Stab = 0.70 }, MoveScale = 0.85 },
+}
+
 -- Server-side checks on client-reported hits.
 Config.Validation = {
 	EarlyTolerance = 0.15, -- hit may arrive this long before release opens

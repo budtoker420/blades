@@ -374,11 +374,33 @@ local function stepWalk(dt: number)
 	local move = hum.MoveDirection * Vector3.new(1, 0, 1)
 	local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
 	local forward = if move.Magnitude > 0.1 and look.Magnitude > 1e-3 then look.Unit:Dot(move.Unit) else nil
-	local mult, eased = Rules.moveStep(walkSmooth, fighter, clock(), dt, Config, forward)
+	-- armour (the server's Armor attribute) slows the same on both sides
+	local mult, eased = Rules.moveStep(walkSmooth, fighter, clock(), dt, Config, forward, (character :: Model):GetAttribute("Armor"))
 	walkSmooth = eased
 	local speed = Config.Movement.WalkSpeed * mult
 	if math.abs(hum.WalkSpeed - speed) > 1e-3 then
 		hum.WalkSpeed = speed
+	end
+end
+
+-- Own armour (BladesArmor) is drawn exactly when the limb it is welded to
+-- is: each piece copies its limb's LocalTransparencyModifier, so in first
+-- person the head and torso pieces vanish with the body and never block the
+-- view, whatever hides the body.
+local function stepArmorVisibility()
+	local character = player.Character
+	local folder = character and character:FindFirstChild("Armor")
+	if not character or not folder then
+		return
+	end
+	for _, d in folder:GetDescendants() do
+		if d:IsA("BasePart") then
+			local limbName = d:GetAttribute("ArmorLimb")
+			local limb = if typeof(limbName) == "string" then character:FindFirstChild(limbName) else nil
+			if limb and limb:IsA("BasePart") and d.LocalTransparencyModifier ~= limb.LocalTransparencyModifier then
+				d.LocalTransparencyModifier = limb.LocalTransparencyModifier
+			end
+		end
 	end
 end
 
@@ -474,6 +496,7 @@ RunService:BindToRenderStep("BladesViewmodel", Enum.RenderPriority.Camera.Value 
 
 	local swing, prevT = stepFighter(dt)
 	stepWalk(dt)
+	stepArmorVisibility()
 	local pose, phase, progress = SwingMath.Idle, "Idle", 0
 	if swing then
 		pose, phase, progress = SwingMath.poseAt(swing.action, swing.elapsed)

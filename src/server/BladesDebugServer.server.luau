@@ -4,7 +4,9 @@
 -- DebugRemotes:
 --   Subscribe  client -> server  (on: boolean) receive hit validation reports
 --   Report     server -> client  one table per hit claim the server validated
---   Dummy      client -> server  (command, dummy?, value?) dummy controls
+--   Dummy      client -> server  (command, dummy?, value?) dummy controls;
+--              ("Armor", model, set) puts Config.Armor set `set` ("" = none)
+--              on a dummy or on the sender's own character (BladesArmor)
 --   Bots       RemoteFunction (command, nameA?, nameB?) -> { ok, error?, status? }
 --              Start / Stop / Status of a bot duel, relayed to the bot AI's
 --              ServerScriptService.BladesBotControl
@@ -21,6 +23,7 @@ local Blades = ReplicatedStorage:WaitForChild("Blades")
 local Config = require(Blades:WaitForChild("Config")) :: any
 local SwingMath = require(Blades:WaitForChild("SwingMath")) :: any
 local DebugBus = require(Blades:WaitForChild("DebugBus"))
+local Armor = require(ServerScriptService:WaitForChild("BladesArmor"))
 
 local swordAsset = ReplicatedStorage:WaitForChild("Assets"):WaitForChild("Longsword")
 local BLADE_BASE = swordAsset:GetAttribute("BladeBase") :: number
@@ -217,6 +220,18 @@ end
 
 DummyRemote.OnServerEvent:Connect(function(player, command, dummy, value)
 	if not isAllowed(player) or typeof(command) ~= "string" then
+		return
+	end
+	if command == "Armor" then
+		-- a dummy, or the sender's own character; nothing else
+		if not (isDummy(dummy) or (dummy ~= nil and dummy == player.Character)) then
+			return
+		end
+		if value == "" or value == nil then
+			Armor.unequip(dummy)
+		elseif typeof(value) == "string" and Config.Armor and Config.Armor[value] then
+			Armor.equip(dummy, value)
+		end
 		return
 	end
 	if command == "HealAll" then

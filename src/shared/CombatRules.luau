@@ -723,18 +723,47 @@ function Rules.maxTurn(kind: string, seconds: number, P: any): number
 	return rate * math.max(0, seconds) * P.Validation.TurnFactor + P.Validation.TurnSlackDeg
 end
 
+-- Armour ------------------------------------------------------------------------------
+-- Config.Armor sets. `armor` is the wearer's Armor attribute: a set's name;
+-- nil, "" or a name Config.Armor does not have means no armour.
+
+local function armorSet(armor: any, P: any): any
+	local sets = P.Armor
+	if type(armor) ~= "string" or type(sets) ~= "table" then
+		return nil
+	end
+	return sets[armor]
+end
+
+-- Multiplier of the damage the wearer takes from an attack of `kind`
+-- ("Strike" / "Stab"); 1 without armour or for a kind the set does not list.
+function Rules.armorDamage(armor: any, kind: string, P: any): number
+	local set = armorSet(armor, P)
+	local m = set and set.Damage and set.Damage[kind]
+	return if type(m) == "number" then m else 1
+end
+
+-- Multiplier of the wearer's walk speed (moveScale applies it); 1 without armour.
+function Rules.armorMoveScale(armor: any, P: any): number
+	local set = armorSet(armor, P)
+	local m = set and set.MoveScale
+	return if type(m) == "number" then m else 1
+end
+
 -- Movement ---------------------------------------------------------------------------
 -- Config.Movement multipliers of walk speed. forward = cosine between the
 -- direction moved and the direction faced (1 ahead, 0 sideways, -1 back);
--- nil skips the direction penalty and the lunge.
+-- nil skips the direction penalty and the lunge. armor = the wearer's Armor
+-- attribute; its MoveScale multiplies everything else.
 
 -- Walk speed multiplier and release lunge at `now`. Returns (scale, lunge):
 -- ease toward `scale` (Rules.moveStep does), then multiply by `lunge`, which
 -- is already smooth in time (a half-sine pulse, 1 outside it).
-function Rules.moveScale(s: State, now: number, P: any, forward: number?): (number, number)
+function Rules.moveScale(s: State, now: number, P: any, forward: number?, armor: any?): (number, number)
 	local M = P.Movement
+	local worn = Rules.armorMoveScale(armor, P)
 	if not M then
-		return 1, 1
+		return worn, 1
 	end
 	local scale = 1
 	local cfg = s.action and P.Actions[s.action]
@@ -747,6 +776,7 @@ function Rules.moveScale(s: State, now: number, P: any, forward: number?): (numb
 	if slowed then
 		scale = math.min(scale, s.slowScale)
 	end
+	scale *= worn
 	if not forward or forward ~= forward then
 		return scale, 1
 	end
@@ -781,8 +811,8 @@ end
 
 -- One frame of movement: smooth = last frame's eased scale (start at 1).
 -- Returns (multiplier for this frame's walk speed, new smooth).
-function Rules.moveStep(smooth: number, s: State, now: number, dt: number, P: any, forward: number?): (number, number)
-	local target, lunge = Rules.moveScale(s, now, P, forward)
+function Rules.moveStep(smooth: number, s: State, now: number, dt: number, P: any, forward: number?, armor: any?): (number, number)
+	local target, lunge = Rules.moveScale(s, now, P, forward, armor)
 	local eased = Rules.approach(smooth, target, dt, P)
 	return eased * lunge, eased
 end

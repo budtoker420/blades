@@ -7,6 +7,8 @@
 --   "SeveredLimb"  BasePart   the loose limb; attribute Zone = the limb's name
 --   "BloodStump"   Attachment on the torso at the joint; its Axis points out
 --                  of the wound. Both carry SeveredAt (server time).
+-- Armour (BladesArmor) welded to a limb counts as part of it, like a hat:
+-- it is thrown with the loose copy and hidden and restored with the limb.
 
 local CollectionService = game:GetService("CollectionService")
 local Debris = game:GetService("Debris")
@@ -42,14 +44,15 @@ function Dismember.folder(): Folder
 end
 folder() -- exists from the start, so clients can exclude it
 
--- Everything drawn as part of the limb: the limb, and accessories welded to it.
+-- Everything drawn as part of the limb: the limb, and accessories and
+-- armour pieces (attribute ArmorLimb, see BladesArmor) welded to it.
 local function visuals(target: Model, limb: BasePart): { BasePart }
 	local list = { limb }
 	for _, d in target:GetDescendants() do
 		if d:IsA("BasePart") and d ~= limb then
 			for _, j in d:GetChildren() do
 				if (j:IsA("Weld") or j:IsA("WeldConstraint") or j:IsA("Motor6D")) and (j.Part0 == limb or j.Part1 == limb) then
-					if d.Parent and d.Parent:IsA("Accessory") then
+					if (d.Parent and d.Parent:IsA("Accessory")) or d:GetAttribute("ArmorLimb") ~= nil then
 						table.insert(list, d)
 					end
 					break
@@ -86,6 +89,12 @@ local function setHidden(part: BasePart, hidden: boolean)
 			end
 		end
 	end
+end
+
+-- Hides (or shows again) one part the way a severed limb is hidden; BladesArmor
+-- uses it for a piece put on a limb that is already gone.
+function Dismember.setHidden(part: BasePart, hidden: boolean)
+	setHidden(part, hidden)
 end
 
 -- Puts back every limb `sever` took from this model (dummies, on reset).

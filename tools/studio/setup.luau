@@ -78,11 +78,14 @@ for name, className in { Action = "RemoteEvent", Hit = "RemoteEvent", Feedback =
 	r.Parent = remotes
 end
 
--- Training dummies: which ones fight back (see Config.Dummy).
+-- Training dummies: which ones fight back (see Config.Dummy) and which wear
+-- armour (Config.Armor; the server's BladesArmor dresses them at start).
 local dummies = workspace:FindFirstChild("TrainingGround") and workspace.TrainingGround:FindFirstChild("Dummies")
 if dummies then
 	local roles = {
 		Dummy1 = { AutoDefend = true, FaceTarget = true }, -- parries and chambers
+		Dummy2 = { Armor = "Leather" },
+		Dummy3 = { Armor = "Plate" },
 		Dummy4 = { AutoAttack = true, AutoDefend = true, FaceTarget = true }, -- attacks, feints, morphs, combos
 	}
 	for name, attrs in roles do

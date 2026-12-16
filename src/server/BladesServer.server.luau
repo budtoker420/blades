@@ -26,6 +26,7 @@ local Rules = require(Blades.CombatRules)
 local BotBrain = require(Blades.BotBrain)
 local DebugBus = require(Blades:WaitForChild("DebugBus")) -- no-op hooks unless BladesDebugServer is on
 local Dismember = require(script.Parent:WaitForChild("BladesDismember"))
+local Armor = require(script.Parent:WaitForChild("BladesArmor"))
 local Remotes = Blades:WaitForChild("Remotes")
 local ActionRemote = Remotes.Action :: RemoteEvent
 local HitRemote = Remotes.Hit :: RemoteEvent
@@ -226,6 +227,8 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 	-- the root part overlaps the torso; which one a ray reports is arbitrary
 	local zone = part.Name == "HumanoidRootPart" and "Torso" or part.Name
 	local mult = Config.ZoneMultiplier[zone] or Config.LimbMultiplier
+	-- the target's armour takes its share (Config.Armor), so it can save a life and a limb
+	mult *= Rules.armorDamage(target:GetAttribute("Armor"), cfg.kind, Config)
 	local damage = math.floor(cfg.damage * mult + 0.5)
 	local lethal = damage >= hum.Health
 	if lethal then
@@ -353,7 +356,7 @@ local function stepWalk(model: Model, info: Info, root: BasePart, t: number, dt:
 	local v = root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)
 	local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
 	local forward = if v.Magnitude > 0.5 and look.Magnitude > 1e-3 then look.Unit:Dot(v.Unit) else nil
-	local mult, eased = Rules.moveStep(walkSmooth[model] or 1, info.rules, t, dt, Config, forward)
+	local mult, eased = Rules.moveStep(walkSmooth[model] or 1, info.rules, t, dt, Config, forward, model:GetAttribute("Armor"))
 	walkSmooth[model] = eased
 	local speed = math.floor(Config.Movement.WalkSpeed * mult * 10 + 0.5) / 10
 	if math.abs(hum.WalkSpeed - speed) >= 0.1 then
@@ -392,6 +395,10 @@ Players.PlayerAdded:Connect(onPlayer)
 for _, player in Players:GetPlayers() do
 	onPlayer(player)
 end
+
+-- Armour pieces follow every combatant's Armor attribute (dummies may start
+-- with one; the debug menu equips players and dummies through BladesArmor).
+Armor.start()
 
 -- Dummies -----------------------------------------------------------------------
 local STRIKES = { "Right", "Left", "Overhead", "Under" }
@@ -1119,7 +1126,7 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 	if moveStep then
 		local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
 		local forward = if vel.Magnitude > 0.1 and look.Magnitude > 1e-3 then look.Unit:Dot(vel.Unit) else nil
-		local mult, eased = moveStep(bot.walkSmooth, s, t, stepDt, Config, forward)
+		local mult, eased = moveStep(bot.walkSmooth, s, t, stepDt, Config, forward, model:GetAttribute("Armor"))
 		bot.walkSmooth = eased
 		vel *= eased
 		lunge = if eased > 1e-6 then mult / eased else 1

@@ -1053,6 +1053,106 @@ function Tests.run()
 		expect.near(e, target, "converges", 1e-3)
 	end)
 
+	-- Armour --------------------------------------------------------------------------------------
+	local AR = P.Armor
+
+	-- Both sets exist, with a multiplier per attack kind and a move scale.
+	test("Config.Armor has Leather and Plate with Strike / Stab damage and MoveScale", function()
+		for _, set in { "Leather", "Plate" } do
+			local cfg = AR[set]
+			expect.truthy(cfg, set)
+			for _, kind in { "Strike", "Stab" } do
+				local m = cfg.Damage[kind]
+				expect.truthy(typeof(m) == "number" and m > 0 and m <= 1, set .. " " .. kind .. " in (0, 1]")
+			end
+			expect.truthy(typeof(cfg.MoveScale) == "number" and cfg.MoveScale > 0 and cfg.MoveScale <= 1, set .. " MoveScale in (0, 1]")
+		end
+	end)
+
+	-- The damage multiplier is the set's entry for the attack's kind.
+	test("armorDamage is the set's multiplier for the attack kind", function()
+		for set, cfg in AR do
+			for _, kind in { "Strike", "Stab" } do
+				expect.eq(R.armorDamage(set, kind, P), cfg.Damage[kind], set .. " " .. kind)
+			end
+		end
+	end)
+
+	-- No armour, an empty name, an unknown set or an unlisted kind take full damage.
+	test("no armour, unknown set or unlisted kind: damage x1", function()
+		expect.eq(R.armorDamage(nil, "Strike", P), 1, "nil")
+		expect.eq(R.armorDamage("", "Stab", P), 1, "empty")
+		expect.eq(R.armorDamage("Mithril", "Strike", P), 1, "unknown set")
+		expect.eq(R.armorDamage(42, "Strike", P), 1, "not a string")
+		expect.eq(R.armorDamage("Plate", "Parry", P), 1, "kind the set does not list")
+		local noArmour = table.clone(P)
+		noArmour.Armor = nil
+		expect.eq(R.armorDamage("Plate", "Strike", noArmour), 1, "no Config.Armor")
+		expect.eq(R.armorMoveScale("Plate", noArmour), 1, "no Config.Armor: full speed")
+	end)
+
+	-- Plate is the heavier protection: it resists more than leather against both kinds.
+	test("Plate resists more than Leather for both kinds", function()
+		for _, kind in { "Strike", "Stab" } do
+			expect.truthy(R.armorDamage("Plate", kind, P) < R.armorDamage("Leather", kind, P), kind)
+			expect.truthy(R.armorDamage("Leather", kind, P) < 1, "leather still resists " .. kind)
+		end
+	end)
+
+	-- Plate stops a cut better than a thrust (the point finds the gaps).
+	test("Plate stops strikes better than stabs", function()
+		expect.truthy(R.armorDamage("Plate", "Strike", P) < R.armorDamage("Plate", "Stab", P))
+	end)
+
+	-- Leather costs no speed, in any phase or direction.
+	test("Leather has no move penalty", function()
+		expect.eq(R.armorMoveScale("Leather", P), 1, "MoveScale")
+		local s = fresh()
+		for _, f in { 1, 0, -1 } do
+			expect.near((R.moveScale(s, T0, P, f, "Leather")), (R.moveScale(s, T0, P, f)), "idle, forward " .. f)
+		end
+		local sw = swinging("Right", T0)
+		local t = T0 + A.Right.windup * 0.5
+		expect.near((R.moveScale(sw, t, P, 1, "Leather")), (R.moveScale(sw, t, P, 1)), "windup")
+	end)
+
+	-- Plate slows walking by its MoveScale, idle and on top of every other rule.
+	test("Plate slows by MoveScale on top of phase, slow and direction", function()
+		local k = AR.Plate.MoveScale
+		expect.truthy(k < 1, "plate is slower")
+		expect.eq(R.armorMoveScale("Plate", P), k, "armorMoveScale")
+		local s = fresh()
+		expect.near((R.moveScale(s, T0, P, nil, "Plate")), k, "idle")
+		expect.near((R.moveScale(s, T0, P, -1, "Plate")), k * M.Back, "backpedal")
+		local sw = swinging("Right", T0)
+		local t = T0 + A.Right.windup * 0.5
+		expect.near((R.moveScale(sw, t, P, nil, "Plate")), k * M.Action.Strike.Windup, "windup")
+		local d = fresh()
+		R.onDisarmed(d, T0, P)
+		expect.near((R.moveScale(d, T0 + 0.1, P, nil, "Plate")), k * M.Disarmed.Scale, "disarmed")
+	end)
+
+	-- Armour scales the walk, not the shape of the lunge pulse.
+	test("armour leaves the release lunge pulse alone", function()
+		local s = swinging("Right", T0)
+		local mid = T0 + A.Right.windup + M.Lunge.Time * 0.5
+		local _, bare = R.moveScale(s, mid, P, 1)
+		local _, plate = R.moveScale(s, mid, P, 1, "Plate")
+		expect.near(plate, bare, "same lunge")
+	end)
+
+	-- moveStep passes the armour through: an idle plate wearer eases down to MoveScale.
+	test("moveStep eases a plate wearer to Plate.MoveScale", function()
+		local s = fresh()
+		local e = 1
+		for _ = 1, 240 do
+			_, e = R.moveStep(e, s, T0, 1 / 60, P, nil, "Plate")
+		end
+		expect.near(e, AR.Plate.MoveScale, "converges", 1e-3)
+		local _, bare = R.moveStep(1, s, T0, 1 / 60, P)
+		expect.eq(bare, 1, "no armour stays at full speed")
+	end)
+
 	-- Misc ----------------------------------------------------------------------------------------
 
 	test("delay (hit-stop) shifts the swing later", function()

@@ -25,6 +25,8 @@
 --                 server-minus-client swing start offset.
 --   Time          scrub the viewmodel freeze (Blades DebugAction / DebugTime).
 --   Dummies       auto-attack, repeat one attack, heal (BladesDebugServer).
+--   Armour        None / Leather / Plate on yourself or any dummy
+--                 (BladesDebugServer -> BladesArmor).
 --   Bot duel      pick two dummies and start / stop a duel the server bot AI
 --                 runs (BladesDebugServer relays to BladesBotControl); live
 --                 score, health and stamina. Spectate swaps first person for
@@ -1608,6 +1610,98 @@ local function refreshDummies()
 		else "waiting for BladesDebugServer..."
 end
 
+-- Armour ----------------------------------------------------------------------------
+-- One row for your own character and one per dummy: None / each Config.Armor
+-- set. The server (BladesDebugServer -> BladesArmor) sets the Armor attribute
+-- and the pieces; the lit button is the attribute as it replicated back.
+local refreshArmor
+do
+	heading("ARMOUR  (server)")
+	local choices = { "" } -- "" = none, then every set by name
+	local sets = {}
+	for name in (Config.Armor or {}) do
+		table.insert(sets, name)
+	end
+	table.sort(sets)
+	for _, name in sets do
+		table.insert(choices, name)
+	end
+	local list = make("Frame", { LayoutOrder = nextOrder(), Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, panel)
+	make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+	local rows = {} -- [key] = row; key = "self" or the dummy model
+	local NAME_WIDTH = 72
+	local cellWidth = math.floor((300 - NAME_WIDTH - 4 * #choices) / #choices)
+
+	local function armourRow(key, i: number)
+		local row = rows[key]
+		if row then
+			row.frame.LayoutOrder = i
+			return row
+		end
+		local f = make("Frame", { LayoutOrder = i, Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1 }, list)
+		make("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, f)
+		local name = make("TextLabel", {
+			LayoutOrder = 0,
+			Size = UDim2.new(0, NAME_WIDTH, 1, 0),
+			BackgroundTransparency = 1,
+			Font = FONT,
+			TextSize = 12,
+			TextColor3 = THEME.text,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			Text = "",
+		}, f)
+		local buttons = {}
+		for j, choice in choices do
+			local b = button(f, if choice == "" then "None" else choice, j)
+			b.Size = UDim2.new(0, cellWidth, 1, 0)
+			b.Activated:Connect(function()
+				local target = if key == "self" then player.Character else key
+				if target then
+					dummyCommand("Armor", target, choice)
+				end
+			end)
+			buttons[choice] = b
+		end
+		row = { frame = f, name = name, buttons = buttons }
+		rows[key] = row
+		return row
+	end
+
+	local function show(row, model: Model?, label: string)
+		row.name.Text = label
+		local worn = model and model:GetAttribute("Armor")
+		local current = if type(worn) == "string" then worn else ""
+		for choice, b in row.buttons do
+			b.BackgroundColor3 = if choice == current then THEME.itemOn else THEME.item
+		end
+	end
+
+	function refreshArmor()
+		local keep = { self = true }
+		show(armourRow("self", 0), player.Character, "you")
+		local dummies = {}
+		for _, model in CollectionService:GetTagged("Combatant") do
+			if model:IsA("Model") and model:GetAttribute("IsDummy") then
+				table.insert(dummies, model)
+			end
+		end
+		table.sort(dummies, function(a, b)
+			return a.Name < b.Name
+		end)
+		for i, model in dummies do
+			keep[model] = true
+			show(armourRow(model, i), model, model.Name)
+		end
+		for key, row in rows do
+			if not keep[key] then
+				row.frame:Destroy()
+				rows[key] = nil
+			end
+		end
+	end
+end
+
 -- Bot duel and spectator camera are built inside one block so their many
 -- helpers stay off the script's top level (Luau allows 200 locals there);
 -- the rest of the script uses only these four.
@@ -2289,6 +2383,7 @@ local function setPanel(open: boolean)
 		task.spawn(function()
 			while panelFrame.Visible do
 				refreshDummies()
+				refreshArmor()
 				refreshBots()
 				task.wait(0.25)
 			end
