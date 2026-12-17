@@ -523,7 +523,7 @@ local function tracksFor(weapon: string?): ({ [string]: Track }, any, Stance)
 	end
 	return set, P, STANCES[key]
 end
-local TRACKS = tracksFor(nil)
+tracksFor(nil)
 
 -- The rest pose of a weapon (eye space): where its swings start and end.
 -- SwingMath.Idle is the default weapon's.
@@ -658,6 +658,15 @@ end
 -- Furthest the blade tip can get from the eye, for server range checks.
 function SwingMath.maxReach(bladeTip: number, weapon: string?): number
 	return maxGripOf(weapon) + 0.05 + bladeTip
+end
+
+-- Forgets everything built from Config's timings and stances (tracks, rest
+-- poses, reach), so the next use rebuilds it: after Tuning changed a number
+-- at run time, and in tests.
+function SwingMath.refresh()
+	table.clear(TRACK_SETS)
+	table.clear(STANCES)
+	table.clear(MAX_GRIP)
 end
 
 -- First-person arms ------------------------------------------------------------

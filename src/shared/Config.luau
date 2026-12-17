@@ -525,6 +525,22 @@ Config.Weapon = Config.DefaultWeapon -- the weapon these parameters are for
 
 local forWeapon: { [string]: any } = {}
 
+-- (re)builds P, the parameters of weapon `name`, in place
+local function fill(P: any, name: string)
+	table.clear(P)
+	for key, value in Config.Weapons[name] do
+		local base = (Config :: any)[key]
+		P[key] = if type(value) == "table" and type(base) == "table" then merged(base, value) else value
+	end
+	P.Weapon = name
+	if P.Actions then
+		-- every guard is this weapon's parry in time
+		for guard in Config.Parry.Guards do
+			P.Actions[guard] = table.clone(P.Actions.Parry)
+		end
+	end
+end
+
 -- Parameters for a weapon: this table bent by Config.Weapons[name]. The
 -- default weapon, an unknown name or nil: this table itself. Do not write to
 -- what it returns.
@@ -535,28 +551,45 @@ function Config.forWeapon(name: any): any
 	end
 	local P = forWeapon[name]
 	if not P then
-		P = {}
-		for key, value in def do
-			local base = (Config :: any)[key]
-			P[key] = if type(value) == "table" and type(base) == "table" then merged(base, value) else value
-		end
-		P.Weapon = name
-		if P.Actions then
-			-- every guard is this weapon's parry in time
-			for guard in Config.Parry.Guards do
-				P.Actions[guard] = table.clone(P.Actions.Parry)
-			end
-		end
-		setmetatable(P, { __index = Config })
+		P = setmetatable({}, { __index = Config })
+		fill(P, name)
 		forWeapon[name] = P
 	end
 	return P
 end
 
 -- default-weapon scalars, so P.ArmorPierce / P.Blade / P.Asset read on any P
+local lifted: { [string]: boolean } = {}
 for key, value in Config.Weapons[Config.DefaultWeapon] do
 	if (Config :: any)[key] == nil then
 		(Config :: any)[key] = value
+		lifted[key] = true
+	end
+end
+
+-- Brings everything derived from the numbers above back in line after one of
+-- them was changed at run time (Tuning, for the debug menu): the guards'
+-- copies of Parry, the default weapon's scalars and every weapon's merged
+-- parameters. Each forWeapon table keeps its identity; the tables inside it
+-- are new, so read through it each time and do not hold on to them.
+function Config.rebuild()
+	local parry = Config.Actions.Parry
+	for guard in Config.Parry.Guards do
+		local g = (Config.Actions :: any)[guard]
+		if g then
+			table.clear(g)
+			for key, value in parry :: any do
+				g[key] = value
+			end
+		else
+			(Config.Actions :: any)[guard] = table.clone(parry)
+		end
+	end
+	for key in lifted do
+		(Config :: any)[key] = (Config.Weapons[Config.DefaultWeapon] :: any)[key]
+	end
+	for name, P in forWeapon do
+		fill(P, name)
 	end
 end
 

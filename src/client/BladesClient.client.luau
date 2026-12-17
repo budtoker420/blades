@@ -20,6 +20,14 @@ local Sweep = require(Blades:WaitForChild("Sweep"))
 local Rules = require(Blades:WaitForChild("CombatRules"))
 local Prediction = require(Blades:WaitForChild("Prediction"))
 local DebugBus = require(Blades:WaitForChild("DebugBus")) -- no-op hooks unless BladesDebug is on
+-- Config follows the server's live tuning (the debug menu's Tune tab), so
+-- prediction runs on the numbers the server uses
+task.spawn(function()
+	local tuning = Blades:WaitForChild("Tuning", 10)
+	if tuning and tuning:IsA("ModuleScript") then
+		(require(tuning) :: any).follow()
+	end
+end)
 local Remotes = Blades:WaitForChild("Remotes")
 local ActionRemote = Remotes:WaitForChild("Action") :: RemoteEvent
 local HitRemote = Remotes:WaitForChild("Hit") :: RemoteEvent
