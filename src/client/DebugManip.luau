@@ -1,0 +1,140 @@
+--!nonstrict
+-- The debug menu's drag / accel measure, pure part
+-- (StarterPlayerScripts.DebugManip). A blade is carried by the view: turn
+-- into a swing and it arrives early (an accel), turn away and it arrives
+-- late (a drag). For any fighter, player or bot, this measures both halves
+-- of that for the combat log (BladesDebug feeds it and writes the line):
+--   when   how far into its release the swing made contact, against where a
+--          plain swing's blade arrives (BotBrain.hitEta): the shift in ms,
+--          negative = early. Within Manip.Plain of it the swing is "plain",
+--          before it an ACCEL, after it a DRAG (a thrust has nothing to turn
+--          into: "early" / "late").
+--   turn   how far the fighter turned since the swing began, in degrees
+--          along the way its blade travels (+ = with the blade, - = against
+--          it): the furthest it got (peak) and where it was at contact.
+-- The plain arrival is measured at the bots' fighting distance, so a blow
+-- from much nearer or further shifts a little by itself; the turn says
+-- whether the fighter did it. Tested in tests/DebugManip.luau.
+--   local tracker = Manip.new()
+--   tracker:sample(key, swingId, action, yawDeg, pitchDeg)   every frame of an attack
+--   tracker:turn(key, swingId?) -> { peak, now, yaw, pitch }?  (peak / now nil for a thrust)
+--   Manip.releaseShare(phase, progress, cfg) -> number?       0 = release opens, 1 = it closes
+--   Manip.measure(action, share, release, plainAt, turn?) -> measure
+--   Manip.text(name, measure) -> string
+
+local Manip = {}
+Manip.__index = Manip
+
+Manip.Plain = 0.035 -- seconds either side of the plain arrival that still count as plain
+
+-- which way each strike's blade travels: { yaw, pitch }, +yaw = to the
+-- fighter's left, +pitch = up (BotBrain's own table, which it keeps private)
+Manip.TRAVEL = { Right = { 1, 0 }, Left = { -1, 0 }, Overhead = { 0, -1 }, Under = { 0, 1 } }
+
+function Manip.new()
+	return setmetatable({ swings = setmetatable({}, { __mode = "k" }) }, Manip)
+end
+
+-- One frame of a fighter's attack. key: the fighter (anything; held weakly);
+-- swingId: what tells its swings apart (the server's BladeStart); yawDeg:
+-- its heading, +left; pitchDeg: its look pitch, +up.
+function Manip:sample(key: any, swingId: any, action: string, yawDeg: number, pitchDeg: number)
+	local s = self.swings[key]
+	if not s or s.id ~= swingId or s.action ~= action then
+		s = { id = swingId, action = action, lastYaw = yawDeg, pitch0 = pitchDeg, yaw = 0, pitch = 0, peak = 0, now = 0 }
+		self.swings[key] = s
+		return
+	end
+	-- the heading may pass through +-180
+	s.yaw += (yawDeg - s.lastYaw + 180) % 360 - 180
+	s.lastYaw = yawDeg
+	s.pitch = pitchDeg - s.pitch0
+	local travel = Manip.TRAVEL[action]
+	if travel then
+		s.now = travel[1] * s.yaw + travel[2] * s.pitch
+		if math.abs(s.now) > math.abs(s.peak) then
+			s.peak = s.now
+		end
+	end
+end
+
+-- The turn of the fighter's current swing (of swing swingId, when given).
+function Manip:turn(key: any, swingId: any?)
+	local s = self.swings[key]
+	if not s or (swingId ~= nil and s.id ~= swingId) then
+		return nil
+	end
+	local strike = Manip.TRAVEL[s.action] ~= nil
+	return { peak = if strike then s.peak else nil, now = if strike then s.now else nil, yaw = s.yaw, pitch = s.pitch }
+end
+
+function Manip:forget(key: any)
+	self.swings[key] = nil
+end
+
+-- How far through its release a swing is, from SwingMath.poseAt's phase and
+-- progress: below 0 still in windup, above 1 in recovery; nil when idle.
+-- cfg: the action's timings (P.Actions[action]).
+function Manip.releaseShare(phase: any, progress: any, cfg: any): number?
+	if type(progress) ~= "number" or type(cfg) ~= "table" or not (cfg.release > 0) then
+		return nil
+	end
+	if phase == "Release" then
+		return progress
+	elseif phase == "Windup" then
+		return (progress - 1) * cfg.windup / cfg.release
+	elseif phase == "Recovery" then
+		return 1 + progress * cfg.recovery / cfg.release
+	end
+	return nil
+end
+
+-- share: Manip.releaseShare at contact; release: the release's length, s;
+-- plainAt: seconds into the release a plain swing arrives
+-- (BotBrain.hitEta(action, 0, P)); turn: tracker:turn(...) or nil.
+function Manip.measure(action: string, share: number, release: number, plainAt: number, turn: any?)
+	local shift = share * release - plainAt
+	local strike = Manip.TRAVEL[action] ~= nil
+	local label
+	if math.abs(shift) <= Manip.Plain then
+		label = "plain"
+	elseif shift < 0 then
+		label = if strike then "ACCEL" else "early"
+	else
+		label = if strike then "DRAG" else "late"
+	end
+	return {
+		action = action,
+		label = label,
+		shift = shift, -- seconds; negative = early
+		share = share,
+		plain = if release > 0 then plainAt / release else 0,
+		turn = turn,
+	}
+end
+
+local function deg(v: number): string
+	return string.format("%+d", math.floor(v + 0.5))
+end
+
+-- "SWING     Dummy2 Right  DRAG +112 ms  (76% of release, plain 57%)  turn peak -38 now +4"
+function Manip.text(name: string, m: any): string
+	local text = string.format(
+		"SWING     %s %s  %s %+d ms  (%d%% of release, plain %d%%)",
+		name,
+		m.action,
+		m.label,
+		math.floor(m.shift * 1000 + 0.5),
+		math.floor(m.share * 100 + 0.5),
+		math.floor(m.plain * 100 + 0.5)
+	)
+	local turn = m.turn
+	if turn and turn.peak then
+		text ..= string.format("  turn peak %s now %s", deg(turn.peak), deg(turn.now))
+	elseif turn then
+		text ..= string.format("  turn yaw %s pitch %s", deg(turn.yaw), deg(turn.pitch))
+	end
+	return text
+end
+
+return Manip

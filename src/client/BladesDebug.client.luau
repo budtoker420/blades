@@ -52,7 +52,11 @@
 --             live from Config when shown and on Refresh.
 --   Log       a combat log: every Feedback event, every server hit report and
 --             the local player's swing (start and phase changes), stamped with
---             seconds since the log was started. Record switches it on and
+--             seconds since the log was started, and a SWING line for every
+--             swing that makes contact, anyone's: how early or late it came
+--             against a plain swing (ACCEL / DRAG, in ms) and how far the
+--             fighter had turned with or against the blade (DebugManip).
+--             Record switches it on and
 --             stays on with the panel closed; it hooks nothing while off.
 -- Then a tab per plug-in module (DebugTools, DebugTune) that is there: it
 -- returns { title, build(ctx) -> handle? } and is built the first time its
@@ -107,6 +111,8 @@ local ui = require(script.Parent:WaitForChild("DebugUi"))
 local Draw = require(script.Parent:WaitForChild("DebugDraw"))
 local DebugStats = require(script.Parent:WaitForChild("DebugStats"))
 local DebugLog = require(script.Parent:WaitForChild("DebugLog"))
+local Manip = require(script.Parent:WaitForChild("DebugManip"))
+local BotBrain = require(Blades:WaitForChild("BotBrain")) -- for where a plain swing arrives (hitEta)
 local FeedbackRemote = Blades:WaitForChild("Remotes"):WaitForChild("Feedback")
 local THEME = ui.THEME
 
@@ -227,10 +233,84 @@ local debugRemotes: Instance? = nil
 local refresh -- () installs / removes hooks for what is switched on; defined in Wiring
 
 -- the combat log (Log tab); recording only while `on`
-local logState = { on = false, begun = false, log = DebugLog.new() }
+local logState = {
+	on = false,
+	begun = false,
+	log = DebugLog.new(),
+	manip = Manip.new(), -- every fighter's turn through its current swing (drag / accel measure)
+	contact = nil :: any, -- the local swing as it was when its last hit claim went out
+}
 local function logLine(text: string, mine: boolean, colour: Color3?)
 	local e = logState.log:push(os.clock(), text, mine)
 	e.colour = colour
+end
+
+-- Drag / accel measure (DebugManip), while the log records: every frame each
+-- attacking fighter's heading and pitch are sampled, and when a swing makes
+-- contact (a Hit, Kill or Parried feedback) a SWING line says how early or
+-- late it came against a plain swing and how far the fighter had turned.
+local CONTACT_KINDS = { Hit = true, Kill = true, Parried = true }
+
+local function isAttack(action: any): boolean
+	local cfg = type(action) == "string" and Config.Actions[action]
+	return cfg ~= nil and cfg ~= false and cfg.kind ~= "Parry"
+end
+
+local function sampleManip()
+	local me = player.Character
+	for _, model in CollectionService:GetTagged("Combatant") do
+		local action, start = model:GetAttribute("BladeAction"), model:GetAttribute("BladeStart")
+		if not isAttack(action) or type(start) ~= "number" then
+			continue
+		end
+		-- our own view is the camera (the attributes trail it); anyone else's
+		-- is their root's heading and the LookPitch the server relays
+		local look, pitch
+		if model == me and not spectating then
+			look = camera.CFrame.LookVector
+			pitch = math.deg(math.asin(math.clamp(look.Y, -1, 1)))
+		else
+			local root = model:FindFirstChild("HumanoidRootPart")
+			if not root or not root:IsA("BasePart") then
+				continue
+			end
+			look = root.CFrame.LookVector
+			local p = model:GetAttribute("LookPitch")
+			pitch = if type(p) == "number" then math.deg(p) else 0
+		end
+		logState.manip:sample(model, start, action, math.deg(math.atan2(-look.X, -look.Z)), pitch)
+	end
+end
+
+-- the SWING line for `attacker`, whose swing just made contact
+local function logManip(kind: string, attacker: any, target: any)
+	-- (a fighter "hitting" itself is the Tools tab forcing a state on it)
+	if not CONTACT_KINDS[kind] or typeof(attacker) ~= "Instance" or not attacker:IsA("Model") or attacker == target then
+		return
+	end
+	local me = player.Character
+	local mine = me ~= nil and attacker == me
+	local action, start = attacker:GetAttribute("BladeAction"), attacker:GetAttribute("BladeStart")
+	local elapsed = if type(start) == "number" then workspace:GetServerTimeNow() - start else nil
+	-- our own contact is the moment the claim went out, not when the server's
+	-- answer came back
+	local c = logState.contact
+	if mine and c and os.clock() - c.at < 1 then
+		action, elapsed = c.action, c.elapsed
+	end
+	if not isAttack(action) or not elapsed then
+		return
+	end
+	local weapon = Weapons.of(attacker)
+	local P = Weapons.params(attacker)
+	local cfg = P.Actions[action]
+	local _, phase, progress = SwingMath.poseAt(action, elapsed, weapon)
+	local share = Manip.releaseShare(phase, progress, cfg)
+	if not share then
+		return
+	end
+	local m = Manip.measure(action, share, cfg.release, BotBrain.hitEta(action, 0, P), logState.manip:turn(attacker))
+	logLine(Manip.text(if mine then "You" else attacker.Name, m), mine, if m.label == "plain" then THEME.dim else YELLOW)
 end
 
 -- DebugBus handlers ---------------------------------------------------------------
@@ -540,6 +620,10 @@ do
 		local part = result and result.Instance
 		if logState.on then
 			logLine(string.format("CLAIM     #%s > %s %s", tostring(seq), DebugLog.describe(target), if part then part.Name else "-"), true, YELLOW)
+			local sw = localSwing
+			if type(sw) == "table" and type(sw.action) == "string" and type(sw.elapsed) == "number" then
+				logState.contact = { at = os.clock(), action = sw.action, elapsed = sw.elapsed }
+			end
 		end
 		if on.hurt then
 			flashPart(part)
@@ -613,6 +697,7 @@ do
 		if logState.on then
 			local text, mine = DebugLog.feedback(me, kind, a, b, c, d, ...)
 			logLine(text, mine, outcomeColour(kind))
+			logManip(kind, a, b)
 		end
 		local aboutMe = typeof(a) ~= "Instance" or (me ~= nil and a == me)
 		if aboutMe then
@@ -2732,6 +2817,9 @@ local function step(dt: number)
 		setFreeze(timeAction, t)
 	end
 
+	if logState.on then
+		sampleManip()
+	end
 	for _, ch in Draw.channels do
 		ch:beginFrame()
 	end
@@ -2821,7 +2909,7 @@ function refresh()
 	perfLabel.Visible = on.perf == true
 	Draw.tidy()
 
-	local wantLoop = next(on) ~= nil or (playSpeed ~= nil and timeAction ~= nil)
+	local wantLoop = next(on) ~= nil or logState.on or (playSpeed ~= nil and timeAction ~= nil)
 	if wantLoop and not wired.bound then
 		RunService:BindToRenderStep("BladesDebug", Enum.RenderPriority.Camera.Value + 3, step) -- after BladesDebugCamera
 		wired.bound = true

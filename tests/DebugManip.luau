@@ -1,0 +1,173 @@
+--!nonstrict
+-- Tests for the debug menu's drag / accel measure
+-- (StarterPlayerScripts.DebugManip). Runs in Edit mode on a fresh clone:
+--   local T = require(game.ServerStorage.BladesTests.DebugManip:Clone())
+--   local res = T.run()   -- { passed, failed, report }
+-- The plain arrival and the timings come from BotBrain and Config, as the
+-- debug menu takes them.
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local StarterPlayer = game:GetService("StarterPlayer")
+
+local Tests = {}
+
+local function load()
+	local m = StarterPlayer.StarterPlayerScripts:FindFirstChild("DebugManip")
+	assert(m and m:IsA("ModuleScript"), "missing StarterPlayerScripts.DebugManip")
+	local blades = ReplicatedStorage:WaitForChild("Blades")
+	return require(m:Clone()), require(blades.Config), require(blades.BotBrain)
+end
+
+local expect = {}
+function expect.eq(a, b, what)
+	if a ~= b then
+		error(string.format("%sexpected %s, got %s", what and (what .. ": ") or "", tostring(b), tostring(a)), 2)
+	end
+end
+function expect.near(a, b, what, tol)
+	tol = tol or 1e-6
+	if typeof(a) ~= "number" or math.abs(a - b) > tol then
+		error(string.format("%sexpected %s (+-%g), got %s", what and (what .. ": ") or "", tostring(b), tol, tostring(a)), 2)
+	end
+end
+local function has(text, part, what)
+	if type(text) ~= "string" or not string.find(text, part, 1, true) then
+		error(string.format("%s: %q not in %q", what or "text", part, tostring(text)), 2)
+	end
+end
+
+function Tests.run()
+	local M, P, BotBrain = load()
+	local passed, failed, lines = 0, 0, {}
+	local function test(name, fn)
+		local ok, err = pcall(fn)
+		if ok then
+			passed += 1
+			table.insert(lines, "[ ok ] " .. name)
+		else
+			failed += 1
+			table.insert(lines, "[FAIL] " .. name .. " | " .. tostring(err))
+		end
+	end
+
+	local function plainAt(action)
+		return BotBrain.hitEta(action, 0, P)
+	end
+
+	test("a swing that arrives where a plain one does is plain", function()
+		local cfg = P.Actions.Right
+		local m = M.measure("Right", plainAt("Right") / cfg.release, cfg.release, plainAt("Right"), nil)
+		expect.eq(m.label, "plain", "label")
+		expect.near(m.shift, 0, "shift")
+		expect.near(m.plain, BotBrain.HitShare.Right, "the plain share is BotBrain's")
+		local edge = M.measure("Right", (plainAt("Right") + M.Plain - 0.001) / cfg.release, cfg.release, plainAt("Right"), nil)
+		expect.eq(edge.label, "plain", "just inside the band")
+	end)
+
+	test("earlier is an accel, later a drag, by the shift in seconds", function()
+		local cfg = P.Actions.Overhead
+		local at = plainAt("Overhead")
+		local early = M.measure("Overhead", (at - 0.08) / cfg.release, cfg.release, at, nil)
+		expect.eq(early.label, "ACCEL", "early")
+		expect.near(early.shift, -0.08, "early shift")
+		local late = M.measure("Overhead", (at + 0.12) / cfg.release, cfg.release, at, nil)
+		expect.eq(late.label, "DRAG", "late")
+		expect.near(late.shift, 0.12, "late shift")
+	end)
+
+	test("a thrust is early or late, never an accel or a drag", function()
+		local cfg = P.Actions.Stab
+		local at = plainAt("Stab")
+		expect.eq(M.measure("Stab", (at - 0.06) / cfg.release, cfg.release, at, nil).label, "early", "early")
+		expect.eq(M.measure("Stab", (at + 0.06) / cfg.release, cfg.release, at, nil).label, "late", "late")
+		expect.eq(M.measure("Stab", at / cfg.release, cfg.release, at, nil).label, "plain", "plain")
+	end)
+
+	test("releaseShare runs from windup through recovery", function()
+		local cfg = { windup = 0.5, release = 0.4, recovery = 0.6 }
+		expect.near(M.releaseShare("Release", 0.25, cfg), 0.25, "in release")
+		expect.near(M.releaseShare("Windup", 1, cfg), 0, "release about to open")
+		expect.near(M.releaseShare("Windup", 0.8, cfg), -0.25, "0.1 s before it opens")
+		expect.near(M.releaseShare("Recovery", 0, cfg), 1, "release just closed")
+		expect.near(M.releaseShare("Recovery", 0.5, cfg), 1.75, "0.3 s after it closed")
+		expect.eq(M.releaseShare("Idle", 0, cfg), nil, "idle")
+		expect.eq(M.releaseShare("Release", nil, cfg), nil, "no progress")
+	end)
+
+	test("the turn is counted along the blade's travel", function()
+		local t = M.new()
+		local who = {}
+		-- a Right strike's blade travels to the fighter's left (+yaw)
+		t:sample(who, 1, "Right", 10, 0)
+		t:sample(who, 1, "Right", 25, 0)
+		expect.near(t:turn(who).now, 15, "turned with the blade")
+		t:sample(who, 1, "Right", -20, 0)
+		local turn = t:turn(who)
+		expect.near(turn.now, -30, "now against it")
+		expect.near(turn.peak, -30, "the furthest it got")
+		t:sample(who, 1, "Right", 12, 0)
+		turn = t:turn(who)
+		expect.near(turn.now, 2, "came back through")
+		expect.near(turn.peak, -30, "the peak is kept")
+		-- a Left strike's travels the other way
+		local other = {}
+		t:sample(other, 1, "Left", 0, 0)
+		t:sample(other, 1, "Left", 20, 0)
+		expect.near(t:turn(other).now, -20, "left turn is against a Left strike")
+	end)
+
+	test("pitch carries an Overhead and an Under", function()
+		local t = M.new()
+		local a, b = {}, {}
+		t:sample(a, 1, "Overhead", 0, 5)
+		t:sample(a, 1, "Overhead", 30, -15) -- looks down 20: with the blade; the yaw does not count
+		expect.near(t:turn(a).now, 20, "overhead")
+		t:sample(b, 1, "Under", 0, 0)
+		t:sample(b, 1, "Under", 0, -10)
+		expect.near(t:turn(b).now, -10, "under")
+	end)
+
+	test("a heading through +-180 is one small turn", function()
+		local t = M.new()
+		local who = {}
+		t:sample(who, 1, "Right", 175, 0)
+		t:sample(who, 1, "Right", -175, 0)
+		expect.near(t:turn(who).now, 10, "ten degrees left")
+	end)
+
+	test("a new swing starts from nothing; a thrust gives yaw and pitch", function()
+		local t = M.new()
+		local who = {}
+		t:sample(who, 1, "Right", 0, 0)
+		t:sample(who, 1, "Right", 40, 0)
+		t:sample(who, 2, "Left", 40, 0)
+		expect.near(t:turn(who).peak, 0, "the old swing's turn is gone")
+		expect.eq(t:turn(who, 1), nil, "asked for the old swing")
+		expect.eq(t:turn({}), nil, "an unknown fighter")
+		t:sample(who, 3, "Stab", 0, 0)
+		t:sample(who, 3, "Stab", 6, -4)
+		local turn = t:turn(who, 3)
+		expect.eq(turn.peak, nil, "no travel")
+		expect.near(turn.yaw, 6, "yaw")
+		expect.near(turn.pitch, -4, "pitch")
+		t:forget(who)
+		expect.eq(t:turn(who), nil, "forgotten")
+	end)
+
+	test("the log line says who, what, how much and the turn", function()
+		local cfg = P.Actions.Right
+		local at = plainAt("Right")
+		local m = M.measure("Right", (at + 0.112) / cfg.release, cfg.release, at, { peak = -38.2, now = 4.4, yaw = 4.4, pitch = 0 })
+		local text = M.text("Dummy2", m)
+		has(text, "SWING     Dummy2 Right  DRAG +112 ms", "head")
+		has(text, "plain 57%", "the plain share")
+		has(text, "turn peak -38 now +4", "turn")
+		local stab = M.measure("Stab", 0.3, P.Actions.Stab.release, plainAt("Stab"), { yaw = 6, pitch = -4 })
+		has(M.text("You", stab), "turn yaw +6 pitch -4", "a thrust's turn")
+		has(M.text("You", M.measure("Left", 0.2, 0.42, at, nil)), "ACCEL -", "no turn known")
+	end)
+
+	return { passed = passed, failed = failed, report = table.concat(lines, "\n") }
+end
+
+return Tests
