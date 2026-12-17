@@ -300,6 +300,7 @@ local function applyHit(attacker: Model, target: Model, part: BasePart, player: 
 	-- an empowered combo finisher (Config.Combos) hits harder
 	mult *= Rules.finisherDamage(s, info.P)
 	local damage = math.floor(cfg.damage * mult + 0.5)
+	damage = DebugBus.hitDamage(attacker, target, damage) or damage -- god mode (debug menu); nil in play
 	local lethal = damage >= hum.Health
 	if lethal then
 		-- a killing cut takes the limb it landed on (before death breaks the rig)
@@ -772,7 +773,8 @@ type Duel = {
 	levelB: string?, -- the same for side b, when it is a bot
 }
 
-local DUEL_PAUSE = Config.Ragdoll.DuelPause -- seconds from a kill to the next round (the loser lies down for it)
+-- Config.Ragdoll.DuelPause: seconds from a kill to the next round (the loser
+-- lies down for it); read where it is used, as the debug tuner may change it
 local duel: Duel? = nil
 -- the team battle (see "Team battle" below)
 local battle: Battle? = nil
@@ -1227,7 +1229,7 @@ duelNote = function(attacker: Model, target: Model, kind: string, flag: boolean)
 		setScore(BotBrain.scoreText(d.a.Name, d.scoreA, d.scoreB, d.b.Name))
 		table.insert(d.rounds, t - d.roundStart)
 		d.phase = "Pause"
-		d.resumeAt = t + DUEL_PAUSE
+		d.resumeAt = t + Config.Ragdoll.DuelPause
 		if ab then
 			ab.plans = {}
 		end
@@ -1699,7 +1701,7 @@ local function duelThink(model: Model, info: Info, root: BasePart, t: number, dt
 		end
 		if d.phase == "Fight" and not alive(d.b) then
 			d.phase = "Pause"
-			d.resumeAt = t + DUEL_PAUSE
+			d.resumeAt = t + Config.Ragdoll.DuelPause
 			bot.plans = {}
 		end
 	end
@@ -2440,6 +2442,7 @@ RunService.Heartbeat:Connect(function(dt)
 		local info = infoOf(model)
 		local s = info.rules
 		Rules.tick(s, t, info.P)
+		DebugBus.fighterTick(model, s, t, info.P) -- debug menu cheats and forced states; a no-op in play
 		local root = model:FindFirstChild("HumanoidRootPart") :: BasePart?
 		if model:GetAttribute("IsDummy") then
 			if root then

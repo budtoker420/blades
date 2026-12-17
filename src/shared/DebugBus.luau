@@ -12,6 +12,19 @@
 --   serverHit(player, seq, target, partName)        a Hit claim arrives
 --   serverReject(player, reason)                    a claim is rejected
 --   dummyAction(dummy) -> string?                   forces a dummy's next attack
+--   hitDamage(attacker, target, damage) -> number?  a blow's damage, before it
+--                                                   is dealt; a number replaces
+--                                                   it (god mode: 0), nil keeps it
+--   fighterTick(model, rules, t, P)                 every Heartbeat, for each
+--                                                   standing fighter, after its
+--                                                   Rules.tick and before it is
+--                                                   published; may change the
+--                                                   rules state in place
+--                                                   (infinite stamina, forced
+--                                                   states)
+-- BladesDebugServer installs hitDamage only while some fighter has god mode
+-- and fighterTick only while some fighter has infinite stamina or a forced
+-- state waiting.
 
 type Hook = (...any) -> ...any
 
@@ -27,6 +40,8 @@ local DebugBus: { [string]: Hook } = {
 	serverHit = noop,
 	serverReject = noop,
 	dummyAction = noop,
+	hitDamage = noop,
+	fighterTick = noop,
 }
 
 return DebugBus
