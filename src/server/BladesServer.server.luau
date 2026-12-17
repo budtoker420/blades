@@ -25,6 +25,7 @@ local Sweep = require(Blades.Sweep)
 local Weapons = require(Blades.Weapons)
 local Rules = require(Blades.CombatRules)
 local BotBrain = require(Blades.BotBrain)
+local ManipControl = require(Blades:WaitForChild("ManipControl"))
 local BattleTactics = require(Blades.BattleTactics)
 local DebugBus = require(Blades:WaitForChild("DebugBus")) -- no-op hooks unless BladesDebugServer is on
 local Dismember = require(script.Parent:WaitForChild("BladesDismember"))
@@ -91,6 +92,7 @@ type Bot = {
 	guardUntil: number, -- when its last guard's window closed (or will)
 	manip: string?, -- "Accel" / "Drag": how it is turning its current attack `manipSeq`
 	manipSeq: number,
+	manipState: ManipControl.State, -- where its drag is (holding or sweeping back)
 	pitch: number, -- its look pitch (LookPitch attribute), eased; only manipulation moves it
 	sentPitch: number,
 	rangeNow: number, -- eased fighting distance...
@@ -994,6 +996,7 @@ local function newBot(model: Model, info: Info, opp: Model, spot: CFrame, level:
 		guardUntil = 0,
 		manip = nil,
 		manipSeq = -1,
+		manipState = ManipControl.new(),
 		pitch = 0,
 		sentPitch = 0,
 		event = nil,
@@ -1537,7 +1540,7 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 	-- Rolled once for each new attack, wherever it came from: its own opening,
 	-- a riposte, a punish or the next swing of a chain; not one it means to feint
 	if s.action and s.seq ~= bot.manipSeq and not s.stopped then
-		bot.manip, bot.manipSeq = nil, s.seq
+		bot.manip, bot.manipSeq, bot.manipState = nil, s.seq, ManipControl.new()
 		local feinting = false
 		for _, plan in bot.plans do
 			if plan.seq == s.seq and plan.input == "Feint" then
@@ -1554,15 +1557,30 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 	end
 	local turnYaw, turnPitch = 0, 0
 	if bot.manip and s.action and s.seq == bot.manipSeq and not s.stopped then
-		local phase, el = Rules.phaseOf(s, t, P)
-		local cfg = P.Actions[s.action]
-		local progress = if phase == "Windup"
-			then el / cfg.windup
-			elseif phase == "Release" then (el - cfg.windup) / cfg.release
-			else 0
-		-- the level's own turn if it has one, as far as lands from this distance
-		local turn = BotBrain.manipTurnFor(traits.manipTurn or D.ManipTurn, dist - BotBrain.extraMeasure(info.geom), bot.manip)
-		turnYaw, turnPitch = BotBrain.manipOffset(bot.manip, s.action, phase, progress, turn)
+		-- as far as still lands from where it stands, played forward each frame
+		-- (ManipControl), up to the level's own turn
+		local turn = traits.manipTurn or D.ManipTurn
+		local caps = P.TurnCap[P.Actions[s.action].kind]
+		local swingCap = caps and caps.Release
+		local bearing = BotBrain.yawToward(root.Position, oRoot.Position)
+		local off = (yawOf(root.CFrame) - bearing + math.pi) % (2 * math.pi) - math.pi
+		turnYaw, turnPitch = ManipControl.step(bot.manipState, {
+			kind = bot.manip,
+			action = s.action :: string,
+			weapon = info.weapon,
+			cfg = P.Actions[s.action],
+			el = t - s.start,
+			yaw = math.deg(off),
+			pitch = math.deg(bot.pitch),
+			distance = dist,
+			rise = oRoot.Position.Y - root.Position.Y,
+			turn = turn,
+			rate = {
+				Yaw = BotBrain.turnRate(traits.turnRate, swingCap),
+				Pitch = if swingCap then swingCap.Y else 240,
+			},
+			margin = D.ManipMargin,
+		})
 	else
 		bot.manip = nil
 	end
@@ -1622,8 +1640,13 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		opp = oRoot.Position,
 		center = center,
 		radius = radius,
+		-- (an accel or a drag steps in further, to where the arc gives its turn the most time)
 		range = extra + if swinging
-			then math.min(bot.rangeNow, traits.range - 0.3)
+			then BotBrain.manipRange(
+				if s.seq == bot.manipSeq then bot.manip else nil,
+				math.min(bot.rangeNow, traits.range - 0.3),
+				BotBrain.extraMeasure(info.geom)
+			)
 			elseif bot.regen
 			then math.max(BotBrain.SafeRange, oinfo.geom.reach + 2) -- out of their reach, whatever they carry
 			elseif t < bot.pressUntil then measure - 0.5

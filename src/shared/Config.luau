@@ -282,21 +282,16 @@ Config.Dummy = {
 	-- baited); a bot without a level has Dummy.Mind. ParryFloor (optional):
 	-- the least share of Parry any personality gets (1: all parry at the cap;
 	-- without it a personality keeps its own share, 0.76 to 1). ManipTurn
-	-- (optional): the level's own Dummy.ManipTurn; with Near = { Yaw, Pitch }
-	-- its drags turn that far from BotBrain.NearRange inward, easing to Yaw /
-	-- Pitch at the far end of the fighting range (BotBrain.manipTurnFor).
-	-- Measured (tests, "a level's own turn"): a sideways drag of 90 degrees
-	-- lands 0.125 to 0.14 s late from 4 studs or nearer, where 40 gives 0.05;
-	-- from the far end anything past 40 (16 up or down) turns the blade by
-	-- and misses. An accel gains nothing past 40: the turn cap bounds it.
+	-- (optional): the level's own Dummy.ManipTurn, the furthest its accels
+	-- and drags turn (ManipControl turns them only as far as still lands).
 	Levels = {
 		Easy = { Reaction = 1.4, Timing = 1.5, Tempo = 1.4, Tricks = 0.6, Parry = 0.6, Riposte = 0.4, GuardRead = 0.6, Punish = 0, Adapt = 0, Dodge = 0, Mind = 0.15, Manip = 0, ManipRead = 0.1 },
 		Normal = { Reaction = 1, Timing = 1, Tempo = 1, Tricks = 1, Parry = 0.85, GuardRead = 0.85, Punish = 0.35, Adapt = 0.3, Dodge = 0.1, Mind = 0.5, Manip = 0.2, ManipRead = 0.35 },
-		Hard = { Reaction = 0.75, Timing = 0.6, Tempo = 0.75, Tricks = 1.3, Parry = 0.93, Riposte = 0.85, GuardRead = 0.95, Punish = 0.75, Adapt = 0.7, Dodge = 0.3, Mind = 0.8, Manip = 0.45, ManipRead = 0.65 },
-		Brutal = { Reaction = 0.55, Timing = 0.35, Tempo = 0.55, Tricks = 1.5, Parry = 0.98, Riposte = 0.97, GuardRead = 0.99, Punish = 0.95, Adapt = 1, Dodge = 0.5, Mind = 1, Manip = 0.7, ManipRead = 0.9 },
+		Hard = { Reaction = 0.75, Timing = 0.6, Tempo = 0.75, Tricks = 1.3, Parry = 0.93, Riposte = 0.85, GuardRead = 0.95, Punish = 0.75, Adapt = 0.7, Dodge = 0.3, Mind = 0.8, Manip = 0.45, ManipRead = 0.65, ManipTurn = { Yaw = 60, Pitch = 30 } },
+		Brutal = { Reaction = 0.55, Timing = 0.35, Tempo = 0.55, Tricks = 1.5, Parry = 0.98, Riposte = 0.97, GuardRead = 0.99, Punish = 0.95, Adapt = 1, Dodge = 0.5, Mind = 1, Manip = 0.7, ManipRead = 0.9, ManipTurn = { Yaw = 75, Pitch = 45 } },
 		-- as near perfect as the rules let a bot be: every chance just short of
 		-- certain (values above 1 do nothing more), every personality parrying
-		-- at the cap, and drags turned as far as still lands from where it stands
+		-- at the cap, and accels and drags turned as far as a player turns them
 		Master = {
 			Reaction = 0.2,
 			Timing = 0.1,
@@ -312,7 +307,7 @@ Config.Dummy = {
 			Mind = 1,
 			Manip = 0.95,
 			ManipRead = 0.99,
-			ManipTurn = { Yaw = 40, Pitch = 16, Near = { Yaw = 90, Pitch = 40 } },
+			ManipTurn = { Yaw = 90, Pitch = 60 },
 		},
 	},
 	LevelOrder = { "Easy", "Normal", "Hard", "Brutal", "Master" },
@@ -321,11 +316,13 @@ Config.Dummy = {
 	-- Swing manipulation: turning into a swing makes its blade arrive early
 	-- (an accel), turning away makes it late (a drag). Manip: chance a bot
 	-- does one or the other with an attack (a level's Manip, else this).
-	-- ManipTurn: how far it turns, degrees (it obeys the turn caps like
-	-- anyone; measured, it shifts a sideways strike about 0.05 s either way,
-	-- an Overhead or Under up to 0.016 s sooner or 0.01 to 0.065 s later, and
-	-- every turn still connects from the far end of its range: more misses
-	-- from there). ManipRead: chance a
+	-- ManipTurn: the furthest it turns, degrees; it turns at the turn cap
+	-- like anyone, and only as far as the blade still lands, ManipMargin
+	-- studs further off than the opponent stands (ManipControl plays the
+	-- rest of the swing forward each frame). Measured (tests/ManipControl),
+	-- a longsword from 4 studs: 40 / 16 drags a sideways strike about 0.07 s,
+	-- 90 / 60 about 0.17 s and an Overhead 0.13 s, and accels a sideways
+	-- strike 0.1 s, about what a player gets. ManipRead: chance a
 	-- bot times its parry on the swing as it really comes; otherwise it
 	-- parries by habit, early or late, and an accel or a drag that goes the
 	-- other way gets through.
@@ -334,6 +331,7 @@ Config.Dummy = {
 	-- (Pitch 20 went 16 with the tighter TurnCap: at 134 deg/s a battleaxe
 	-- Under dragged 20 degrees could not come back in time from range)
 	ManipTurn = { Yaw = 40, Pitch = 16 },
+	ManipMargin = 0.25,
 	TurnRate = 120, -- degrees per second when FaceTarget is on
 	SightRange = 14,
 }

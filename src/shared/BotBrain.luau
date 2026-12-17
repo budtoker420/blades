@@ -81,7 +81,7 @@ export type Traits = {
 	manip: number?, -- chance to accel or drag an attack; else Dummy.Manip
 	manipRead: number?, -- chance to time a parry on the swing as it really comes; else Dummy.ManipRead
 	parryFloor: number?, -- least share of parryCap it parries at, whatever its personality or mood
-	manipTurn: any?, -- its own Dummy.ManipTurn ({ Yaw, Pitch, Near? }); else Dummy.ManipTurn
+	manipTurn: any?, -- its own Dummy.ManipTurn ({ Yaw, Pitch }, the furthest it turns); else Dummy.ManipTurn
 }
 
 -- What a bot has learned in this duel: per attack, how often it threw it and
@@ -1289,58 +1289,33 @@ function BotBrain.chooseManip(mind: Mind, traits: Traits, rng: Rng, action: stri
 	return kind
 end
 
--- Where a manipulating bot wants to be turned, relative to facing its
--- opponent, in degrees (yaw, pitch), at `progress` (0 to 1) through `phase`
--- of its attack. turn = Config.Dummy.ManipTurn. An accel turns with the
--- blade through the release; up or down only half as far, as looking into
--- an Overhead or Under tips its arc and costs reach. A drag turns against
--- the blade from the second half of the windup and holds it for the first
--- 60% of the release, then comes back through, which is what finally brings
--- the blade across. Measured (tests, "a bot's accel and drag"): both still
--- land from anywhere in its fighting range, every weapon and strike; held
--- any longer, or turned further, a drag from the far end of it misses.
-BotBrain.DragBack = 0.6 -- share of the release a drag is held for
-BotBrain.AccelPitch = 0.5 -- share of turn.Pitch an accel turns
-function BotBrain.manipOffset(kind: string?, action: string?, phase: string, progress: number, turn: any): (number, number)
-	local travel = action and TRAVEL[action]
-	if not kind or not travel or not turn then
-		return 0, 0
-	end
-	local amount, pitch = 0, 1
-	if kind == "Accel" then
-		amount = if phase == "Release" then 1 else 0
-		pitch = BotBrain.AccelPitch
-	elseif kind == "Drag" then
-		if (phase == "Windup" and progress > 0.5) or (phase == "Release" and progress < BotBrain.DragBack) then
-			amount = -1
-		end
-	end
-	return travel[1] * amount * turn.Yaw, travel[2] * amount * pitch * turn.Pitch
-end
-
--- How far a bot turns an accel or a drag from where it stands. turn: a
--- ManipTurn ({ Yaw, Pitch }, degrees); with turn.Near = { Yaw, Pitch } a
--- drag turns that far at NearRange or nearer and eases to Yaw / Pitch at
--- FarRange, where a blade turned further is carried past and misses. base:
--- the root-to-root distance less the weapon's extraMeasure. An accel keeps
--- the plain Yaw (the turn cap bounds what it gains, and further only leaves
--- the bot facing away); up or down it eases as a drag does.
-BotBrain.NearRange = 4.0
-function BotBrain.manipTurnFor(turn: any, base: number?, kind: string?): any
-	local near = turn and turn.Near
-	if not near or not base then
-		return turn
-	end
-	local u = math.clamp((base - BotBrain.NearRange) / (BotBrain.FarRange - BotBrain.NearRange), 0, 1)
-	return {
-		Yaw = if kind == "Accel" then turn.Yaw else lerp(near.Yaw, turn.Yaw, u),
-		Pitch = lerp(near.Pitch, turn.Pitch, u),
-	}
-end
+-- How a manipulating bot turns (as far as still lands, played forward each
+-- frame) is ManipControl's; how far at most is its level's ManipTurn.
+-- NearRange: where it steps in to while it does (manipRange).
+BotBrain.NearRange = 3.6
 
 -- Idle gap before the next attack, around the bot's tempo.
 function BotBrain.attackGap(traits: Traits, rng: Rng): number
 	return traits.tempo * lerp(0.5, 1.5, rng:NextNumber())
+end
+
+-- The range a bot holds while its own accel or drag is on its way: a step
+-- in to NearRange, as a player's footwork does, for the arc gives a turn
+-- more time the nearer it lands. range: what it holds for a plain swing;
+-- extra: the weapon's extraMeasure. Held RangeSlack nearer, as steer stops
+-- that far short of a range it closes on (tests, "footwork": in by the
+-- release, and held there through it). Measured with Master's turn
+-- (ManipControl, margin 0.25): a longsword's sideways drag lands 0.176 s
+-- late from 3.6, 0.166 from 4.0 and 0.096 from 4.45, its accel 0.11 /
+-- 0.1 / 0.073 s sooner, an Under drag 0.125 / 0.071 / 0.038; from 3.2 a
+-- battleaxe Overhead drag misses, so it steps no nearer than NearRange, nor
+-- out from a nearer range. A plain swing keeps its own small step: the
+-- longer one is the tell a human reads, the same as a player's.
+function BotBrain.manipRange(kind: string?, range: number, extra: number): number
+	if kind ~= "Accel" and kind ~= "Drag" then
+		return range
+	end
+	return math.min(range, BotBrain.NearRange - BotBrain.RangeSlack + extra)
 end
 
 -- "Dummy2 3 : 1 Dummy3"

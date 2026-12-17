@@ -1868,41 +1868,6 @@ function Tests.run()
 		expect.eq(plain, "Accel", "without a level, Dummy.Manip decides")
 	end)
 
-	-- Which way to turn: with the blade for an accel, against it for a drag.
-	-- A Right strike's blade travels to the fighter's left (+yaw); an Overhead
-	-- comes down (-pitch); an Under rises (+pitch). An accel turns up or down
-	-- only AccelPitch of the way; a drag is held for DragBack of the release.
-	test("manipOffset turns with the blade for an accel and against it for a drag", function()
-		expect.truthy(B.AccelPitch > 0 and B.AccelPitch <= 1, "an accel looks up or down, at most the whole turn")
-		expect.truthy(B.DragBack > 0.3 and B.DragBack < 1, "a drag comes back within the release")
-		local turn = { Yaw = 40, Pitch = 28 }
-		local function at(kind, action, phase, progress)
-			local y, p = B.manipOffset(kind, action, phase, progress, turn)
-			return y, p
-		end
-		local y, p = at("Accel", "Right", "Release", 0.3)
-		expect.eq(y, 40, "accel Right: left")
-		expect.eq(p, 0, "no pitch")
-		expect.eq((at("Accel", "Left", "Release", 0.3)), -40, "accel Left: right")
-		y, p = at("Accel", "Overhead", "Release", 0.3)
-		expect.eq(y, 0, "overhead: no yaw")
-		expect.near(p, -28 * B.AccelPitch, "accel Overhead: look down")
-		expect.near(select(2, at("Accel", "Under", "Release", 0.3)), 28 * B.AccelPitch, "accel Under: look up")
-		expect.eq((at("Accel", "Right", "Windup", 0.9)), 0, "an accel does not show in the windup")
-		expect.eq((at("Accel", "Right", "Recovery", 0.1)), 0, "nor after the release")
-		expect.eq((at("Drag", "Right", "Windup", 0.4)), 0, "a drag starts in the second half of the windup")
-		expect.eq((at("Drag", "Right", "Windup", 0.6)), -40, "drag Right: turned right, away from the blade's travel")
-		expect.eq((at("Drag", "Right", "Release", B.DragBack - 0.01)), -40, "held into the release")
-		expect.eq((at("Drag", "Right", "Release", B.DragBack + 0.01)), 0, "then back through, which brings the blade across")
-		expect.eq(select(2, at("Drag", "Overhead", "Release", 0.2)), 28, "drag Overhead: look up")
-		for _, action in { "Stab", "ParryLeft", "Nope" } do
-			y, p = at("Accel", action, "Release", 0.3)
-			expect.truthy(y == 0 and p == 0, action .. " is not turned")
-		end
-		y, p = at(nil, "Right", "Release", 0.3)
-		expect.truthy(y == 0 and p == 0, "no manipulation, no turn")
-	end)
-
 	-- Swing geometry: when a blade really arrives ----------------------------------------------
 	-- A blade's pose is fixed to its fighter's view (SwingMath, eye space), so
 	-- when it reaches a target depends on how the fighter turns as it swings.
@@ -2015,45 +1980,6 @@ function Tests.run()
 		end
 		return soonest, latest
 	end
-	-- A bot's accel or drag as BladesServer turns it, 60 frames a second:
-	-- yaw by turnStep at its turn rate under the cap, pitch eased at the
-	-- cap's pitch rate and published (LookPitch) once it has moved 0.02 rad.
-	local function botTurned(action, weapon, d, kind, turnRate, turn)
-		local PW = P.forWeapon(weapon)
-		local cfg = PW.Actions[action]
-		local s = R.new(0, PW)
-		expect.eq(R.input(s, action, 0, 1, PW).kind, "Start", "attack starts")
-		local frame = 1 / 60
-		local yaw, pitch, sent = 0, 0, 0
-		local yaws, pitches = {}, {}
-		local last = math.ceil((cfg.windup + cfg.release) / frame)
-		for k = 0, last do
-			local t = k * frame
-			local phase, el = R.phaseOf(s, t, PW)
-			local progress = if phase == "Windup"
-				then el / cfg.windup
-				elseif phase == "Release" then (el - cfg.windup) / cfg.release
-				else 0
-			local ty, tp = B.manipOffset(kind, action, phase, progress, turn or P.Dummy.ManipTurn)
-			local cap = R.turnCap(s, t, PW)
-			yaw = B.turnStep(yaw, math.rad(ty), B.turnRate(turnRate, cap), frame)
-			local most = math.rad(if cap then cap.Y else 240) * frame
-			pitch += math.clamp(math.rad(tp) - pitch, -most, most)
-			if math.abs(pitch - sent) > 0.02 or (pitch == 0 and sent ~= 0) then
-				sent = pitch
-			end
-			yaws[k], pitches[k] = yaw, sent
-		end
-		local function frameOf(t)
-			return math.min(math.floor(t / frame), last)
-		end
-		return contact(action, weapon, d, function(t)
-			return yaws[frameOf(t)]
-		end, function(t)
-			return pitches[frameOf(t)]
-		end)
-	end
-
 	-- A weapon's measure: the blade-length rule the personalities' ranges were
 	-- tuned with (0.85 studs per stud of blade past 2.9415), capped so the far
 	-- end of the range stays inside the weapon's reach. The three two-handed
@@ -2095,90 +2021,82 @@ function Tests.run()
 		end
 	end)
 
-	-- A bot's own accel and drag (manipOffset, ManipTurn, at the capped rate)
-	-- land from anywhere it fights, close in to the far end of its range, with
-	-- every weapon and strike and the slowest and fastest turn a personality
-	-- has. A drag that turned the blade past and never brought it back would
-	-- be a miss. A sideways accel lands at least 0.03 s sooner than a plain
-	-- swing and a drag 0.04 s later (measured: 0.034 to 0.054, 0.044 to
-	-- 0.066); up or down the blade's arc gives less (an accel 0 to 0.016 s,
-	-- a drag 0.011 to 0.065), but never the wrong way.
-	test("a bot's accel and drag still connect at its fighting range, sooner and later", function()
+	-- manipRange: an accel or a drag steps in to NearRange (held RangeSlack
+	-- nearer, plus the weapon's measure); a plain swing, a stab or a parry
+	-- keeps its own range, and nothing steps out from a nearer one.
+	test("manipRange: an accel or a drag steps in to NearRange, never out", function()
+		for _, extra in { 0, 0.4 } do
+			local hold = B.NearRange - B.RangeSlack + extra
+			expect.eq(B.manipRange(nil, 4.6 + extra, extra), 4.6 + extra, "a plain swing keeps its range")
+			expect.eq(B.manipRange("Feint", 4.6 + extra, extra), 4.6 + extra, "anything else too")
+			expect.near(B.manipRange("Accel", 4.6 + extra, extra), hold, "an accel steps in")
+			expect.near(B.manipRange("Drag", B.FarRange + extra, extra), hold, "a drag steps in")
+			expect.eq(B.manipRange("Drag", B.NearRange - 0.5 + extra, extra), B.NearRange - 0.5 + extra, "never out from nearer")
+		end
+	end)
+
+	-- The footwork as BladesServer moves a swinging bot (steer, the movement
+	-- rules' phase speeds and lunge, the eased walk; 60 frames a second, the
+	-- opponent standing): from the far end of the fighting range a bot's
+	-- accel or drag is in near NearRange by the release and holds there
+	-- through it, wherever its blade lands; a plain swing takes only its own
+	-- 0.3-stud step. Measured: at most 3.83 at the release (the shorter the
+	-- windup, the further out), 3.52 to 3.64 from 0.1 s in; a plain swing 4.8.
+	test("footwork: a manipulating bot steps in to NearRange as it swings", function()
+		-- base (root to root less the measure) every frame of the swing
+		local function walked(action, weapon, kind, start)
+			local PW = P.forWeapon(weapon)
+			local M = PW.Movement or P.Movement
+			local cfg = PW.Actions[action]
+			local extra = measureOf(weapon)
+			local s = R.new(0, PW)
+			R.input(s, action, 0, 1, PW)
+			local pos, opp = Vector3.new(0, 0, start + extra), Vector3.zero
+			local vel, smooth = Vector3.zero, 1
+			local frame = 1 / 60
+			local bases = {}
+			for k = 0, math.ceil((cfg.windup + cfg.release) / frame) do
+				local t = k * frame
+				local range = B.manipRange(kind, start - 0.3 + extra, extra) -- a plain swing's own step: 0.3
+				local v = B.steer({ pos = pos, opp = opp, center = Vector3.zero, radius = 100, range = range, speed = M.WalkSpeed, circle = 0 })
+				local forward = if v.Magnitude > 0.1 then (opp - pos).Unit:Dot(v.Unit) else nil
+				local mult, eased = R.moveStep(smooth, s, t, frame, PW, forward, nil)
+				smooth = eased
+				local cap = M.WalkSpeed * eased
+				if v.Magnitude > cap then
+					v = if cap > 1e-6 then v.Unit * cap else Vector3.zero
+				end
+				vel = B.accelerate(vel, v, frame, B.MoveAccelTime)
+				pos = B.stepPosition(pos, vel * (if eased > 1e-6 then mult / eased else 1), frame, Vector3.zero, 100, { opp }, B.MinSeparation)
+				bases[k] = (opp - pos).Magnitude - extra
+			end
+			return function(t)
+				return bases[math.min(math.floor(t / frame + 0.5), #bases)]
+			end
+		end
 		for _, weapon in P.WeaponOrder do
+			local PW = P.forWeapon(weapon)
 			for _, action in STRIKES do
-				local sideways = action == "Right" or action == "Left"
-				for _, base in { 3.2, 4.0, 4.45, 4.9 } do
-					local d = base + measureOf(weapon)
-					local plain = contact(action, weapon, d)
-					for _, rate in { 220, 340 } do
-						local what = string.format("%s %s at %.2f turning %d", weapon, action, base, rate)
-						local accel = botTurned(action, weapon, d, "Accel", rate)
-						local drag = botTurned(action, weapon, d, "Drag", rate)
-						expect.truthy(accel and accel <= plain - (if sideways then 0.03 else 0), what .. ": the accel lands, sooner")
-						expect.truthy(drag and drag >= plain + (if sideways then 0.04 else 0.005), what .. ": the drag lands, later")
+				local cfg = PW.Actions[action]
+				local what = string.format("%s %s", weapon, action)
+				local plainAt = walked(action, weapon, nil, B.FarRange)
+				local touch = contact(action, weapon, plainAt(cfg.windup) + measureOf(weapon))
+				expect.truthy(touch, what .. ": a plain swing lands")
+				local plainBase = plainAt(cfg.windup + touch)
+				expect.truthy(plainBase >= B.FarRange - 0.3 - 0.05, string.format("%s: a plain swing keeps its own step (%.2f)", what, plainBase))
+				for _, kind in { "Accel", "Drag" } do
+					local at = walked(action, weapon, kind, B.FarRange)
+					expect.truthy(at(cfg.windup) <= B.NearRange + 0.25, string.format("%s %s: in by the release (%.2f)", what, kind, at(cfg.windup)))
+					local lo, hi = math.huge, -math.huge
+					for t = cfg.windup + 0.1, cfg.windup + cfg.release, 1 / 60 do
+						lo, hi = math.min(lo, at(t)), math.max(hi, at(t))
 					end
+					expect.truthy(lo >= B.NearRange - 0.1 and hi <= B.NearRange + 0.1, string.format("%s %s: at NearRange through the release (%.2f to %.2f)", what, kind, lo, hi))
+					-- and nearer than a plain swing would be wherever its blade lands
+					expect.truthy(hi <= plainBase - 0.4, what .. " " .. kind .. ": nearer than a plain swing")
 				end
 			end
 		end
-	end)
-
-	-- manipTurnFor: the turn a ManipTurn gives at a distance.
-	test("manipTurnFor: a plain turn as it is, a Near one further the nearer it stands", function()
-		local plain = { Yaw = 40, Pitch = 16 }
-		expect.eq(B.manipTurnFor(plain, 4.2, "Drag"), plain, "no Near: the turn itself")
-		local turn = { Yaw = 40, Pitch = 16, Near = { Yaw = 90, Pitch = 40 } }
-		expect.eq(B.manipTurnFor(turn, nil, "Drag"), turn, "no distance: the turn itself")
-		local near, far = B.manipTurnFor(turn, B.NearRange, "Drag"), B.manipTurnFor(turn, B.FarRange, "Drag")
-		expect.near(near.Yaw, 90, "near yaw")
-		expect.near(near.Pitch, 40, "near pitch")
-		expect.near(far.Yaw, 40, "far yaw")
-		expect.near(far.Pitch, 16, "far pitch")
-		expect.near(B.manipTurnFor(turn, 2, "Drag").Yaw, 90, "nearer still: no further")
-		expect.near(B.manipTurnFor(turn, 9, "Drag").Yaw, 40, "further still: no less")
-		local mid = B.manipTurnFor(turn, (B.NearRange + B.FarRange) / 2, "Drag")
-		expect.near(mid.Yaw, 65, "half way")
-		expect.near(mid.Pitch, 28, "half way, pitch")
-		local accel = B.manipTurnFor(turn, B.NearRange, "Accel")
-		expect.near(accel.Yaw, 40, "an accel keeps the plain yaw")
-		expect.near(accel.Pitch, 40, "and eases its pitch like a drag")
-		expect.truthy(B.NearRange < B.FarRange, "near is nearer")
-	end)
-
-	-- A level with its own ManipTurn (Master): its accel and drag, turned as
-	-- far as manipTurnFor gives at each distance, still land from anywhere it
-	-- fights, with every weapon and strike. Its sideways drag from NearRange
-	-- or nearer comes at least 0.1 s late (measured: 0.125 to 0.144), more
-	-- than twice the plain turn's; never sooner than the plain turn's anywhere.
-	test("a level's own turn: the furthest drag that still lands, from every distance", function()
-		local found = false
-		for _, name in P.Dummy.LevelOrder do
-			local own = P.Dummy.Levels[name].ManipTurn
-			if not own then
-				continue
-			end
-			found = true
-			expect.eq(B.skilled(B.personality(1), P.Dummy.Levels[name]).manipTurn, own, name .. " turn on the traits")
-			for _, weapon in P.WeaponOrder do
-				for _, action in STRIKES do
-					local sideways = action == "Right" or action == "Left"
-					for _, base in { 3.2, 3.6, 4.0, 4.15, 4.3, 4.45, 4.6, 4.75, 4.9 } do
-						local d = base + measureOf(weapon)
-						local plain = contact(action, weapon, d)
-						for _, rate in { 220, 340 } do
-							local what = string.format("%s %s %s at %.2f turning %d", name, weapon, action, base, rate)
-							local accel = botTurned(action, weapon, d, "Accel", rate, B.manipTurnFor(own, base, "Accel"))
-							local drag = botTurned(action, weapon, d, "Drag", rate, B.manipTurnFor(own, base, "Drag"))
-							expect.truthy(accel and accel <= plain, what .. ": the accel lands, no later")
-							expect.truthy(drag and drag >= plain + 0.005, what .. ": the drag lands, later")
-							if sideways and base <= B.NearRange then
-								expect.truthy(drag >= plain + 0.1, what .. ": a near drag is a long one")
-							end
-						end
-					end
-				end
-			end
-		end
-		expect.truthy(found, "some level has its own turn")
 	end)
 
 	-- Why guarding by habit loses to manipulation: an unread early guard is
