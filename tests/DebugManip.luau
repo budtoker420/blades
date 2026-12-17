@@ -30,6 +30,11 @@ function expect.near(a, b, what, tol)
 		error(string.format("%sexpected %s (+-%g), got %s", what and (what .. ": ") or "", tostring(b), tol, tostring(a)), 2)
 	end
 end
+function expect.truthy(v, what)
+	if not v then
+		error(what or "expected a truthy value", 2)
+	end
+end
 local function has(text, part, what)
 	if type(text) ~= "string" or not string.find(text, part, 1, true) then
 		error(string.format("%s: %q not in %q", what or "text", part, tostring(text)), 2)
@@ -190,6 +195,64 @@ function Tests.run()
 		local stab = M.measure("Stab", 0.3, P.Actions.Stab.release, plainAt("Stab"), { yaw = 6, pitch = -4 })
 		has(M.text("You", stab), "turn yaw +6 pitch -4", "a thrust's turn")
 		has(M.text("You", M.measure("Left", 0.2, 0.42, at, nil)), "ACCEL -", "no turn known")
+	end)
+
+	-- Where a plain blade first reaches the target, from how far apart the two
+	-- stand: a thrust reaches a near target early in its release and a far one
+	-- late; a strike's share stays near BotBrain's constant across the bots'
+	-- fighting distance (4.0 to 4.9 studs plus the weapon's measure), as the
+	-- "hitEta" test of tests/BotBrain.luau measures it (within 0.02 s).
+	local Weapons = require(ReplicatedStorage.Blades.Weapons)
+	local function measureOf(weapon)
+		return BotBrain.extraMeasure(Weapons.geometry(weapon))
+	end
+
+	test("plainShare: a near thrust arrives sooner than a far one", function()
+		for _, weapon in P.WeaponOrder do
+			local m = measureOf(weapon)
+			local near = M.plainShare("Stab", weapon, 3.5 + m)
+			local mid = M.plainShare("Stab", weapon, 4.45 + m)
+			local far = M.plainShare("Stab", weapon, 4.9 + m)
+			expect.truthy(near and mid and far, weapon .. ": a thrust reaches across the bots' range")
+			expect.truthy(near < mid and mid < far, string.format("%s: near %.3f < mid %.3f < far %.3f", weapon, near, mid, far))
+			expect.truthy(near >= 0 and far <= 1, weapon .. ": inside the release")
+		end
+	end)
+
+	test("plainShare: a strike's share stays near BotBrain's across the bots' range", function()
+		for _, weapon in P.WeaponOrder do
+			local PW = P.forWeapon(weapon)
+			for _, action in { "Right", "Left", "Overhead", "Under" } do
+				local tol = 0.02 / PW.Actions[action].release + 0.001
+				for _, base in { 4.0, 4.45, 4.9 } do
+					local share = M.plainShare(action, weapon, base + measureOf(weapon))
+					expect.near(share, BotBrain.HitShare[action], string.format("%s %s at %.2f", weapon, action, base), tol)
+				end
+			end
+		end
+	end)
+
+	test("plainShare: nothing to tell out of reach or for an unknown action", function()
+		expect.eq(M.plainShare("Stab", nil, 40), nil, "far out of reach")
+		expect.eq(M.plainShare("Right", nil, 40), nil, "a strike far out of reach")
+		expect.eq(M.plainShare("Nothing", nil, 4), nil, "an unknown action")
+		expect.eq(M.plainShare("Stab", nil, 0 / 0), nil, "no distance")
+		-- a target standing well above or below is harder to reach
+		local level = M.plainShare("Stab", nil, 4.4)
+		expect.truthy(level, "level")
+		expect.eq(M.plainShare("Stab", nil, 4.4, 12), nil, "high above: out of reach")
+	end)
+
+	test("the log line gives the distance-aware plain share", function()
+		local cfg = P.Actions.Stab
+		local near = M.plainShare("Stab", nil, 3.5)
+		local far = M.plainShare("Stab", nil, 4.9)
+		local share = (near + far) / 2
+		local early = M.measure("Stab", share, cfg.release, far * cfg.release, nil)
+		local late = M.measure("Stab", share, cfg.release, near * cfg.release, nil)
+		expect.truthy(early.shift < 0 and late.shift > 0, "the same contact is early from far, late from near")
+		has(M.text("You", early), string.format("plain %d%%", math.floor(far * 100 + 0.5)), "far share")
+		has(M.text("You", late), string.format("plain %d%%", math.floor(near * 100 + 0.5)), "near share")
 	end)
 
 	return { passed = passed, failed = failed, report = table.concat(lines, "\n") }

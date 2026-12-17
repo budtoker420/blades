@@ -282,6 +282,25 @@ local function sampleManip()
 	end
 end
 
+-- How far apart two fighters stand: root to root on the flat, and how far
+-- the target's root is above the attacker's; nil without both roots.
+local function separation(attacker: any, target: any): (number?, number?)
+	local function rootOf(who: any): BasePart?
+		if typeof(who) ~= "Instance" then
+			return nil
+		end
+		local model = if who:IsA("Model") then who else who:FindFirstAncestorOfClass("Model")
+		local root = model and model:FindFirstChild("HumanoidRootPart")
+		return if root and root:IsA("BasePart") then root else nil
+	end
+	local a, b = rootOf(attacker), rootOf(target)
+	if not a or not b or a == b then
+		return nil, nil
+	end
+	local d = b.Position - a.Position
+	return Vector3.new(d.X, 0, d.Z).Magnitude, d.Y
+end
+
 -- the SWING line for `attacker`, whose swing just made contact
 local function logManip(kind: string, attacker: any, target: any)
 	-- (a fighter "hitting" itself is the Tools tab forcing a state on it)
@@ -303,8 +322,12 @@ local function logManip(kind: string, attacker: any, target: any)
 	-- our own contact is the moment the claim went out, not when the server's
 	-- answer came back
 	local c = logState.contact
+	local distance, rise = separation(attacker, target)
 	if mine and c and os.clock() - c.at < 1 then
 		action, elapsed = c.action, c.elapsed
+		if c.distance then
+			distance, rise = c.distance, c.rise
+		end
 	end
 	if not isAttack(action) or not elapsed then
 		return
@@ -317,7 +340,11 @@ local function logManip(kind: string, attacker: any, target: any)
 	if not share then
 		return
 	end
-	local m = Manip.measure(action, share, cfg.release, BotBrain.hitEta(action, 0, P), swing and swing.turn)
+	-- where a plain blade first reaches the target from where they stood at
+	-- contact; the bots' fighting-distance share when that cannot be told
+	local plainShare = if distance then Manip.plainShare(action, weapon, distance, rise) else nil
+	local plainAt = if plainShare then plainShare * cfg.release else BotBrain.hitEta(action, 0, P)
+	local m = Manip.measure(action, share, cfg.release, plainAt, swing and swing.turn)
 	logLine(Manip.text(if mine then "You" else attacker.Name, m), mine, if m.label == "plain" then THEME.dim else YELLOW)
 end
 
@@ -630,7 +657,8 @@ do
 			logLine(string.format("CLAIM     #%s > %s %s", tostring(seq), DebugLog.describe(target), if part then part.Name else "-"), true, YELLOW)
 			local sw = localSwing
 			if type(sw) == "table" and type(sw.action) == "string" and type(sw.elapsed) == "number" then
-				logState.contact = { at = os.clock(), action = sw.action, elapsed = sw.elapsed }
+				local distance, rise = separation(player.Character, target)
+				logState.contact = { at = os.clock(), action = sw.action, elapsed = sw.elapsed, distance = distance, rise = rise }
 			end
 		end
 		if on.hurt then
