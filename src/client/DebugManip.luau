@@ -15,8 +15,13 @@
 -- The plain arrival is measured at the bots' fighting distance, so a blow
 -- from much nearer or further shifts a little by itself; the turn says
 -- whether the fighter did it. Tested in tests/DebugManip.luau.
+-- A parried swing is cut short by the server: its start is rewritten so that
+-- it stands at the end of its release. That reads as a new swing of the same
+-- action, born the moment the old one made contact, so the tracker keeps the
+-- swing before and tracker:contact() hands that one back (Manip.Rewrite).
 --   local tracker = Manip.new()
---   tracker:sample(key, swingId, action, yawDeg, pitchDeg)   every frame of an attack
+--   tracker:sample(key, swingId, action, yawDeg, pitchDeg, now)   every frame of an attack
+--   tracker:contact(key, now) -> { id, action, turn }?   the swing that just made contact
 --   tracker:turn(key, swingId?) -> { peak, now, yaw, pitch }?  (peak / now nil for a thrust)
 --   Manip.releaseShare(phase, progress, cfg) -> number?       0 = release opens, 1 = it closes
 --   Manip.measure(action, share, release, plainAt, turn?) -> measure
@@ -26,6 +31,7 @@ local Manip = {}
 Manip.__index = Manip
 
 Manip.Plain = 0.035 -- seconds either side of the plain arrival that still count as plain
+Manip.Rewrite = 0.3 -- seconds: a "new" swing of the same action this young at contact is the old one, stopped
 
 -- which way each strike's blade travels: { yaw, pitch }, +yaw = to the
 -- fighter's left, +pitch = up (BotBrain's own table, which it keeps private)
@@ -37,14 +43,20 @@ end
 
 -- One frame of a fighter's attack. key: the fighter (anything; held weakly);
 -- swingId: what tells its swings apart (the server's BladeStart); yawDeg:
--- its heading, +left; pitchDeg: its look pitch, +up.
-function Manip:sample(key: any, swingId: any, action: string, yawDeg: number, pitchDeg: number)
+-- its heading, +left; pitchDeg: its look pitch, +up; now: a clock, seconds.
+function Manip:sample(key: any, swingId: any, action: string, yawDeg: number, pitchDeg: number, now: number?)
+	local at = now or 0
 	local s = self.swings[key]
 	if not s or s.id ~= swingId or s.action ~= action then
-		s = { id = swingId, action = action, lastYaw = yawDeg, pitch0 = pitchDeg, yaw = 0, pitch = 0, peak = 0, now = 0 }
+		local before = s
+		if before then
+			before.before = nil -- one swing back is enough
+		end
+		s = { id = swingId, action = action, born = at, last = at, before = before, lastYaw = yawDeg, pitch0 = pitchDeg, yaw = 0, pitch = 0, peak = 0, now = 0 }
 		self.swings[key] = s
 		return
 	end
+	s.last = at
 	-- the heading may pass through +-180
 	s.yaw += (yawDeg - s.lastYaw + 180) % 360 - 180
 	s.lastYaw = yawDeg
@@ -58,14 +70,34 @@ function Manip:sample(key: any, swingId: any, action: string, yawDeg: number, pi
 	end
 end
 
+local function turnOf(s)
+	local strike = Manip.TRAVEL[s.action] ~= nil
+	return { peak = if strike then s.peak else nil, now = if strike then s.now else nil, yaw = s.yaw, pitch = s.pitch }
+end
+
 -- The turn of the fighter's current swing (of swing swingId, when given).
 function Manip:turn(key: any, swingId: any?)
 	local s = self.swings[key]
 	if not s or (swingId ~= nil and s.id ~= swingId) then
 		return nil
 	end
-	local strike = Manip.TRAVEL[s.action] ~= nil
-	return { peak = if strike then s.peak else nil, now = if strike then s.now else nil, yaw = s.yaw, pitch = s.pitch }
+	return turnOf(s)
+end
+
+-- The swing of the fighter that made contact at `now`: its id (the start it
+-- was sampled with), action and turn. The current one, unless that is a
+-- swing of the same action born within Manip.Rewrite of now right as the one
+-- before it was last seen: then the one before, stopped by a parry.
+function Manip:contact(key: any, now: number)
+	local s = self.swings[key]
+	if not s then
+		return nil
+	end
+	local b = s.before
+	if b and b.action == s.action and now - s.born <= Manip.Rewrite and s.born - b.last <= Manip.Rewrite then
+		s = b
+	end
+	return { id = s.id, action = s.action, turn = turnOf(s) }
 end
 
 function Manip:forget(key: any)

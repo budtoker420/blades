@@ -278,7 +278,7 @@ local function sampleManip()
 			local p = model:GetAttribute("LookPitch")
 			pitch = if type(p) == "number" then math.deg(p) else 0
 		end
-		logState.manip:sample(model, start, action, math.deg(math.atan2(-look.X, -look.Z)), pitch)
+		logState.manip:sample(model, start, action, math.deg(math.atan2(-look.X, -look.Z)), pitch, os.clock())
 	end
 end
 
@@ -290,7 +290,15 @@ local function logManip(kind: string, attacker: any, target: any)
 	end
 	local me = player.Character
 	local mine = me ~= nil and attacker == me
+	-- the swing as it was sampled: a parry rewrites BladeStart (the server puts
+	-- the attacker at the end of its release) before this event arrives
+	local swing = logState.manip:contact(attacker, os.clock())
 	local action, start = attacker:GetAttribute("BladeAction"), attacker:GetAttribute("BladeStart")
+	if swing then
+		action, start = swing.action, swing.id
+	elseif kind == "Parried" then
+		return -- never sampled, and its start no longer says when it made contact
+	end
 	local elapsed = if type(start) == "number" then workspace:GetServerTimeNow() - start else nil
 	-- our own contact is the moment the claim went out, not when the server's
 	-- answer came back
@@ -309,7 +317,7 @@ local function logManip(kind: string, attacker: any, target: any)
 	if not share then
 		return
 	end
-	local m = Manip.measure(action, share, cfg.release, BotBrain.hitEta(action, 0, P), logState.manip:turn(attacker))
+	local m = Manip.measure(action, share, cfg.release, BotBrain.hitEta(action, 0, P), swing and swing.turn)
 	logLine(Manip.text(if mine then "You" else attacker.Name, m), mine, if m.label == "plain" then THEME.dim else YELLOW)
 end
 

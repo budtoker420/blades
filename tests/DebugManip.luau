@@ -154,6 +154,31 @@ function Tests.run()
 		expect.eq(t:turn(who), nil, "forgotten")
 	end)
 
+	test("a parried swing is the one before its start was rewritten", function()
+		local t = M.new()
+		local who = {}
+		-- swing 100.0 is sampled until 0.80 s, turning against the blade
+		t:sample(who, 100.0, "Right", 0, 0, 10.00)
+		t:sample(who, 100.0, "Right", -30, 0, 10.80)
+		-- nothing rewritten yet: the swing itself
+		expect.eq(t:contact(who, 10.81).id, 100.0, "the current swing")
+		-- the parry rewrites its start; the next frame sees a "new" swing
+		t:sample(who, 100.38, "Right", -30, 0, 10.82)
+		local c = t:contact(who, 10.83)
+		expect.eq(c.id, 100.0, "the swing before")
+		expect.near(c.turn.peak, -30, "with its turn")
+		-- a real new swing of the same action, long after: itself
+		t:sample(who, 103.0, "Right", 0, 0, 13.00)
+		t:sample(who, 103.0, "Right", 5, 0, 13.70)
+		expect.eq(t:contact(who, 13.71).id, 103.0, "a later swing")
+		-- another action straight after is never the old swing
+		local other = {}
+		t:sample(other, 1, "Right", 0, 0, 1.00)
+		t:sample(other, 2, "Left", 0, 0, 1.02)
+		expect.eq(t:contact(other, 1.03).id, 2, "another action")
+		expect.eq(t:contact({}, 0), nil, "an unknown fighter")
+	end)
+
 	test("the log line says who, what, how much and the turn", function()
 		local cfg = P.Actions.Right
 		local at = plainAt("Right")
