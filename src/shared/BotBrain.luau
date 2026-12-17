@@ -1264,12 +1264,17 @@ function BotBrain.noteRushed(mind: Mind)
 	mind.habit = math.clamp(mind.habit - 0.3 * mind.level, 0, 1)
 end
 
+-- which way each strike's blade travels: { yaw, pitch }, +yaw = to the
+-- fighter's left, +pitch = up
+local TRAVEL = { Right = { 1, 0 }, Left = { -1, 0 }, Overhead = { 0, -1 }, Under = { 0, 1 } }
+
 -- Whether the bot manipulates this attack: "Accel", "Drag" or nil. With
 -- chance traits.manip (else Dummy.Manip); one or the other evenly, but never
--- the same a third time running. A thrust has nothing to turn into.
+-- the same a third time running. Only a strike that travels can be turned
+-- with or against: a thrust has nothing to turn into, a parry nothing to land.
 function BotBrain.chooseManip(mind: Mind, traits: Traits, rng: Rng, action: string, P: any): string?
 	local chance = traits.manip or (P.Dummy and P.Dummy.Manip) or 0
-	if action == "Stab" or rng:NextNumber() >= chance then
+	if not TRAVEL[action] or rng:NextNumber() >= chance then
 		return nil
 	end
 	local kind = if rng:NextNumber() < 0.5 then "Accel" else "Drag"
@@ -1283,10 +1288,6 @@ function BotBrain.chooseManip(mind: Mind, traits: Traits, rng: Rng, action: stri
 	end
 	return kind
 end
-
--- which way each strike's blade travels: { yaw, pitch }, +yaw = to the
--- fighter's left, +pitch = up
-local TRAVEL = { Right = { 1, 0 }, Left = { -1, 0 }, Overhead = { 0, -1 }, Under = { 0, 1 } }
 
 -- Where a manipulating bot wants to be turned, relative to facing its
 -- opponent, in degrees (yaw, pitch), at `progress` (0 to 1) through `phase`

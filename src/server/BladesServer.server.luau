@@ -1510,14 +1510,6 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 			bot.stats.attacks += 1
 			BotBrain.remember(bot.memory, action :: string, false)
 			BotBrain.noteAttack(mind, action :: string)
-			-- an accel or a drag, for an attack it means to land
-			bot.manip, bot.manipSeq = nil, s.seq
-			if not (follow and follow.input == "Feint") then
-				bot.manip = BotBrain.chooseManip(mind, traits, rng :: any, action :: string, P)
-				if bot.manip then
-					bot.stats[if bot.manip == "Accel" then "accels" else "drags"] += 1
-				end
-			end
 			if follow then
 				if follow.combo and rng:NextNumber() < D.ComboFollow then
 					-- open a named combo rather than any second attack
@@ -1541,7 +1533,25 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 	local rate = BotBrain.turnRate(traits.turnRate, Rules.turnCap(s, t, P))
 	local want = BotBrain.yawToward(root.Position, oRoot.Position)
 		+ math.rad(traits.aimError) * math.sin(t * 1.3 + bot.aimPhase)
-	-- swing manipulation: turned into its swing (accel) or away from it (drag)
+	-- swing manipulation: turned into its swing (accel) or away from it (drag).
+	-- Rolled once for each new attack, wherever it came from: its own opening,
+	-- a riposte, a punish or the next swing of a chain; not one it means to feint
+	if s.action and s.seq ~= bot.manipSeq and not s.stopped then
+		bot.manip, bot.manipSeq = nil, s.seq
+		local feinting = false
+		for _, plan in bot.plans do
+			if plan.seq == s.seq and plan.input == "Feint" then
+				feinting = true
+				break
+			end
+		end
+		if not feinting then
+			bot.manip = BotBrain.chooseManip(mind, traits, rng :: any, s.action :: string, P)
+			if bot.manip then
+				bot.stats[if bot.manip == "Accel" then "accels" else "drags"] += 1
+			end
+		end
+	end
 	local turnYaw, turnPitch = 0, 0
 	if bot.manip and s.action and s.seq == bot.manipSeq and not s.stopped then
 		local phase, el = Rules.phaseOf(s, t, P)
