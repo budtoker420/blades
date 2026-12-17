@@ -1550,7 +1550,9 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 			then el / cfg.windup
 			elseif phase == "Release" then (el - cfg.windup) / cfg.release
 			else 0
-		turnYaw, turnPitch = BotBrain.manipOffset(bot.manip, s.action, phase, progress, D.ManipTurn)
+		-- the level's own turn if it has one, as far as lands from this distance
+		local turn = BotBrain.manipTurnFor(traits.manipTurn or D.ManipTurn, dist - BotBrain.extraMeasure(info.geom), bot.manip)
+		turnYaw, turnPitch = BotBrain.manipOffset(bot.manip, s.action, phase, progress, turn)
 	else
 		bot.manip = nil
 	end

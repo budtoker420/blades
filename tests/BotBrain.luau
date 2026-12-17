@@ -1390,7 +1390,7 @@ function Tests.run()
 				expect.truthy(lv.Parry > prev.Parry, step .. " parries more")
 				expect.truthy(lv.GuardRead > prev.GuardRead, step .. " reads guards better")
 				expect.truthy(lv.Punish > prev.Punish, step .. " punishes more")
-				expect.truthy(lv.Adapt > prev.Adapt, step .. " adapts more")
+				expect.truthy(lv.Adapt >= prev.Adapt, step .. " adapts no less (1 is all of it)")
 				expect.truthy(lv.Dodge > prev.Dodge, step .. " dodges more")
 			end
 			prev, prevName = lv, name
@@ -1408,7 +1408,7 @@ function Tests.run()
 				expect.near(t.reaction, base.reaction * lv.Reaction, name .. " reaction")
 				expect.near(t.timingError, base.timingError * lv.Timing, name .. " timing")
 				expect.near(t.tempo, base.tempo * lv.Tempo, name .. " tempo")
-				expect.near(t.parrySkill, lv.Parry * base.parrySkill / 0.85, name .. " parry share of the cap")
+				expect.near(t.parrySkill, lv.Parry * math.max(lv.ParryFloor or 0, base.parrySkill / 0.85), name .. " parry share of the cap")
 				expect.truthy(t.parrySkill <= lv.Parry + 1e-9, name .. " parry within the cap")
 				expect.eq(t.guardRead, lv.GuardRead, name .. " guardRead")
 				expect.eq(t.punish, lv.Punish, name .. " punish")
@@ -1423,6 +1423,9 @@ function Tests.run()
 				-- a round's mood (everything nudged up a fifth) stays within the level
 				local mood = B.vary(t, scripted({ 1 }), 0.2)
 				expect.truthy(mood.parrySkill <= lv.Parry + 1e-9, name .. " mood parry within the cap")
+				-- a bad mood (everything down a fifth) never takes it below its floor
+				local low = B.vary(t, scripted({ 0 }), 0.2)
+				expect.truthy(low.parrySkill >= lv.Parry * (lv.ParryFloor or 0) - 1e-9, name .. " mood parry above the floor")
 				expect.truthy(mood.chamberSkill >= 0, name .. " mood chamber not negative")
 			end
 		end
@@ -1522,7 +1525,7 @@ function Tests.run()
 		for _, name in P.Dummy.LevelOrder do
 			local m = P.Dummy.Levels[name].Mind
 			expect.truthy(m >= 0 and m <= 1, name .. " Mind in 0..1")
-			expect.truthy(not prev or m > prev, name .. " thinks more than the level before")
+			expect.truthy(not prev or m >= prev, name .. " thinks no less than the level before (1 is all of it)")
 			prev = m
 			expect.eq(B.skilled(B.personality(1), P.Dummy.Levels[name]).mind, m, name .. " mind on the traits")
 		end
@@ -2014,7 +2017,7 @@ function Tests.run()
 	-- A bot's accel or drag as BladesServer turns it, 60 frames a second:
 	-- yaw by turnStep at its turn rate under the cap, pitch eased at the
 	-- cap's pitch rate and published (LookPitch) once it has moved 0.02 rad.
-	local function botTurned(action, weapon, d, kind, turnRate)
+	local function botTurned(action, weapon, d, kind, turnRate, turn)
 		local PW = P.forWeapon(weapon)
 		local cfg = PW.Actions[action]
 		local s = R.new(0, PW)
@@ -2030,7 +2033,7 @@ function Tests.run()
 				then el / cfg.windup
 				elseif phase == "Release" then (el - cfg.windup) / cfg.release
 				else 0
-			local ty, tp = B.manipOffset(kind, action, phase, progress, P.Dummy.ManipTurn)
+			local ty, tp = B.manipOffset(kind, action, phase, progress, turn or P.Dummy.ManipTurn)
 			local cap = R.turnCap(s, t, PW)
 			yaw = B.turnStep(yaw, math.rad(ty), B.turnRate(turnRate, cap), frame)
 			local most = math.rad(if cap then cap.Y else 240) * frame
@@ -2116,6 +2119,65 @@ function Tests.run()
 				end
 			end
 		end
+	end)
+
+	-- manipTurnFor: the turn a ManipTurn gives at a distance.
+	test("manipTurnFor: a plain turn as it is, a Near one further the nearer it stands", function()
+		local plain = { Yaw = 40, Pitch = 16 }
+		expect.eq(B.manipTurnFor(plain, 4.2, "Drag"), plain, "no Near: the turn itself")
+		local turn = { Yaw = 40, Pitch = 16, Near = { Yaw = 90, Pitch = 40 } }
+		expect.eq(B.manipTurnFor(turn, nil, "Drag"), turn, "no distance: the turn itself")
+		local near, far = B.manipTurnFor(turn, B.NearRange, "Drag"), B.manipTurnFor(turn, B.FarRange, "Drag")
+		expect.near(near.Yaw, 90, "near yaw")
+		expect.near(near.Pitch, 40, "near pitch")
+		expect.near(far.Yaw, 40, "far yaw")
+		expect.near(far.Pitch, 16, "far pitch")
+		expect.near(B.manipTurnFor(turn, 2, "Drag").Yaw, 90, "nearer still: no further")
+		expect.near(B.manipTurnFor(turn, 9, "Drag").Yaw, 40, "further still: no less")
+		local mid = B.manipTurnFor(turn, (B.NearRange + B.FarRange) / 2, "Drag")
+		expect.near(mid.Yaw, 65, "half way")
+		expect.near(mid.Pitch, 28, "half way, pitch")
+		local accel = B.manipTurnFor(turn, B.NearRange, "Accel")
+		expect.near(accel.Yaw, 40, "an accel keeps the plain yaw")
+		expect.near(accel.Pitch, 40, "and eases its pitch like a drag")
+		expect.truthy(B.NearRange < B.FarRange, "near is nearer")
+	end)
+
+	-- A level with its own ManipTurn (Master): its accel and drag, turned as
+	-- far as manipTurnFor gives at each distance, still land from anywhere it
+	-- fights, with every weapon and strike. Its sideways drag from NearRange
+	-- or nearer comes at least 0.1 s late (measured: 0.125 to 0.144), more
+	-- than twice the plain turn's; never sooner than the plain turn's anywhere.
+	test("a level's own turn: the furthest drag that still lands, from every distance", function()
+		local found = false
+		for _, name in P.Dummy.LevelOrder do
+			local own = P.Dummy.Levels[name].ManipTurn
+			if not own then
+				continue
+			end
+			found = true
+			expect.eq(B.skilled(B.personality(1), P.Dummy.Levels[name]).manipTurn, own, name .. " turn on the traits")
+			for _, weapon in P.WeaponOrder do
+				for _, action in STRIKES do
+					local sideways = action == "Right" or action == "Left"
+					for _, base in { 3.2, 3.6, 4.0, 4.15, 4.3, 4.45, 4.6, 4.75, 4.9 } do
+						local d = base + measureOf(weapon)
+						local plain = contact(action, weapon, d)
+						for _, rate in { 220, 340 } do
+							local what = string.format("%s %s %s at %.2f turning %d", name, weapon, action, base, rate)
+							local accel = botTurned(action, weapon, d, "Accel", rate, B.manipTurnFor(own, base, "Accel"))
+							local drag = botTurned(action, weapon, d, "Drag", rate, B.manipTurnFor(own, base, "Drag"))
+							expect.truthy(accel and accel <= plain, what .. ": the accel lands, no later")
+							expect.truthy(drag and drag >= plain + 0.005, what .. ": the drag lands, later")
+							if sideways and base <= B.NearRange then
+								expect.truthy(drag >= plain + 0.1, what .. ": a near drag is a long one")
+							end
+						end
+					end
+				end
+			end
+		end
+		expect.truthy(found, "some level has its own turn")
 	end)
 
 	-- Why guarding by habit loses to manipulation: an unread early guard is

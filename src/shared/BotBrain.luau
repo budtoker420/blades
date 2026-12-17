@@ -80,6 +80,8 @@ export type Traits = {
 	mind: number?, -- 0 to 1: how much it plays the opponent (Mind); else Dummy.Mind
 	manip: number?, -- chance to accel or drag an attack; else Dummy.Manip
 	manipRead: number?, -- chance to time a parry on the swing as it really comes; else Dummy.ManipRead
+	parryFloor: number?, -- least share of parryCap it parries at, whatever its personality or mood
+	manipTurn: any?, -- its own Dummy.ManipTurn ({ Yaw, Pitch, Near? }); else Dummy.ManipTurn
 }
 
 -- What a bot has learned in this duel: per attack, how often it threw it and
@@ -155,6 +157,9 @@ function BotBrain.vary(traits: Traits, rng: Rng, amount: number): Traits
 	end
 	local cap = traits.parryCap or 0.85
 	t.parrySkill = math.min(t.parrySkill, cap)
+	if traits.parryFloor then
+		t.parrySkill = math.max(t.parrySkill, cap * traits.parryFloor)
+	end
 	t.chamberSkill = math.max(0, math.min(t.chamberSkill, cap + 0.1 - t.parrySkill))
 	local follow = t.feint + t.morph + t.combo
 	if follow > 0.95 then
@@ -187,7 +192,8 @@ function BotBrain.skilled(traits: Traits, level: any): Traits
 	if level.Parry then
 		-- personalities parry 0.65 to 0.85 of the time: the same share of the level's cap
 		t.parryCap = level.Parry
-		t.parrySkill = level.Parry * math.min(1, traits.parrySkill / 0.85)
+		t.parrySkill = level.Parry * math.max(level.ParryFloor or 0, math.min(1, traits.parrySkill / 0.85))
+		t.parryFloor = level.ParryFloor
 	end
 	if level.Riposte then
 		t.riposte = level.Riposte
@@ -199,6 +205,7 @@ function BotBrain.skilled(traits: Traits, level: any): Traits
 	t.mind = level.Mind
 	t.manip = level.Manip
 	t.manipRead = level.ManipRead
+	t.manipTurn = level.ManipTurn
 	t.chamberSkill = math.max(0, math.min(t.chamberSkill, (t.parryCap or 0.85) + 0.1 - t.parrySkill))
 	local follow = t.feint + t.morph + t.combo
 	if follow > 0.95 then
@@ -1308,6 +1315,26 @@ function BotBrain.manipOffset(kind: string?, action: string?, phase: string, pro
 		end
 	end
 	return travel[1] * amount * turn.Yaw, travel[2] * amount * pitch * turn.Pitch
+end
+
+-- How far a bot turns an accel or a drag from where it stands. turn: a
+-- ManipTurn ({ Yaw, Pitch }, degrees); with turn.Near = { Yaw, Pitch } a
+-- drag turns that far at NearRange or nearer and eases to Yaw / Pitch at
+-- FarRange, where a blade turned further is carried past and misses. base:
+-- the root-to-root distance less the weapon's extraMeasure. An accel keeps
+-- the plain Yaw (the turn cap bounds what it gains, and further only leaves
+-- the bot facing away); up or down it eases as a drag does.
+BotBrain.NearRange = 4.0
+function BotBrain.manipTurnFor(turn: any, base: number?, kind: string?): any
+	local near = turn and turn.Near
+	if not near or not base then
+		return turn
+	end
+	local u = math.clamp((base - BotBrain.NearRange) / (BotBrain.FarRange - BotBrain.NearRange), 0, 1)
+	return {
+		Yaw = if kind == "Accel" then turn.Yaw else lerp(near.Yaw, turn.Yaw, u),
+		Pitch = lerp(near.Pitch, turn.Pitch, u),
+	}
 end
 
 -- Idle gap before the next attack, around the bot's tempo.
