@@ -93,6 +93,8 @@ type Bot = {
 	manip: string?, -- "Accel" / "Drag": how it is turning its current attack `manipSeq`
 	manipSeq: number,
 	manipState: ManipControl.State, -- where its drag is (holding or sweeping back)
+	manipLog: any?, -- what it planned for that swing, for the debug log (DebugBus.botManip)
+	oppParts: { model: Model, at: number, list: { BasePart } }?, -- what its blade can hit of the opponent
 	pitch: number, -- its look pitch (LookPitch attribute), eased; only manipulation moves it
 	sentPitch: number,
 	rangeNow: number, -- eased fighting distance...
@@ -1251,6 +1253,15 @@ local function hasDefence(bot: Bot): boolean
 	return false
 end
 
+-- hands a manipulated swing's plan to the debug log (a no-op in play), once
+local function flushManipLog(model: Model, bot: Bot)
+	local log = bot.manipLog
+	if log then
+		bot.manipLog = nil
+		DebugBus.botManip(model, log)
+	end
+end
+
 -- One Heartbeat of a bot fighting bot.opp: see, decide, act, turn and move,
 -- keeping within `radius` of `center` (the duel's arena, or the battlefield).
 -- tac: its team's orders in a battle (BattleTactics): where to walk while the
@@ -1540,6 +1551,7 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 	-- Rolled once for each new attack, wherever it came from: its own opening,
 	-- a riposte, a punish or the next swing of a chain; not one it means to feint
 	if s.action and s.seq ~= bot.manipSeq and not s.stopped then
+		flushManipLog(model, bot)
 		bot.manip, bot.manipSeq, bot.manipState = nil, s.seq, ManipControl.new()
 		local feinting = false
 		for _, plan in bot.plans do
@@ -1552,6 +1564,8 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 			bot.manip = BotBrain.chooseManip(mind, traits, rng :: any, s.action :: string, P)
 			if bot.manip then
 				bot.stats[if bot.manip == "Accel" then "accels" else "drags"] += 1
+				local turn = traits.manipTurn or D.ManipTurn
+				bot.manipLog = { kind = bot.manip, action = s.action, turnYaw = turn.Yaw, turnPitch = turn.Pitch, peak = 0 }
 			end
 		end
 	end
@@ -1564,11 +1578,26 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		local swingCap = caps and caps.Release
 		local bearing = BotBrain.yawToward(root.Position, oRoot.Position)
 		local off = (yawOf(root.CFrame) - bearing + math.pi) % (2 * math.pi) - math.pi
+		-- what its blade can hit: the opponent's own parts as they stand now
+		-- (an arm out or a blade raised is in the way sooner than a body at rest)
+		local known = bot.oppParts
+		if not known or known.model ~= opp or t - known.at > 0.5 then
+			local list = {}
+			for _, d in opp:GetDescendants() do
+				if d:IsA("BasePart") and d.CanQuery then
+					table.insert(list, d)
+				end
+			end
+			known = { model = opp, at = t, list = list }
+			bot.oppParts = known
+		end
+		local facing = CFrame.new(root.Position) * CFrame.Angles(0, bearing, 0)
+		local cfg = P.Actions[s.action]
 		turnYaw, turnPitch = ManipControl.step(bot.manipState, {
 			kind = bot.manip,
 			action = s.action :: string,
 			weapon = info.weapon,
-			cfg = P.Actions[s.action],
+			cfg = cfg,
 			el = t - s.start,
 			yaw = math.deg(off),
 			pitch = math.deg(bot.pitch),
@@ -1580,9 +1609,35 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 				Pitch = if swingCap then swingCap.Y else 240,
 			},
 			margin = D.ManipMargin,
+			target = ManipControl.targetFrom(facing, (known :: any).list),
 		})
+		-- the plan, for the debug log: how far it turned off the target along
+		-- the blade's travel, when a drag swept back, where it expected to land
+		local log = bot.manipLog
+		if log then
+			local el = t - s.start
+			local travel = ManipControl.TRAVEL[s.action :: string]
+			local along = travel[1] * math.deg(off) + travel[2] * math.deg(bot.pitch)
+			if math.abs(along) > math.abs(log.peak) then
+				log.peak = along
+			end
+			local share = (el - cfg.windup) / cfg.release
+			local base = dist - BotBrain.extraMeasure(info.geom)
+			if share >= 0 and log.atRelease == nil then
+				log.atRelease, log.distStart = along, base
+			end
+			if bot.manipState.back and log.backAt == nil then
+				log.backAt = share
+			end
+			log.expected = if bot.manipState.expected then bot.manipState.expected / cfg.release else nil
+			log.distEnd = base
+			if share >= 1 then
+				flushManipLog(model, bot)
+			end
+		end
 	else
 		bot.manip = nil
+		flushManipLog(model, bot)
 	end
 	want += math.rad(turnYaw)
 	local yaw = BotBrain.turnStep(yawOf(root.CFrame), want, rate, stepDt)

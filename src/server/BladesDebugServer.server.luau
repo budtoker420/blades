@@ -6,6 +6,10 @@
 --              validation reports
 --   Report     RemoteEvent     server -> client: one table per hit claim the
 --              server validated
+--   Plans      RemoteEvent     client -> server (on: boolean): receive bot
+--              plans (the combat log records); server -> client (model,
+--              record): one per swing a bot dragged or accelerated, the
+--              DebugBus.botManip record as BladesServer made it
 --   Dummy      RemoteEvent     client -> server (command, model?, value?), the
 --              Fighters tab: ("AutoAttack", dummy, on) / ("Repeat", dummy,
 --              action or "") / ("Heal", dummy) / ("HealAll") /
@@ -52,9 +56,10 @@
 -- A player's god mode and infinite stamina belong to the player: they are put
 -- back on every new character and dropped when the player leaves.
 -- The server-side DebugBus hooks are filled only while needed: serverHit /
--- serverReject while someone is subscribed to reports, dummyAction once a
--- dummy has had a forced attack, hitDamage while a fighter has god mode, and
--- fighterTick while a fighter has infinite stamina or a forced state waiting.
+-- serverReject while someone is subscribed to reports, botManip while someone
+-- is subscribed to bot plans, dummyAction once a dummy has had a forced
+-- attack, hitDamage while a fighter has god mode, and fighterTick while a
+-- fighter has infinite stamina or a forced state waiting.
 
 local CollectionService = game:GetService("CollectionService")
 local Players = game:GetService("Players")
@@ -98,6 +103,7 @@ end
 local SubscribeRemote = remote("Subscribe")
 local ReportRemote = remote("Report")
 local DummyRemote = remote("Dummy")
+local PlansRemote = remote("Plans")
 
 local function remoteFunction(name: string): RemoteFunction
 	local r = folder:FindFirstChild(name)
@@ -238,11 +244,40 @@ SubscribeRemote.OnServerEvent:Connect(function(player, on)
 	refreshReportHooks()
 end)
 
+-- Bot plans ---------------------------------------------------------------------
+-- What a bot planned for each swing it dragged or accelerated, for the combat
+-- log's BOTPLAN line (DebugManip.planText): BladesServer hands the record to
+-- DebugBus.botManip, hooked only while someone's log records.
+local planSubscribers: { [Player]: boolean } = {}
+
+local function onBotManip(model: any, record: any)
+	if typeof(model) ~= "Instance" or type(record) ~= "table" then
+		return
+	end
+	for player in planSubscribers do
+		PlansRemote:FireClient(player, model, record)
+	end
+end
+
+local function refreshPlanHook()
+	DebugBus.botManip = if next(planSubscribers) then onBotManip else DebugBus.noop
+end
+
+PlansRemote.OnServerEvent:Connect(function(player, on)
+	if not isAllowed(player) then
+		return
+	end
+	planSubscribers[player] = if on == true then true else nil
+	refreshPlanHook()
+end)
+
 Players.PlayerRemoving:Connect(function(player)
 	subscribers[player] = nil
+	planSubscribers[player] = nil
 	allowed[player] = nil
 	pending[player] = nil
 	refreshReportHooks()
+	refreshPlanHook()
 end)
 
 -- Dummy controls ------------------------------------------------------------------

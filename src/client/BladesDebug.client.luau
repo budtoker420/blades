@@ -55,7 +55,10 @@
 --             seconds since the log was started, and a SWING line for every
 --             swing that makes contact, anyone's: how early or late it came
 --             against a plain swing (ACCEL / DRAG, in ms) and how far the
---             fighter had turned with or against the blade (DebugManip).
+--             fighter had turned with or against the blade (DebugManip),
+--             and a BOTPLAN line for every swing a bot dragged or
+--             accelerated: what it planned (DebugManip.planText, sent by
+--             BladesDebugServer through DebugRemotes.Plans).
 --             Record switches it on and
 --             stays on with the panel closed; it hooks nothing while off.
 -- Then a tab per plug-in module (DebugTools, DebugTune) that is there: it
@@ -346,6 +349,16 @@ local function logManip(kind: string, attacker: any, target: any)
 	local plainAt = if plainShare then plainShare * cfg.release else BotBrain.hitEta(action, 0, P)
 	local m = Manip.measure(action, share, cfg.release, plainAt, swing and swing.turn)
 	logLine(Manip.text(if mine then "You" else attacker.Name, m), mine, if m.label == "plain" then THEME.dim else YELLOW)
+end
+
+-- the BOTPLAN line: what a bot planned for a swing it dragged or accelerated
+-- (DebugRemotes.Plans, sent only while we are subscribed: the log records)
+local function onPlan(model: any, record: any)
+	if not logState.on or typeof(model) ~= "Instance" or type(record) ~= "table" then
+		return
+	end
+	local mine = model == player.Character
+	logLine(Manip.planText(if mine then "You" else model.Name, record), mine, THEME.accent)
 end
 
 -- DebugBus handlers ---------------------------------------------------------------
@@ -2816,7 +2829,7 @@ end)
 
 -- Wiring ------------------------------------------------------------------------------------
 -- feedback / character connections, whether subscribed to reports, whether the render step is bound
-local wired = { feedback = nil :: RBXScriptConnection?, character = nil :: RBXScriptConnection?, subscribed = false, bound = false }
+local wired = { feedback = nil :: RBXScriptConnection?, character = nil :: RBXScriptConnection?, subscribed = false, plans = false, bound = false }
 
 -- the server's validation reports: for the hit markers and the log
 local function wantReports(): boolean
@@ -2834,6 +2847,18 @@ local function subscribe(want: boolean)
 	end
 	if not want then
 		reportsLive = false
+	end
+end
+
+-- the bots' drag / accel plans: for the log only
+local function subscribePlans(want: boolean)
+	if want == wired.plans then
+		return
+	end
+	local r = remoteOf("Plans", "RemoteEvent")
+	if r then
+		wired.plans = want
+		pcall(r.FireServer, r, want)
 	end
 end
 
@@ -2912,6 +2937,7 @@ function refresh()
 		wired.feedback = nil
 	end
 	subscribe(wantReports())
+	subscribePlans(logOn)
 
 	if on.perf then
 		if not wired.character then
@@ -2977,6 +3003,14 @@ task.spawn(function()
 		end
 		wired.subscribed = false
 		subscribe(wantReports())
+		local plans = folder:WaitForChild("Plans", 10)
+		if plans and plans:IsA("RemoteEvent") then
+			pcall(function()
+				plans.OnClientEvent:Connect(onPlan)
+			end)
+		end
+		wired.plans = false
+		subscribePlans(logState.on)
 	end
 end)
 

@@ -14,16 +14,21 @@
 --   accel  turns with the blade at the cap as long as the blade then lands
 --          no later than it would from where it is, holding there otherwise,
 --          and turns back to face the target if even that would miss.
--- The blade is SwingMath's pose in the fighter's view and the target an R6
--- fighter at rest (DebugManip measures the combat log with the same boxes),
--- `margin` studs further off than it stands, so a step back still meets the
--- blade. One or two swings played forward a frame, each some hundred poses
--- (cached), only while a bot manipulates.
+-- The blade is SwingMath's pose in the fighter's view, its edge line and
+-- the sides of its outline as Sweep casts them. The target is what the
+-- server's rays would hit: the opponent's own parts as they stand this frame
+-- (query.target, from targetFrom), else an R6 fighter at rest; `margin`
+-- studs further off than it stands, so a step back still meets the blade.
+-- A real fighter is wider than one at rest (an arm out, a blade raised to
+-- swing), so a drag held against it meets it sooner. Up to three swings
+-- played forward a frame, each some hundred poses (cached), only while a
+-- bot manipulates.
 --   local st = ManipControl.new()
 --   local yawDeg, pitchDeg = ManipControl.step(st, query)   every frame of the swing
 
 local Blades = script.Parent
 local SwingMath = require(Blades:WaitForChild("SwingMath"))
+local Sweep = require(Blades:WaitForChild("Sweep"))
 local Weapons = require(Blades:WaitForChild("Weapons"))
 
 local ManipControl = {}
@@ -45,7 +50,14 @@ ManipControl.BODY = {
 	{ Vector3.new(0.5, -2, 0), Vector3.new(0.5, 1, 0.5) },
 }
 
-export type State = { back: boolean }
+export type State = {
+	back: boolean, -- a drag sweeping back
+	expected: number?, -- seconds into the release it last expected the blade to land
+}
+
+-- a box of the target in the frame that faces it from the swinger's root
+-- (origin at the root, -Z toward the target's root): its CFrame and half size
+export type Box = { cf: CFrame, half: Vector3 }
 
 export type Query = {
 	kind: string, -- "Accel" / "Drag"
@@ -60,10 +72,59 @@ export type Query = {
 	turn: { Yaw: number, Pitch: number }, -- the furthest it turns, degrees
 	rate: { Yaw: number, Pitch: number }, -- the fastest it turns, deg/s (the cap)
 	margin: number?, -- studs further off than it stands that the blade must still reach
+	target: { Box }?, -- the opponent's parts (targetFrom); nil: an R6 fighter at rest
 }
 
 function ManipControl.new(): State
-	return { back = false }
+	return { back = false, expected = nil }
+end
+
+-- The target's boxes from its parts: `facing` is the frame at the swinger's
+-- root turned to face the target's root (CFrame.new(rootPos) *
+-- CFrame.Angles(0, bearing, 0)); parts: what a ray may hit (CanQuery).
+function ManipControl.targetFrom(facing: CFrame, parts: { BasePart }): { Box }
+	local boxes = table.create(#parts)
+	for _, part in parts do
+		if part.Parent and part.CanQuery then
+			table.insert(boxes, { cf = facing:ToObjectSpace(part.CFrame), half = part.Size / 2 })
+		end
+	end
+	return boxes
+end
+
+-- what landsAt tests against: each box's inverse (margin applied) and half
+-- size, and a sphere around them all to skip far poses cheaply
+type Prepared = { inv: { CFrame }, half: { Vector3 }, centre: Vector3, radius: number }
+local function prepare(q: Query): Prepared
+	local push = CFrame.new(0, 0, -(q.margin or 0))
+	local inv, half = {}, {}
+	local function add(cf: CFrame, h: Vector3)
+		local at = push * cf
+		table.insert(inv, at:Inverse())
+		table.insert(half, h)
+	end
+	if q.target and #q.target > 0 then
+		for _, box in q.target do
+			add(box.cf, box.half)
+		end
+	else
+		local root = Vector3.new(0, q.rise or 0, -q.distance)
+		for _, box in ManipControl.BODY do
+			add(CFrame.new(root + box[1]), box[2])
+		end
+	end
+	local lo, hi = Vector3.one * math.huge, -Vector3.one * math.huge
+	for i, v in inv do
+		local c = v:Inverse().Position
+		local h = half[i].Magnitude
+		lo, hi = lo:Min(c - Vector3.one * h), hi:Max(c + Vector3.one * h)
+	end
+	local centre = (lo + hi) / 2
+	local radius = 0
+	for i, v in inv do
+		radius = math.max(radius, (v:Inverse().Position - centre).Magnitude + half[i].Magnitude)
+	end
+	return { inv = inv, half = half, centre = centre, radius = radius }
 end
 
 -- whether segment a..b crosses the box (slabs)
@@ -94,8 +155,9 @@ local function crosses(a: Vector3, b: Vector3, centre: Vector3, half: Vector3): 
 	return true
 end
 
--- the blade's hitting line in the view, unturned, at a millisecond of the
--- action; kept per weapon, action and timings (a live tune changes them)
+-- the blade's hitting lines in the view, unturned, at a millisecond of the
+-- action (pairs of points: the edge line, then the outline's sides); kept
+-- per weapon, action and timings (a live tune changes them)
 local poses: { [string]: { [number]: { Vector3 } } } = {}
 local function bladeAt(action: string, ms: number, weapon: string?, cfg: any): { Vector3 }
 	local key = string.format("%s|%s|%.4f|%.4f", tostring(weapon), action, cfg.windup, cfg.release)
@@ -109,6 +171,10 @@ local function bladeAt(action: string, ms: number, weapon: string?, cfg: any): {
 		local g = Weapons.geometry(weapon)
 		local pose = SwingMath.poseAt(action, ms / 1000, weapon)
 		seg = { pose * Vector3.new(0, g.edge, -g.base), pose * Vector3.new(0, g.edge, -g.tip) }
+		for _, l in Sweep.outline(g.edge, g.span, g.tipSpan) do
+			table.insert(seg, pose * Vector3.new(0, l[1], -g.base))
+			table.insert(seg, pose * Vector3.new(0, l[2], -g.tip))
+		end
 		byMs[ms] = seg
 	end
 	return seg
@@ -118,19 +184,43 @@ function ManipControl.forget()
 	table.clear(poses)
 end
 
--- whether the blade `t` seconds into the action touches the target `d`
--- studs ahead and `rise` up, the fighter turned yaw / pitch (degrees)
-function ManipControl.touches(action: string, weapon: string?, cfg: any, t: number, d: number, rise: number, yaw: number, pitch: number): boolean
+-- distance from point p to segment a..b
+local function toSegment(p: Vector3, a: Vector3, b: Vector3): number
+	local d = b - a
+	local len2 = d:Dot(d)
+	local u = if len2 > 1e-9 then math.clamp((p - a):Dot(d) / len2, 0, 1) else 0
+	return (a + d * u - p).Magnitude
+end
+
+-- whether the blade `t` seconds into the action touches the prepared
+-- target, the fighter turned yaw / pitch (degrees)
+local function touchesPrepared(action: string, weapon: string?, cfg: any, t: number, tg: Prepared, yaw: number, pitch: number): boolean
 	local seg = bladeAt(action, math.floor(t * 1000 + 0.5), weapon, cfg)
 	local eye = SwingMath.eyeFromRoot(CFrame.Angles(0, math.rad(yaw), 0), math.rad(pitch))
-	local a, b = eye * seg[1], eye * seg[2]
-	local root = Vector3.new(0, rise, -d)
-	for _, box in ManipControl.BODY do
-		if crosses(a, b, root + box[1], box[2]) then
-			return true
+	for k = 1, #seg, 2 do
+		local a, b = eye * seg[k], eye * seg[k + 1]
+		if toSegment(tg.centre, a, b) <= tg.radius then
+			for i, inv in tg.inv do
+				if crosses(inv * a, inv * b, Vector3.zero, tg.half[i]) then
+					return true
+				end
+			end
 		end
 	end
 	return false
+end
+
+-- whether the blade `t` seconds into the action touches an R6 fighter at
+-- rest `d` studs ahead and `rise` up, the fighter turned yaw / pitch (degrees)
+function ManipControl.touches(action: string, weapon: string?, cfg: any, t: number, d: number, rise: number, yaw: number, pitch: number): boolean
+	local tg = prepare({ distance = d, rise = rise } :: any)
+	return touchesPrepared(action, weapon, cfg, t, tg, yaw, pitch)
+end
+
+-- the same against a target's boxes (targetFrom), where they stand
+function ManipControl.touchesBoxes(action: string, weapon: string?, cfg: any, t: number, boxes: { Box }, yaw: number, pitch: number): boolean
+	local tg = prepare({ distance = 0, target = boxes } :: any)
+	return touchesPrepared(action, weapon, cfg, t, tg, yaw, pitch)
 end
 
 -- One axis of a turn played forward: from `from` (degrees) toward `first`
@@ -148,10 +238,9 @@ end
 -- Seconds into the release of the first touch if the fighter, from where it
 -- is now, turns toward `first` (yaw, pitch) for a frame and then toward
 -- `after`; nil when the blade never meets the target in the release.
-function ManipControl.landsAt(q: Query, first: { number }, after: { number }): number?
+function ManipControl.landsAt(q: Query, first: { number }, after: { number }, prepared: Prepared?): number?
 	local cfg = q.cfg
-	local d = q.distance + (q.margin or 0)
-	local rise = q.rise or 0
+	local tg = prepared or prepare(q)
 	local from = math.max(q.el, cfg.windup)
 	local stop = cfg.windup + cfg.release
 	local t = from
@@ -159,7 +248,7 @@ function ManipControl.landsAt(q: Query, first: { number }, after: { number }): n
 		local dt = t - q.el
 		local yaw = along(q.yaw, first[1], after[1], q.rate.Yaw, dt)
 		local pitch = along(q.pitch, first[2], after[2], q.rate.Pitch, dt)
-		if ManipControl.touches(q.action, q.weapon, cfg, t, d, rise, yaw, pitch) then
+		if touchesPrepared(q.action, q.weapon, cfg, t, tg, yaw, pitch) then
 			return t - cfg.windup
 		end
 		t += ManipControl.Scan
@@ -179,10 +268,13 @@ function ManipControl.step(st: State, q: Query): (number, number)
 		return { travel[1] * a * q.turn.Yaw, travel[2] * a * q.turn.Pitch }
 	end
 	local facing = { 0, 0 }
+	local tg = prepare(q)
 	if q.kind == "Drag" then
 		if not st.back then
 			-- one frame further away, then back: does that still land?
-			if ManipControl.landsAt(q, off(-1), facing) then
+			local at = ManipControl.landsAt(q, off(-1), facing, tg)
+			if at then
+				st.expected = at
 				return off(-1)[1], off(-1)[2]
 			end
 			st.back = true
@@ -198,11 +290,12 @@ function ManipControl.step(st: State, q: Query): (number, number)
 		local best, bestAt = nil, math.huge
 		for _, goal in { off(1), { q.yaw, q.pitch }, facing } do
 			local next = toward(goal)
-			local at = ManipControl.landsAt(q, next, next)
+			local at = ManipControl.landsAt(q, next, next, tg)
 			if at and at < bestAt - 1e-6 then
 				best, bestAt = goal, at
 			end
 		end
+		st.expected = if best then bestAt else nil
 		if best then
 			return best[1], best[2]
 		end

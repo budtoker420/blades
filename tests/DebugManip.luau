@@ -255,6 +255,55 @@ function Tests.run()
 		has(M.text("You", late), string.format("plain %d%%", math.floor(near * 100 + 0.5)), "near share")
 	end)
 
+	test("planText: a drag's plan, every field", function()
+		local text = M.planText("Dummy2", {
+			kind = "Drag",
+			action = "Right",
+			turnYaw = 60,
+			turnPitch = 25,
+			peak = -58.4,
+			atRelease = -41,
+			backAt = 0.62,
+			expected = 0.81,
+			distStart = 3.94,
+			distEnd = 4.26,
+		})
+		expect.eq(text, "BOTPLAN   Dummy2 Right  DRAG  turn<=60  peak -58  release -41  back at 62%  expected 81%  dist 3.9 -> 4.3", "line")
+	end)
+
+	test("planText: an accel's plan, no back field, pitch limit for an overhead", function()
+		local text = M.planText("Dummy1", {
+			kind = "Accel",
+			action = "Overhead",
+			turnYaw = 60,
+			turnPitch = 25,
+			peak = 22,
+			atRelease = 18,
+			expected = 0.4,
+			distStart = 4.5,
+			distEnd = 4.1,
+		})
+		expect.eq(text, "BOTPLAN   Dummy1 Overhead  ACCEL  turn<=25  peak +22  release +18  expected 40%  dist 4.5 -> 4.1", "line")
+		expect.eq(string.find(text, "back", 1, true), nil, "no back field on an accel")
+	end)
+
+	test("planText: missing pieces read plainly", function()
+		local never = M.planText("Dummy2", { kind = "Drag", action = "Left", turnYaw = 45, turnPitch = 20, peak = -12 })
+		has(never, "turn<=45", "yaw limit for a side strike")
+		has(never, "no release", "stopped in windup")
+		has(never, "never back", "never swept back")
+		has(never, "expected miss", "expected a miss")
+		expect.eq(string.find(never, "dist", 1, true), nil, "no distance field without distances")
+		local early = M.planText("Dummy2", { kind = "Drag", action = "Under", turnPitch = 20, peak = 15, atRelease = 10, backAt = -0.12, expected = 0.9, distStart = 4.2 })
+		has(early, "back in windup -12%", "swept back before the release")
+		has(early, "dist 4.2 -> ?", "one distance missing")
+		local thrust = M.planText("Dummy3", { kind = "Accel", action = "Stab", turnYaw = 60, turnPitch = 25, peak = 0 })
+		has(thrust, "turn yaw<=60 pitch<=25", "both limits for a thrust")
+		-- whatever arrives over the remote, a line comes out
+		expect.truthy(string.find(M.planText("X", nil), "^BOTPLAN   X "), "no record")
+		expect.truthy(string.find(M.planText("X", { kind = 3, peak = "a", expected = 0 / 0 }), "^BOTPLAN"), "junk fields")
+	end)
+
 	return { passed = passed, failed = failed, report = table.concat(lines, "\n") }
 end
 

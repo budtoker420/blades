@@ -1,7 +1,7 @@
 --!nonstrict
 -- Tests for ReplicatedStorage.Blades.ManipControl: how a bot turns a swing it
 -- drags or accels. Runs in Edit mode on fresh clones of Config, CombatRules,
--- BotBrain, SwingMath, Weapons and ManipControl:
+-- BotBrain, SwingMath, Weapons, Sweep and ManipControl:
 --   local T = require(game.ServerStorage.BladesTests.ManipControl:Clone())
 --   local res = T.run()   -- { passed, failed, report }
 -- A swing is played as BladesServer plays a bot's, 60 frames a second: yaw
@@ -20,7 +20,7 @@ local function load()
 	local src = ReplicatedStorage:WaitForChild("Blades")
 	local holder = Instance.new("Folder")
 	holder.Name = "_ManipControlTest"
-	for _, name in { "Config", "CombatRules", "BotBrain", "SwingMath", "Weapons", "ManipControl" } do
+	for _, name in { "Config", "CombatRules", "BotBrain", "SwingMath", "Weapons", "Sweep", "ManipControl" } do
 		local m = src:FindFirstChild(name)
 		assert(m and m:IsA("ModuleScript"), "missing ReplicatedStorage.Blades." .. name)
 		m:Clone().Parent = holder
@@ -131,6 +131,7 @@ function Tests.run()
 				turn = turn,
 				rate = { Yaw = B.turnRate(opts.turnRate or 340, swingCap), Pitch = swingCap.Y },
 				margin = if opts.margin then opts.margin else P.Dummy.ManipMargin,
+				target = opts.target,
 			})
 			local cap = R.turnCap(s, t, PW)
 			yaw = B.turnStep(yaw, math.rad(ty), B.turnRate(opts.turnRate or 340, cap), frame)
@@ -150,7 +151,30 @@ function Tests.run()
 				return list[math.min(math.floor(t / frame), last)]
 			end
 		end
+		if opts.target then
+			-- against the same boxes, where they stand
+			for i = 0, math.floor(cfg.release * 1000) - 1, 2 do
+				local t = cfg.windup + i / 1000
+				if M.touchesBoxes(action, weapon, cfg, t, opts.target, at(yaws)(t), at(pitches)(t)) then
+					return i / 1000, peak
+				end
+			end
+			return nil, peak
+		end
 		return contact(weapon, action, distAt, at(yaws), at(pitches)), peak
+	end
+
+	-- an R6 fighter at rest `d` studs ahead as target boxes (targetFrom's
+	-- form), and `extra` boxes beside it: { centre, half } in the same frame
+	local function bodyBoxes(d, extra)
+		local boxes = {}
+		for _, box in M.BODY do
+			table.insert(boxes, { cf = CFrame.new(Vector3.new(0, 0, -d) + box[1]), half = box[2] })
+		end
+		for _, box in extra or {} do
+			table.insert(boxes, { cf = CFrame.new(box[1]), half = box[2] })
+		end
+		return boxes
 	end
 
 	-- Every weapon and strike, from nearer than a manipulating bot steps in
@@ -260,6 +284,36 @@ function Tests.run()
 		expect.truthy(st.back, "latched")
 		q.el, q.yaw = 0.1, -10
 		expect.eq((M.step(st, q)), 0, "and stays back")
+	end)
+
+	-- The target as the server's rays see it: an R6 fighter given as boxes
+	-- is the fighter at rest, to the millisecond; one holding a blade out
+	-- where a drag faces while it holds (raised to swing) meets the held
+	-- blade sooner, and the bot, seeing it, still lands, no sooner than a
+	-- plain strike at the same target.
+	test("a real target: its parts as they stand", function()
+		local turn = levelTurn("Master")
+		for _, weapon in P.WeaponOrder do
+			local d = B.NearRange + measureOf(weapon)
+			local rest = botSwing(weapon, "Right", "Drag", B.NearRange, turn)
+			local boxed = botSwing(weapon, "Right", "Drag", B.NearRange, turn, { target = bodyBoxes(d) })
+			expect.truthy(rest and boxed and math.abs(rest - boxed) < 0.001, string.format("%s: boxes as the body at rest (%.3f, %.3f)", weapon, rest or -1, boxed or -1))
+			-- a blade 3 studs long held out to the swinger's right, where a Right
+			-- swing's blade comes from and a held drag faces
+			local wide = bodyBoxes(d, { { Vector3.new(2.5, 0.5, -d + 0.8), Vector3.new(1.5, 0.15, 0.15) } })
+			local plain
+			local cfg = P.forWeapon(weapon).Actions.Right
+			for i = 0, math.floor(cfg.release * 1000) - 1, 2 do
+				if M.touchesBoxes("Right", weapon, cfg, cfg.windup + i / 1000, wide, 0, 0) then
+					plain = i / 1000
+					break
+				end
+			end
+			local drag = botSwing(weapon, "Right", "Drag", B.NearRange, turn, { target = wide })
+			expect.truthy(plain and drag, weapon .. ": lands on the wider target")
+			expect.truthy(drag >= plain - 0.002, string.format("%s: no sooner than a plain strike (%.3f against %.3f)", weapon, drag, plain))
+			task.wait()
+		end
 	end)
 
 	-- The drag is a hold and one sweep back, timed each frame: within a few

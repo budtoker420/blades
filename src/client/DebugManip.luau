@@ -29,6 +29,9 @@
 --   Manip.plainShare(action, weapon, distance, rise?) -> number?  where a plain blade first reaches
 --   Manip.measure(action, share, release, plainAt, turn?) -> measure
 --   Manip.text(name, measure) -> string
+--   Manip.planText(name, record) -> string   the BOTPLAN line: what a bot
+--     planned for a swing it dragged or accelerated (DebugBus.botManip's
+--     record, forwarded by BladesDebugServer)
 
 local Blades = game:GetService("ReplicatedStorage"):WaitForChild("Blades")
 local SwingMath = require(Blades:WaitForChild("SwingMath"))
@@ -261,6 +264,72 @@ function Manip.text(name: string, m: any): string
 		text ..= string.format("  turn yaw %s pitch %s", deg(turn.yaw), deg(turn.pitch))
 	end
 	return text
+end
+
+local function pct(v: any): string
+	return if type(v) == "number" and v == v then string.format("%d%%", math.floor(v * 100 + 0.5)) else "?"
+end
+
+local function studs(v: any): string
+	return if type(v) == "number" and v == v then string.format("%.1f", v) else "?"
+end
+
+local function signed(v: any): string
+	return if type(v) == "number" and v == v then deg(v) else "?"
+end
+
+local function limit(v: any): string
+	return if type(v) == "number" and v == v then tostring(math.floor(math.abs(v) + 0.5)) else "?"
+end
+
+-- What a bot planned for a swing it dragged or accelerated, from the record
+-- BladesServer hands DebugBus.botManip (degrees along the blade's travel,
+-- + = with it; shares of the release):
+-- "BOTPLAN   Dummy2 Right  DRAG  turn<=60  peak -58  release -41  back at 62%  expected 81%  dist 3.9 -> 4.3"
+--   turn<=     the most its level may turn along the blade's travel (yaw for
+--              a side strike, pitch for an overhead / under; both for
+--              anything else)
+--   peak       the furthest it got; release: where it was as the release
+--              began ("no release": stopped in windup)
+--   back at    a drag only: when it began sweeping back ("back in windup
+--              -12%": that far before the release opened; "never back")
+--   expected   where its controller last expected contact ("expected miss")
+--   dist       base distance at release start -> at the end
+function Manip.planText(name: string, r: any): string
+	r = if type(r) == "table" then r else {}
+	local action = tostring(r.action or "?")
+	local drag = r.kind == "Drag"
+	local label = if drag then "DRAG" elseif r.kind == "Accel" then "ACCEL" else string.upper(tostring(r.kind or "?"))
+	local travel = Manip.TRAVEL[action]
+	local turn
+	if travel and travel[1] ~= 0 then
+		turn = "turn<=" .. limit(r.turnYaw)
+	elseif travel then
+		turn = "turn<=" .. limit(r.turnPitch)
+	else
+		turn = "turn yaw<=" .. limit(r.turnYaw) .. " pitch<=" .. limit(r.turnPitch)
+	end
+	local parts = {
+		string.format("BOTPLAN   %s %s  %s", tostring(name), action, label),
+		turn,
+		"peak " .. signed(r.peak),
+		if r.atRelease == nil then "no release" else "release " .. signed(r.atRelease),
+	}
+	if drag then
+		local back = r.backAt
+		if back == nil then
+			table.insert(parts, "never back")
+		elseif type(back) == "number" and back < 0 then
+			table.insert(parts, "back in windup " .. pct(back))
+		else
+			table.insert(parts, "back at " .. pct(back))
+		end
+	end
+	table.insert(parts, if r.expected == nil then "expected miss" else "expected " .. pct(r.expected))
+	if r.distStart ~= nil or r.distEnd ~= nil then
+		table.insert(parts, string.format("dist %s -> %s", studs(r.distStart), studs(r.distEnd)))
+	end
+	return table.concat(parts, "  ")
 end
 
 return Manip

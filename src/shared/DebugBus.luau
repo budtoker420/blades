@@ -22,9 +22,21 @@
 --                                                   rules state in place
 --                                                   (infinite stamina, forced
 --                                                   states)
--- BladesDebugServer installs hitDamage only while some fighter has god mode
--- and fighterTick only while some fighter has infinite stamina or a forced
--- state waiting.
+--   botManip(model, record)                         once per swing a bot
+--                                                   dragged or accelerated, as
+--                                                   its release ends, it is
+--                                                   stopped, or its attack
+--                                                   changes: what it planned
+--                                                   (record: kind "Accel" /
+--                                                   "Drag", action, turnYaw,
+--                                                   turnPitch, peak,
+--                                                   atRelease?, backAt?,
+--                                                   expected?, distStart?,
+--                                                   distEnd?; see
+--                                                   DebugManip.planText)
+-- BladesDebugServer installs hitDamage only while some fighter has god mode,
+-- fighterTick only while some fighter has infinite stamina or a forced
+-- state waiting, and botManip only while someone's combat log records.
 
 type Hook = (...any) -> ...any
 
@@ -42,6 +54,7 @@ local DebugBus: { [string]: Hook } = {
 	dummyAction = noop,
 	hitDamage = noop,
 	fighterTick = noop,
+	botManip = noop,
 }
 
 return DebugBus
