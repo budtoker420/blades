@@ -102,6 +102,32 @@ function Tests.run()
 			expect.eq(typeof(cue.range), "NumberRange", name .. ".range")
 			expect.truthy(cue.range.Min > 0 and cue.range.Max > cue.range.Min, name .. ".range")
 			expect.truthy(cue.voices >= 1 and cue.voices <= 4, name .. ".voices in 1..4")
+			if cue.lead ~= nil then
+				expect.truthy(cue.trim, name .. ".lead needs trim")
+				expect.truthy(cue.lead >= 0 and cue.lead <= 0.2, name .. ".lead in 0..0.2")
+			end
+			if cue.clip ~= nil then
+				expect.truthy(cue.clip > 0.1 and cue.clip < 1, name .. ".clip in 0.1..1")
+			end
+		end
+	end)
+
+	-- A whoosh swells from nothing: trimmed to its rise, with more lead-in
+	-- than an impact's, so it neither waits out a silent opening nor starts
+	-- with a step.
+	test("whooshes are trimmed with a lead-in", function()
+		for _, name in { "WhooshStrike", "WhooshHeavy", "WhooshStab" } do
+			local cue = S.Cues[name]
+			expect.truthy(cue.trim, name .. ".trim")
+			expect.truthy(cue.lead and cue.lead >= 0.03, name .. ".lead")
+			expect.truthy(not cue.scatter, name .. " plays from its start")
+		end
+		local shared = {}
+		for _, id in S.Cues.WhooshStrike.ids do
+			shared[id] = true
+		end
+		for _, id in S.Cues.WhooshStab.ids do
+			expect.truthy(not shared[id], `stab and strike share {id}`)
 		end
 	end)
 
@@ -163,6 +189,24 @@ function Tests.run()
 			and first.NoneStrike ~= first.PlateStrike, "strike leads differ")
 		expect.eq(first.PlateStrike, "ArmorPlate", "plate leads with the clank")
 		expect.eq(first.LeatherStrike, "ArmorLeather", "leather leads with the thud")
+	end)
+
+	-- Plate rings and thumps; a cut is not heard through it. Only a thrust,
+	-- which finds the gaps, keeps a flesh layer.
+	test("plate hits: a clank over the body's thump, no meat chop", function()
+		expect.truthy(#S.Cues.ArmorPlate.ids >= 4, "ArmorPlate has 4+ variants")
+		expect.truthy(#S.Cues.PlateThud.ids >= 4, "PlateThud has 4+ variants")
+		expect.truthy(S.Cues.ArmorPlate.trim and S.Cues.PlateThud.trim, "both land on their frame")
+		for _, kind in { "Strike", "Stab" } do
+			local cues = {}
+			for _, layer in S.Material.Plate.Hit[kind] do
+				cues[layer.cue] = true
+			end
+			expect.truthy(cues.ArmorPlate and cues.PlateThud, kind .. " has clank and thump")
+			expect.truthy(not cues.FleshChop and not cues.FleshSlash, kind .. " has no cut")
+		end
+		local strike = S.Material.Plate.Hit.Strike
+		expect.eq(#strike, 2, "a strike is clank and thump alone")
 	end)
 
 	-- Hunter only looks different: every layer of every event is Leather's.

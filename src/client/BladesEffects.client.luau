@@ -115,6 +115,9 @@ local FEINT_HURT_GRACE = 0.25
 local DEFAULT_PEAK = 0.12
 -- A clipped play (Cue.clip) fades out over its last this many seconds.
 local CLIP_FADE = 0.08
+-- A trimmed play (Cue.trim) keeps this much before the sample's first
+-- transient, unless the cue sets its own (Cue.lead).
+local DEFAULT_LEAD = 0.01
 
 -- Voices ----------------------------------------------------------------------
 -- Attachments under Terrain sit at plain world positions without a part.
@@ -241,6 +244,15 @@ task.spawn(function()
 	end
 end)
 
+-- Where a play of this variant starts in its sample when the cue is trimmed:
+-- just before its first transient (0 for an untrimmed cue).
+local function trimOf(cue: Cue, variant: Variant): number
+	if not cue.trim then
+		return 0
+	end
+	return math.max(variant.onset - (cue.lead or DEFAULT_LEAD), 0)
+end
+
 local function randomIn(r: NumberRange): number
 	return r.Min + (r.Max - r.Min) * math.random()
 end
@@ -329,8 +341,8 @@ local function play(name: string, at: Vector3, opts: PlayOpts?)
 		elseif cue.clip and audio.TimeLength > cue.clip then
 			start = math.random() * (audio.TimeLength - cue.clip)
 		end
-	elseif cue.trim then
-		start = math.max(variant.onset - 0.01, 0)
+	else
+		start = trimOf(cue, variant)
 	end
 	start += o.skip or 0
 	local speed = o.speed or randomIn(cue.pitch) * (o.pitch or 1)
@@ -1549,7 +1561,7 @@ local function onSwingStart(model: Model)
 	local whoosh = weaponSounds(model).Whoosh
 	local variant = pickVariant(bank)
 	local speed = randomIn(bank.cue.pitch) * whoosh.pitch
-	local trim = if bank.cue.trim then math.max(variant.onset - 0.01, 0) else 0
+	local trim = trimOf(bank.cue, variant)
 	local peakIn = math.max(variant.peakAt - trim, 0) / speed -- real seconds from play to peak
 	local startAt = startedAt + cfg.windup + WHOOSH_PEAK_AT * cfg.release - peakIn
 	if mine then

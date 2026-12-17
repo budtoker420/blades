@@ -16,11 +16,13 @@
 --   voices  players per variant (how many of one variant may overlap)
 --   trim    true: start at the sample's first transient, skipping the
 --           silence some samples open with, so an impact lands on its frame
+--   lead    seconds kept before that transient (default 0.01). A whoosh
+--           swells from nothing, so it keeps more than an impact does
 --   gore    true: only built when BladesEffects' GORE switch is on
 --   scatter true: each play starts at a random transient inside the sample
 --           (long armour-rattle and creak takes give many short variations)
 --   clip    seconds of the sample a play lasts (faded out at the end); for
---           slicing long takes, used with scatter
+--           slicing long takes (with scatter) or dropping a long tail
 -- Leave a cue's ids empty to keep it silent.
 --
 -- What plays for which armour is in Sounds.Material, below the cues.
@@ -32,6 +34,7 @@ export type Cue = {
 	range: NumberRange,
 	voices: number,
 	trim: boolean?,
+	lead: number?,
 	gore: boolean?,
 	scatter: boolean?,
 	clip: number?,
@@ -41,48 +44,60 @@ local Sounds = {}
 
 Sounds.Cues = {
 	-- Swings: one whoosh per attack, timed so its loudest moment meets the
-	-- middle of the release ---------------------------------------------------
+	-- middle of the release. Airy, full-range passes: each is one smooth rise
+	-- and fall with air up to 12 kHz and more, and no low thump under it ----------
 
 	-- Right / Left / Under strikes
 	WhooshStrike = {
 		ids = {
-			9126014020, -- Swish Med High End Sharp Swords Fast Punches
-			9126014008, -- Swish Med High End Sharp Swords Fast Punches
-			9126013382, -- Swish Med High End Sharp Swords Fast Punches
-			9126013644, -- Swish Med High End Sharp Swords Fast Punches
-			9126013811, -- Swish Med High End Sharp Swords Fast Punches
+			9120705428, -- Whooshes Wipes Airy Slices 5
+			9120705420, -- Whooshes Wipes Airy Slices 4
+			9120705959, -- Whooshes Wipes Airy Slices 4 (second take)
+			9120704978, -- Whooshes Fast Wipes Quick Airy Slices 3
+			9120705702, -- Whooshes Wipes Airy Slices 1
 		},
-		volume = 0.75,
-		pitch = NumberRange.new(0.94, 1.06),
+		volume = 1.6,
+		pitch = NumberRange.new(0.95, 1.05),
 		range = NumberRange.new(6, 80),
 		voices = 2,
+		trim = true,
+		lead = 0.06,
 	},
-	-- Overhead: bigger and lower
+	-- Overhead: bigger and lower, a longer rush with body under the air. The
+	-- weight is in the recording, so it is barely pitched down. These takes
+	-- open with up to a second of silence (trim) and trail off long (clip)
 	WhooshHeavy = {
 		ids = {
-			9119690853, -- Swish Big Fat Short 1
-			9119691084, -- Swish Big Fat Short 3
-			9119691376, -- Swish Big Fat Short 5
-			9119691083, -- Swish Big Fat Short 2
+			9126231187, -- Whoosh Bys Fast Passing Swooshes Airy Rush Hiss 1
+			9126231410, -- Whoosh Bys Fast Passing Swooshes Airy Rush Hiss 1 (second take)
+			9126231485, -- Whoosh Bys Fast Passing Swooshes Airy Rush Hiss 2
+			9126231696, -- Whoosh Bys Fast Passing Swooshes Airy Rush Hiss 2 (second take)
+			9126231508, -- Whoosh Bys Fast Passing Swooshes Airy Rush Hiss 1 (third take)
 		},
-		volume = 0.7,
-		pitch = NumberRange.new(0.84, 0.94),
+		volume = 0.95,
+		pitch = NumberRange.new(0.92, 1.02),
 		range = NumberRange.new(6, 90),
 		voices = 2,
+		trim = true,
+		lead = 0.1,
+		clip = 0.95,
 	},
-	-- Stab: short, thin, pitched up
+	-- Stab: the strike's sister takes, shorter, thinner and brighter
 	WhooshStab = {
 		ids = {
-			9119699897, -- Swish High End Thin Sharp Thick 3
-			9119700600, -- Swish High End Thin Sharp Thick 14
-			9119698495, -- Swish High End Thin Sharp Thick 3 (second take)
-			9119699577, -- Swish High End Thin Sharp Thick 1
-			9119699314, -- Swish High End Thin Sharp Thick 15
+			9120704715, -- Whooshes Fast Wipes Quick Airy Slices 4
+			9120704525, -- Whooshes Fast Wipes Quick Airy Slices 2
+			9120705181, -- Whooshes Fast Wipes Quick Airy Slices 5
+			9120704519, -- Whooshes Fast Wipes Quick Airy Slices 1
+			9120704522, -- Whooshes Fast Wipes Quick Airy Slices 3 (second take)
+			9120704709, -- Whooshes Fast Wipes Quick Airy Slices 2 (second take)
 		},
-		volume = 0.75,
-		pitch = NumberRange.new(1.06, 1.18),
+		volume = 1.5,
+		pitch = NumberRange.new(0.98, 1.08),
 		range = NumberRange.new(6, 70),
 		voices = 2,
+		trim = true,
+		lead = 0.05,
 	},
 
 	-- Hits on a body ---------------------------------------------------------------
@@ -131,17 +146,42 @@ Sounds.Cues = {
 		voices = 2,
 		trim = true,
 	},
-	-- blade on plate armour (target's Armor attribute = "Plate")
+	-- blade on plate armour (target's Armor attribute = "Plate"): a dry, hard
+	-- clank in the middle of the range, under a parry's bright ring. Each take
+	-- is one clean hit that dies away within about 0.15 s and does not hold a
+	-- note, so it reads as steel worn on a body, not a gong; clip drops the
+	-- last of its tail
 	ArmorPlate = {
 		ids = {
-			9119072660, -- Shield Clang As Hit Metal Sword Hubcap 1
-			9119072674, -- Shield Clang As Hit Metal Sword Hubcap 2
-			9116751108, -- Metal Plate Impact Manhole Hit 2
-			9116750726, -- Metal Plate Impact Manhole Hit 1
+			9116541944, -- Metal Clanks 2
+			9116542304, -- Metal Clanks 6
+			9116542403, -- Metal Clanks 7
+			9116542556, -- Metal Clanks 8
+			9116542599, -- Metal Clanks 9
+			9116542897, -- Metal Clanks 11
+			9119028721, -- Sever Metal Hit 2
 		},
-		volume = 0.4,
-		pitch = NumberRange.new(0.9, 1.04),
+		volume = 0.8,
+		pitch = NumberRange.new(0.92, 1.04),
 		range = NumberRange.new(10, 170),
+		voices = 2,
+		trim = true,
+		clip = 0.5,
+	},
+	-- the wearer behind the plate: the low thump of metal driven into a body,
+	-- under every ArmorPlate clank (plate's weight, in place of the meat chop)
+	PlateThud = {
+		ids = {
+			9113500268, -- Body Hit Metal Impact 10
+			9113500330, -- Body Hit Metal Impact 11
+			9113500001, -- Body Hit Metal Impact 5
+			9113500166, -- Body Hit Metal Impact 8
+			9113500221, -- Body Hit Metal Impact 9
+			9113500009, -- Body Hit Metal Impact 4
+		},
+		volume = 1.8,
+		pitch = NumberRange.new(0.9, 1.02),
+		range = NumberRange.new(8, 140),
 		voices = 2,
 		trim = true,
 	},
@@ -421,9 +461,10 @@ Sounds.Material = {
 	},
 	Plate = {
 		Hit = {
-			-- steel on steel plate; a thrust finds the gaps, so more flesh
-			Strike = { { cue = "ArmorPlate" }, { cue = "FleshChop", volume = 0.3 } },
-			Stab = { { cue = "ArmorPlate", volume = 0.75, pitch = 1.08 }, { cue = "FleshStab", volume = 0.6 }, { cue = "FleshChop", volume = 0.2 } },
+			-- steel on steel plate, the body thumping behind it; a thrust finds
+			-- the gaps, so a thinner clank and some flesh
+			Strike = { { cue = "ArmorPlate" }, { cue = "PlateThud" } },
+			Stab = { { cue = "ArmorPlate", volume = 0.75, pitch = 1.08 }, { cue = "FleshStab", volume = 0.6 }, { cue = "PlateThud", volume = 0.5 } },
 		},
 		React = { { cue = "PlateRattle" } },
 		Step = { { cue = "Footstep", volume = 1.2, pitch = 0.82 }, { cue = "PlateRattle", volume = 0.6 } },
