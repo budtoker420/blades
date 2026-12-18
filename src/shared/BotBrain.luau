@@ -827,17 +827,31 @@ end
 --             bot that reads turns (manipRead) times it on their turn as it
 --             is going, and keeps re-timing it as long as the guard is not
 --             yet up; one that does not assumes a plain swing.
--- Everything here is seen a little late: ReadLag of its reaction time.
+-- Everything here is seen a little late: ReadLag of its reaction time. A
+-- player hits what their screen shows, the bot ViewLag behind itself: its
+-- own steps count that much late in both the read and the step out, and a
+-- step out not clear by the time the guard is needed guards as well.
 
 BotBrain.EvadeMargin = 0.5 -- studs: past their reach a step out aims for (the blade's far end, the root's spread)
 BotBrain.EvadeLag = 0.12 -- seconds of a step out lost to easing into it (MoveAccelTime, the walk's own Smooth)
-BotBrain.ContactSlack = 0.2 -- studs nearer than it will stand that a read swing is played at (a graze counts)
+-- studs nearer than it will stand that a read swing is played at: a graze
+-- counts, and on a player's screen its arms and blade are out where the
+-- server's parts (a body at rest) are not (0.2 let good accels and drags in)
+BotBrain.ContactSlack = 0.5
 BotBrain.ReadTurnMax = 90 -- degrees: the furthest a read carries the attacker's turn on
 BotBrain.ReadLag = 0.5 -- share of its reaction time a re-read lags behind (a swing it already watches)
 BotBrain.Retime = 0.025 -- seconds: a planned guard moves only for a change of the read larger than this
 BotBrain.ReadAhead = 1.5 -- studs: past their reach (and what their step brings) a swing is not read at all
 BotBrain.EvadePace = 3 -- steer's pace while stepping out: full backpedal from a stud off its range
 BotBrain.EvadeOvershoot = 1.2 -- studs a step out aims past where it needs to be (evadeRange)
+-- A player's hit is decided on their own screen, where a bot stands where
+-- it stood this long ago (replication and interpolation): what the bot does
+-- with its feet counts that much late against a player.
+BotBrain.ViewLag = 0.15
+-- A step out still guards (a backup) once the blow, as read, is this close
+-- to needing the guard raised: it never gives up the parry to a back step
+-- that is not yet clear.
+BotBrain.GuardMargin = 0.04
 
 -- The studs a release lunge (Config.Movement.Lunge) adds to a fighter
 -- walking forward at `speed`: the half-sine pulse's extra over its Time.
@@ -871,12 +885,13 @@ export type EvadeContext = {
 	lunge: number, -- studs their release lunge adds
 	reach: number, -- their weapon's reach (Weapons.geometry)
 	room: number, -- studs it can back off before the arena's edge
+	lag: number?, -- seconds its steps count late (ViewLag against a player)
 }
 
 -- The distance left between them when the blade has passed, if the bot
 -- backs straight off from now.
 function BotBrain.evadeGap(c: EvadeContext): number
-	local run = math.max(0, c.left - BotBrain.EvadeLag)
+	local run = math.max(0, c.left - BotBrain.EvadeLag - (c.lag or 0))
 	local travel = math.min(c.back * run, math.max(0, c.room))
 	return c.dist + travel - math.max(0, c.closing) * math.max(0, c.left) - c.lunge
 end

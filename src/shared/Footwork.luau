@@ -23,9 +23,9 @@
 --               No accel or drag on a Long swing (ManipControl plans a turn
 --               for the distance as it stands, not one closing at full walk).
 --   side pressure: during its own windup and release (not a Long one, not
---     while it accels or drags), during the opponent's windup (with the way
---     their blade travels, so it has to chase) and their recovery (to their
---     weaker side), it circles round them. Bounded so its own blade still
+--     while it accels or drags) and the opponent's recovery (to their weaker
+--     side), it circles round them; never while their swing is on its way
+--     (the defence reads it from where the bot stands). Bounded so its own blade still
 --     lands: the bearing turns at speed / distance, at most TurnShare of its
 --     turn cap, and the speed asked is at most PressureShare of the sideways
 --     walk the movement rules allow in that phase (Strafe x the phase's
@@ -471,18 +471,15 @@ function Footwork.step(st: State, c: Context, rng: Rng): Out
 		return out -- its own recovery, a parry: the server's footwork
 	end
 
-	-- their swing coming: circle with their blade's travel so it has to chase
+	-- their swing coming (windup or release): on its guard, its feet are the
+	-- defence's (BladesServer reads the swing and may step out). Circling
+	-- with their blade through their windup was dropped: it gained 0.01 to
+	-- 0.02 s, but moved the bearing the bot reads their turn against, and a
+	-- player's hit is decided on their screen, where a moving bot is a
+	-- moment behind: Master stopped parrying good accels and drags
 	local theirs = attacking(c.P, c.oppAction)
-	if theirs and c.oppPhase == "Windup" then
-		if c.oppSeq ~= st.oppSeq then
-			st.oppSeq = c.oppSeq
-			local travel = Footwork.Travel[c.oppAction :: string] or 0
-			st.oppSide = keepIn(c, if travel ~= 0 then travel else Footwork.pickSide(c, st.side))
-		end
-		out.circle = st.oppSide * Footwork.pressureSpeed(c, c.turnRate, nil, nil, dist)
+	if theirs and (c.oppPhase == "Windup" or c.oppPhase == "Release") then
 		return out
-	elseif theirs and c.oppPhase == "Release" then
-		return out -- on its guard: the defence's footwork
 	end
 
 	-- the approach for its next attack

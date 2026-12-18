@@ -2163,7 +2163,8 @@ function Tests.run()
 	-- speed and lunges at the release. Whenever canEvade says the step makes
 	-- it pass short, the blade must touch nowhere in the release (with
 	-- every weapon, strike and stab); and from the edge of reach against a
-	-- fighter standing or stepping in slowly, it does say so.
+	-- fighter standing or stepping in slowly, it does say so. Also as a
+	-- player sees it: the bot where it stood ViewLag ago (canEvade's lag).
 	test("evade: whenever canEvade says a back step makes it miss, the blade passes short", function()
 		local frame = 1 / 60
 		local said, sure = 0, 0
@@ -2176,6 +2177,7 @@ function Tests.run()
 			for _, action in { "Right", "Left", "Overhead", "Under", "Stab" } do
 				local cfg = PW.Actions[action]
 				local ends = cfg.windup + cfg.release
+				for _, lag in { 0, B.ViewLag } do
 				for _, react in { 0.12, 0.3 } do
 					for _, closing in { 0, 4, 8, 12.8 } do
 						for start = g.reach - 0.5, g.reach + 2.5, 0.25 do
@@ -2191,6 +2193,7 @@ function Tests.run()
 							end
 							local dNow = start - walked(react)
 							local ev = {
+								lag = lag,
 								dist = dNow,
 								closing = closing,
 								back = M.WalkSpeed * M.Back,
@@ -2206,6 +2209,11 @@ function Tests.run()
 								local pos, vel, smooth = 0, 0, 1 -- its distance walked back
 								local range = B.evadeRange(ev)
 								local touched, closest = false, math.huge
+								local past = {} -- its distance walked back, frame by frame
+								local function shown(ts)
+									local k0 = math.floor((ts - lag) / frame)
+									return if k0 < 0 then 0 else (past[math.min(k0, #past)] or 0)
+								end
 								local k = 0
 								local t = 0
 								while t < ends do
@@ -2225,11 +2233,12 @@ function Tests.run()
 										vel = nv.Z
 										pos += vel * (if eased > 1e-6 then mult / eased else 1) * frame
 									end
+									past[k] = pos
 									-- (four looks a frame: a blade sweeps half a stud or more in one)
 									for sub = 0, 3 do
 										local ts = t + sub * frame / 4
 										if ts >= cfg.windup and ts < ends then
-											local d = start - walked(ts) + pos
+											local d = start - walked(ts) + (if lag > 0 then shown(ts) else pos)
 											closest = math.min(closest, d)
 											if touches(action, ts, weapon, g, d, 0, 0) then
 												touched = true
@@ -2244,11 +2253,12 @@ function Tests.run()
 								if closing <= 4 and start <= g.reach + 0.5 and react <= 0.12 then
 									sure += 1
 								end
-							elseif closing == 0 and react <= 0.12 and start >= g.reach - 0.25 and start <= g.reach + 0.5 then
+							elseif lag == 0 and closing == 0 and react <= 0.12 and start >= g.reach - 0.25 and start <= g.reach + 0.5 then
 								error(string.format("%s %s from %.2f standing: a step out should do it", weapon, action, start))
 							end
 						end
 					end
+				end
 				end
 			end
 		end

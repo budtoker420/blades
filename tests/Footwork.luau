@@ -703,32 +703,22 @@ function Tests.run()
 		expect.truthy(r.contact, "and it lands")
 	end)
 
-	-- During their windup it circles the way their blade travels, so their
-	-- swing chases it: against an opponent who swings a Right or a Left at
-	-- where it saw the bot OppReact ago (turning at their cap), their blade
-	-- arrives later than if it circled the other way, or not at all.
-	test("pressure: during their windup it goes with their blade, which then arrives later", function()
-		local notes = {}
-		for _, weapon in P.WeaponOrder do
-			local range = 4.45 + extraOf(weapon)
-			for _, action in { "Right", "Left" } do
-				local with = sim({ weapon = weapon, oppAction = action, pos = Vector3.new(0, 0, range), range = range, oppReact = F.OppReact, oppCap = P.TurnCap.Strike.Windup.X })
-				expect.truthy(#with.circles > 0, "circles")
-				local dir = math.sign(with.circles[1])
-				expect.eq(dir, F.Travel[action], weapon .. " " .. action .. ": with the blade")
-				-- the same, made to circle the other way, and standing still
-				local against = sim({ weapon = weapon, oppAction = action, pos = Vector3.new(0, 0, range), range = range, oppReact = F.OppReact, oppCap = P.TurnCap.Strike.Windup.X, flip = true })
-				local still = sim({ weapon = weapon, oppAction = action, pos = Vector3.new(0, 0, range), range = range, oppReact = F.OppReact, oppCap = P.TurnCap.Strike.Windup.X, plain = true })
-				local function show(x)
-					return if x then string.format("%.3f", x) else "miss"
-				end
-				table.insert(notes, string.format("%s %s with %s / still %s / against %s", weapon, action, show(with.theirs), show(still.theirs), show(against.theirs)))
-				local w = with.theirs or math.huge
-				expect.truthy(w > (against.theirs or math.huge) - 1e-9 or not against.theirs and not with.theirs, weapon .. " " .. action .. ": later than going against it")
-				expect.truthy(w >= (still.theirs or math.huge) - 1e-9 or not with.theirs, weapon .. " " .. action .. ": no sooner than standing")
+	-- While their swing is on its way (windup or release) it does not circle:
+	-- the defence reads the swing from where the bot stands, and a player
+	-- sees a moving bot a moment late.
+	test("pressure: none while their swing is on its way", function()
+		local c = chooseCtx(1)
+		c.due = 5
+		for _, action in { "Right", "Left", "Overhead", "Under", "Stab" } do
+			for _, phase in { "Windup", "Release" } do
+				local st = F.new(0)
+				c.oppAction, c.oppPhase, c.oppSeq = action, phase, 7
+				local out = F.step(st, c, scripted({ 0.5 }))
+				expect.truthy(out.circle == nil and out.range == nil, action .. " " .. phase .. ": its feet are the defence's")
 			end
 		end
-		return table.concat(notes, "; ")
+		c.oppPhase = "Recovery"
+		expect.truthy(F.step(F.new(0), c, scripted({ 0.5 })).circle ~= nil, "their recovery: round them")
 	end)
 
 	-- Near the arena edge it does not circle outward.

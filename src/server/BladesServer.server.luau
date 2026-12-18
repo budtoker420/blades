@@ -115,6 +115,7 @@ type Bot = {
 	manipState: ManipControl.State, -- where its drag is (holding or sweeping back)
 	manipLog: any?, -- what it planned for that swing, for the debug log (DebugBus.botManip)
 	oppParts: { model: Model, at: number, list: { BasePart } }?, -- what its blade can hit of the opponent
+	ownParts: { at: number, list: { BasePart } }?, -- what their blade can hit of it (a read's target)
 	pitch: number, -- its look pitch (LookPitch attribute), eased; only manipulation moves it
 	sentPitch: number,
 	rangeNow: number, -- eased fighting distance...
@@ -1314,12 +1315,13 @@ local function trackTurn(threat: Threat, oinfo: Info, opp: Model, oRoot: BasePar
 end
 
 -- When their swing would first meet this bot (a time), played forward
--- (ManipControl.landsAt, an R6 fighter at rest) at the distance the two will
--- be at (BotBrain.contactDistance): a bot that reads turns plays it on
--- turning as they are turning and, should that pass it by, coming back to
--- face it at once (the soonest a drag can come back); one that does not
--- plays a plain swing. nil: from there it passes short.
-local function readSwing(threat: Threat, os_: Rules.State, OP: any, oinfo: Info, t: number, dist: number, closing: number, lunge: number, rise: number): number?
+-- (ManipControl.landsAt) against the bot's own parts as they stand now (an
+-- arm out or a blade raised is met sooner than a body at rest), moved in by
+-- what the two will close before the blow (BotBrain.contactDistance): a bot
+-- that reads turns plays it on turning as they are turning and, should that
+-- pass it by, coming back to face it at once (the soonest a drag can come
+-- back); one that does not plays a plain swing. nil: it passes short.
+local function readSwing(threat: Threat, os_: Rules.State, OP: any, oinfo: Info, t: number, dist: number, closing: number, lunge: number, rise: number, target: { ManipControl.Box }, partsAt: number): number?
 	local action = os_.action :: string
 	local cfg = OP.Actions[action]
 	local releaseAt = os_.start + cfg.windup
@@ -1338,18 +1340,38 @@ local function readSwing(threat: Threat, os_: Rules.State, OP: any, oinfo: Info,
 		turn = { Yaw = BotBrain.ReadTurnMax, Pitch = BotBrain.ReadTurnMax },
 		rate = rate,
 	}
+	if #target > 0 then
+		q.target = target
+		q.margin = q.distance - partsAt -- (its parts, partsAt off now, where they will be met)
+	end
 	local home = { 0, 0 }
+	local first, after = home, home
 	if threat.read and threat.yaw and threat.pitch then
 		q.yaw, q.pitch = threat.yaw, threat.pitch
 		local left = releaseAt + cfg.release * 0.5 - t
-		local goal = {
+		first = {
 			BotBrain.readGoal(q.yaw, math.clamp(threat.yawRate, -rate.Yaw, rate.Yaw), left),
 			BotBrain.readGoal(q.pitch, math.clamp(threat.pitchRate, -rate.Pitch, rate.Pitch), left),
 		}
-		local at = ManipControl.landsAt(q, goal, goal) or ManipControl.landsAt(q, home, home)
-		return if at then releaseAt + at else nil
+		after = first
 	end
-	local at = ManipControl.landsAt(q, home, home)
+	-- played ContactSlack nearer, then (a heavy head passes over a body that
+	-- close: a battleaxe Left from 3.6 studs) where it will really stand
+	local function lands(): number?
+		local a = ManipControl.landsAt(q, first, after)
+		if not a and first ~= home then
+			a = ManipControl.landsAt(q, home, home)
+		end
+		return a
+	end
+	local at = lands()
+	if not at then
+		q.distance = math.max(BotBrain.MinSeparation, q.distance + BotBrain.ContactSlack)
+		if q.target then
+			q.margin = q.distance - partsAt
+		end
+		at = lands()
+	end
 	return if at then releaseAt + at else nil
 end
 
@@ -1479,10 +1501,27 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		local mine = bot.vel:Dot(away) -- its own step away
 		local lungeEnds = os_.start + cfg.windup + (if OP.Movement then OP.Movement.Lunge.Time else 0)
 		local lunge = if t < lungeEnds then BotBrain.lungeReach(OP, theirs) else 0
-		local near = dist <= oinfo.geom.reach + BotBrain.ReadAhead + math.max(0, theirs) * math.max(0, threat.ends - t)
-		local read = if near
-			then readSwing(threat, os_, OP, oinfo, t, dist, theirs - mine, lunge, root.Position.Y - oRoot.Position.Y)
-			else nil
+		-- a player sees it ViewLag late: as far as its own step has not yet shown
+		local lag = if oinfo.bot then 0 else BotBrain.ViewLag
+		local seenAt = dist - mine * lag
+		local near = seenAt <= oinfo.geom.reach + BotBrain.ReadAhead + math.max(0, theirs) * math.max(0, threat.ends - t)
+		local read = nil
+		if near then
+			local own = bot.ownParts
+			if not own or t - own.at > 0.5 then
+				local list = {}
+				for _, d in model:GetDescendants() do
+					if d:IsA("BasePart") and d.CanQuery then
+						table.insert(list, d)
+					end
+				end
+				own = { at = t, list = list }
+				bot.ownParts = own
+			end
+			local facing = CFrame.new(oRoot.Position) * CFrame.Angles(0, BotBrain.yawToward(oRoot.Position, root.Position), 0)
+			local target = ManipControl.targetFrom(facing, (own :: any).list)
+			read = readSwing(threat, os_, OP, oinfo, t, seenAt, theirs - mine, lunge, root.Position.Y - oRoot.Position.Y, target, dist)
+		end
 		table.insert(threat.reads, { at = t, hit = read })
 		local seen = BotBrain.laggedRead(threat.reads, t, traits.reaction * BotBrain.ReadLag)
 		local hit = seen and seen.hit
@@ -1491,17 +1530,26 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 			local walk = if P.Movement then P.Movement.WalkSpeed else Config.Movement.WalkSpeed
 			local backScale = Rules.moveScale(s, t, P, -1, model:GetAttribute("Armor"))
 			local ev: BotBrain.EvadeContext = {
-				dist = dist,
+				dist = seenAt,
 				closing = math.max(0, theirs),
 				back = walk * traits.moveScale * backScale,
 				left = threat.ends - t,
 				lunge = lunge,
 				reach = oinfo.geom.reach,
 				room = roomAlong(root.Position, away, center, radius),
+				lag = lag,
 			}
 			local own = s.action and P.Actions[s.action]
 			local footFree = (own == nil or Rules.phaseOf(s, t, P) == "Recovery") and not (tac and tac.hold)
-			if footFree and BotBrain.canEvade(ev) and (threat.mode == "Evade" or threat.roll < BotBrain.evadeChance(traits, P)) then
+			-- a step out that is not clear by the time a guard must go up guards as well
+			local lead = if threat.read then BotBrain.parryLead(P) else BotBrain.habitLead(mind, P)
+			local stillTime = t < hit - lead - BotBrain.GuardMargin
+			if
+				footFree
+				and stillTime
+				and BotBrain.canEvade(ev)
+				and (threat.mode == "Evade" or threat.roll < BotBrain.evadeChance(traits, P))
+			then
 				if threat.mode ~= "Evade" then
 					bot.stats.evades += 1
 				end
@@ -1510,7 +1558,7 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 				bot.evadeRange = BotBrain.evadeRange(ev)
 			else
 				if threat.mode == "Evade" then
-					bot.stats.evadeFails += 1 -- they chased it down
+					bot.stats.evadeFails += 1 -- not clear in time (they chased): it guards, still backing off
 				end
 				threat.mode = "Guard"
 				bot.judgedKey = key
@@ -1519,7 +1567,7 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 					action = action,
 					hitAt = hit,
 					free = s.action == nil and t >= s.lockUntil,
-					lead = if threat.read then BotBrain.parryLead(P) else BotBrain.habitLead(mind, P),
+					lead = lead,
 					stamina = stamina,
 				}, traits, rng :: any, P)
 				if plan then
