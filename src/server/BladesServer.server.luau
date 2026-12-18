@@ -92,6 +92,7 @@ type Bot = {
 	guardUntil: number, -- when its last guard's window closed (or will)
 	manip: string?, -- "Accel" / "Drag": how it is turning its current attack `manipSeq`
 	manipSeq: number,
+	manipAction: string?, -- the attack it was rolled for (a Morph keeps the seq, not the attack)
 	manipState: ManipControl.State, -- where its drag is (holding or sweeping back)
 	manipLog: any?, -- what it planned for that swing, for the debug log (DebugBus.botManip)
 	oppParts: { model: Model, at: number, list: { BasePart } }?, -- what its blade can hit of the opponent
@@ -998,6 +999,7 @@ local function newBot(model: Model, info: Info, opp: Model, spot: CFrame, level:
 		guardUntil = 0,
 		manip = nil,
 		manipSeq = -1,
+		manipAction = nil,
 		manipState = ManipControl.new(),
 		pitch = 0,
 		sentPitch = 0,
@@ -1549,10 +1551,12 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		+ math.rad(traits.aimError) * math.sin(t * 1.3 + bot.aimPhase)
 	-- swing manipulation: turned into its swing (accel) or away from it (drag).
 	-- Rolled once for each new attack, wherever it came from: its own opening,
-	-- a riposte, a punish or the next swing of a chain; not one it means to feint
-	if s.action and s.seq ~= bot.manipSeq and not s.stopped then
+	-- a riposte, a punish or the next swing of a chain; not one it means to feint.
+	-- A Morph keeps the seq but not the attack (a Left morphed into a stab has
+	-- no turn to carry over): rolled again for the attack it became
+	if s.action and (s.seq ~= bot.manipSeq or s.action ~= bot.manipAction) and not s.stopped then
 		flushManipLog(model, bot)
-		bot.manip, bot.manipSeq, bot.manipState = nil, s.seq, ManipControl.new()
+		bot.manip, bot.manipSeq, bot.manipAction, bot.manipState = nil, s.seq, s.action, ManipControl.new()
 		local feinting = false
 		for _, plan in bot.plans do
 			if plan.seq == s.seq and plan.input == "Feint" then
@@ -1570,7 +1574,7 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		end
 	end
 	local turnYaw, turnPitch = 0, 0
-	if bot.manip and s.action and s.seq == bot.manipSeq and not s.stopped then
+	if bot.manip and s.action and s.seq == bot.manipSeq and s.action == bot.manipAction and not s.stopped then
 		-- as far as still lands from where it stands, played forward each frame
 		-- (ManipControl), up to the level's own turn
 		local turn = traits.manipTurn or D.ManipTurn
@@ -1616,7 +1620,7 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		local log = bot.manipLog
 		if log then
 			local el = t - s.start
-			local travel = ManipControl.TRAVEL[s.action :: string]
+			local travel = ManipControl.TRAVEL[s.action :: string] or { 0, 0 }
 			local along = travel[1] * math.deg(off) + travel[2] * math.deg(bot.pitch)
 			if math.abs(along) > math.abs(log.peak) then
 				log.peak = along
@@ -1698,7 +1702,7 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		-- (an accel or a drag steps in further, to where the arc gives its turn the most time)
 		range = extra + if swinging
 			then BotBrain.manipRange(
-				if s.seq == bot.manipSeq then bot.manip else nil,
+				if s.seq == bot.manipSeq and s.action == bot.manipAction then bot.manip else nil,
 				math.min(bot.rangeNow, traits.range - 0.3),
 				BotBrain.extraMeasure(info.geom)
 			)
