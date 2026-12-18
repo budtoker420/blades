@@ -2099,6 +2099,163 @@ function Tests.run()
 		end
 	end)
 
+	-- Reading a swing on its way ---------------------------------------------------------
+
+	-- lungeReach is the half-sine pulse's extra distance, as the movement rules move it.
+	test("lungeReach: the studs a release lunge adds", function()
+		local L = P.Movement.Lunge
+		for _, speed in { 6, 11.2, 16 } do
+			local sum, frame = 0, 1 / 600
+			for x = 0, L.Time, frame do
+				sum += speed * (L.Scale - 1) * math.sin(math.pi * x / L.Time) * frame
+			end
+			expect.near(B.lungeReach(P, speed), sum, "speed " .. speed, 0.01)
+		end
+		expect.eq(B.lungeReach(P, 0), 0, "standing")
+		expect.eq(B.lungeReach(P, -4), 0, "backing")
+	end)
+
+	test("readGoal, contactDistance and laggedRead", function()
+		expect.near(B.readGoal(10, 200, 0.2), 50, "turning on")
+		expect.eq(B.readGoal(70, 300, 0.3), B.ReadTurnMax, "no further than ReadTurnMax")
+		expect.eq(B.readGoal(-70, -300, 0.3), -B.ReadTurnMax, "either way")
+		expect.near(B.readGoal(10, 200, -1), 10, "nothing left")
+		expect.near(B.contactDistance(6, 4, 0.5, 0.8), 6 - 2 - 0.8 - B.ContactSlack, "closing")
+		expect.near(B.contactDistance(5, -4, 0.5, 0), 7 - B.ContactSlack, "parting")
+		expect.eq(B.contactDistance(3, 12, 0.5, 1), B.MinSeparation, "never through them")
+		local reads = { { at = 1.0, hit = 2 }, { at = 1.1, hit = 2.1 }, { at = 1.2, hit = 1.9 }, { at = 1.3, hit = nil } }
+		expect.eq(B.laggedRead(reads, 1.25, 0.1).at, 1.1, "the newest old enough")
+		expect.eq(#reads, 3, "older ones dropped")
+		expect.eq(B.laggedRead(reads, 1.12, 0.5).at, 1.1, "none old enough: the oldest")
+		expect.eq(B.laggedRead({}, 1, 0.1), nil, "none")
+	end)
+
+	test("evadeChance: its level's, bent by its agility, within 0 and 1", function()
+		expect.near(B.evadeChance(traits({ evade = 0.4, agility = 1.25 }), P), 0.5, "agile")
+		expect.near(B.evadeChance(traits({ evade = 0.4, agility = 0.75 }), P), 0.3, "heavy-footed")
+		expect.eq(B.evadeChance(traits({ evade = 0.9, agility = 1.25 }), P), 1, "capped")
+		local plain = traits({ agility = 1 })
+		plain.evade = nil
+		expect.near(B.evadeChance(plain, P), P.Dummy.Evade, "no level: Dummy.Evade")
+		for _, name in P.Dummy.LevelOrder do
+			local lv = P.Dummy.Levels[name]
+			expect.truthy(lv.Evade and lv.Evade >= 0 and lv.Evade <= 1, name .. " has an Evade")
+			expect.truthy(lv.Footwork and lv.Footwork >= 0 and lv.Footwork <= 1, name .. " has a Footwork")
+		end
+		local prev = nil
+		for _, name in P.Dummy.LevelOrder do
+			local lv = P.Dummy.Levels[name]
+			if prev then
+				expect.truthy(lv.Evade > prev.Evade and lv.Footwork > prev.Footwork, name .. " is lighter on its feet")
+			end
+			prev = lv
+		end
+		local s = B.skilled(B.personality(3), P.Dummy.Levels.Hard)
+		expect.eq(s.evade, P.Dummy.Levels.Hard.Evade, "skilled carries Evade")
+		expect.eq(s.footwork, P.Dummy.Levels.Hard.Footwork, "skilled carries Footwork")
+		local a = B.personality(3).agility
+		expect.truthy(a >= 0.75 and a <= 1.25, "a personality's agility")
+	end)
+
+	-- The step out as BladesServer makes it (steer at the evade range and
+	-- pace, the movement rules' backpedal and phase speeds, the eased walk; 60
+	-- frames a second) against a swing whose fighter walks in at a steady
+	-- speed and lunges at the release. Whenever canEvade says the step makes
+	-- it pass short, the blade must touch nowhere in the release (with
+	-- every weapon, strike and stab); and from the edge of reach against a
+	-- fighter standing or stepping in slowly, it does say so.
+	test("evade: whenever canEvade says a back step makes it miss, the blade passes short", function()
+		local frame = 1 / 60
+		local said, sure = 0, 0
+		local worst = math.huge
+		for _, weapon in P.WeaponOrder do
+			local PW = P.forWeapon(weapon)
+			local M = PW.Movement
+			local L = M.Lunge
+			local g = W.geometry(weapon)
+			for _, action in { "Right", "Left", "Overhead", "Under", "Stab" } do
+				local cfg = PW.Actions[action]
+				local ends = cfg.windup + cfg.release
+				for _, react in { 0.12, 0.3 } do
+					for _, closing in { 0, 4, 8, 12.8 } do
+						for start = g.reach - 0.5, g.reach + 2.5, 0.25 do
+							-- the attacker's distance walked in by time t (its lunge rides on its step)
+							local function walked(t)
+								local d = closing * t
+								local into = t - cfg.windup
+								if into > 0 then
+									local x = math.min(into, L.Time)
+									d += closing * (L.Scale - 1) * L.Time / math.pi * (1 - math.cos(math.pi * x / L.Time))
+								end
+								return d
+							end
+							local dNow = start - walked(react)
+							local ev = {
+								dist = dNow,
+								closing = closing,
+								back = M.WalkSpeed * M.Back,
+								left = ends - react,
+								lunge = B.lungeReach(PW, closing),
+								reach = g.reach,
+								room = 100,
+							}
+							if dNow > B.MinSeparation and B.canEvade(ev) then
+								said += 1
+								-- the bot, at rest until it reacts, then stepping out
+								local s = R.new(0, PW)
+								local pos, vel, smooth = 0, 0, 1 -- its distance walked back
+								local range = B.evadeRange(ev)
+								local touched, closest = false, math.huge
+								local k = 0
+								local t = 0
+								while t < ends do
+									local dist = start - walked(t) + pos
+									if t >= react then
+										local opp = Vector3.zero
+										local me = Vector3.new(0, 0, dist)
+										local v = B.steer({ pos = me, opp = opp, center = Vector3.zero, radius = 1000, range = math.max(range, dist), speed = M.WalkSpeed, pace = B.EvadePace, circle = 0 })
+										local forward = if v.Magnitude > 0.1 then -v.Unit.Z else nil
+										local mult, eased = R.moveStep(smooth, s, t, frame, PW, forward, nil)
+										smooth = eased
+										local cap = M.WalkSpeed * eased
+										if v.Magnitude > cap then
+											v = v.Unit * cap
+										end
+										local nv = B.accelerate(Vector3.new(0, 0, vel), v, frame, B.MoveAccelTime)
+										vel = nv.Z
+										pos += vel * (if eased > 1e-6 then mult / eased else 1) * frame
+									end
+									-- (four looks a frame: a blade sweeps half a stud or more in one)
+									for sub = 0, 3 do
+										local ts = t + sub * frame / 4
+										if ts >= cfg.windup and ts < ends then
+											local d = start - walked(ts) + pos
+											closest = math.min(closest, d)
+											if touches(action, ts, weapon, g, d, 0, 0) then
+												touched = true
+											end
+										end
+									end
+									k += 1
+									t = k * frame
+								end
+								expect.falsy(touched, string.format("%s %s from %.2f, closing %g, seen at %.2f s: it said the step out makes it miss", weapon, action, start, closing, react))
+								worst = math.min(worst, closest - g.reach)
+								if closing <= 4 and start <= g.reach + 0.5 and react <= 0.12 then
+									sure += 1
+								end
+							elseif closing == 0 and react <= 0.12 and start >= g.reach - 0.25 and start <= g.reach + 0.5 then
+								error(string.format("%s %s from %.2f standing: a step out should do it", weapon, action, start))
+							end
+						end
+					end
+				end
+			end
+		end
+		expect.truthy(said > 100, "it says so often enough to matter (" .. said .. ")")
+		return string.format("%d step-outs checked, %d from the edge of reach; nearest in the release %.2f studs off reach (the blade already past)", said, sure, worst)
+	end)
+
 	-- Why guarding by habit loses to manipulation: an unread early guard is
 	-- still up for a plain strike but closes before a good drag lands; an
 	-- unread late guard is up in time for a plain strike but not for a good

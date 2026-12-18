@@ -61,7 +61,24 @@ type Plan = { at: number, input: string }
 -- follow-up (feint / morph / combo) on its own attack `seq`
 -- (a "Punish" is retried until `until_` while the bot is not yet free to attack)
 -- (a "Follow" feint may carry then_: the attack to throw when its lockout ends)
-type DuelPlan = { at: number, input: string, kind: string, key: string?, seq: number?, until_: number?, then_: string? }
+-- (a guard carries hit: the blow it was timed on, so a new read can move it)
+type DuelPlan = { at: number, input: string, kind: string, key: string?, seq: number?, until_: number?, then_: string?, hit: number? }
+-- the opponent's swing it is reading (BotBrain "Reading a swing on its way"):
+-- whether it reads their turn and its roll to step out (once a swing), what
+-- it is doing about it (nil: nothing yet, "Evade" stepping out, "Guard"),
+-- their turn off facing it and how fast it is going, and its reads so far
+type Threat = {
+	key: string,
+	read: boolean,
+	roll: number,
+	mode: string?,
+	yaw: number?,
+	pitch: number?,
+	yawRate: number,
+	pitchRate: number,
+	reads: { BotBrain.Read },
+	ends: number, -- when its release is over
+}
 type Bot = {
 	base: BotBrain.Traits, -- personality from the dummy's name
 	traits: BotBrain.Traits, -- this round's mood of it
@@ -74,6 +91,7 @@ type Bot = {
 	watchAt: number, -- ...since when...
 	watchReact: number, -- ...and how long this bot takes to notice it
 	judgedKey: string?,
+	threat: Threat?,
 	nextAttack: number,
 	idleFrom: number?,
 	regen: boolean, -- backing off to regenerate stamina
@@ -102,6 +120,9 @@ type Bot = {
 	circleNow: number, -- ...and circling speed
 	backoffUntil: number, -- stepping out after being parried
 	dodgeUntil: number, -- stepping out of reach of a swing it saw coming
+	evadeUntil: number, -- stepping out so a swing passes short...
+	evadeRange: number, -- ...to this far off
+	whiffSeq: number, -- last own swing seen miss (judged once each)
 	aimPhase: number,
 	circleSign: number,
 	circleFlipAt: number,
@@ -811,6 +832,9 @@ local function newStats(): { [string]: number }
 		chambers = 0,
 		punishes = 0,
 		dodges = 0,
+		evades = 0, -- stepped out of a swing to make it miss...
+		evadeFails = 0, -- ...and had to guard after all (they chased)
+		whiffed = 0, -- swings of theirs that passed short of it
 		feints = 0,
 		morphs = 0,
 		combos = 0,
@@ -915,7 +939,7 @@ local function resetBot(model: Model, info: Info, t: number)
 	clearCombat(model, info, t)
 	bot.traits = BotBrain.vary(bot.base, bot.rng :: any, 0.2)
 	bot.plans = {}
-	bot.watchKey, bot.judgedKey = nil, nil
+	bot.watchKey, bot.judgedKey, bot.threat = nil, nil, nil
 	bot.nextAttack = t + 0.5 + bot.rng:NextNumber() * 0.8
 	bot.idleFrom = t
 	bot.regen = false
@@ -932,6 +956,7 @@ local function resetBot(model: Model, info: Info, t: number)
 	model:SetAttribute("LookPitch", 0)
 	bot.backoffUntil = 0
 	bot.dodgeUntil = 0
+	bot.evadeUntil = 0
 	bot.walkSmooth = 1
 end
 
@@ -986,6 +1011,7 @@ local function newBot(model: Model, info: Info, opp: Model, spot: CFrame, level:
 		watchAt = 0,
 		watchReact = traits.reaction,
 		judgedKey = nil,
+		threat = nil,
 		nextAttack = 0,
 		idleFrom = nil,
 		regen = false,
@@ -1012,6 +1038,9 @@ local function newBot(model: Model, info: Info, opp: Model, spot: CFrame, level:
 		circleNow = 0,
 		backoffUntil = 0,
 		dodgeUntil = 0,
+		evadeUntil = 0,
+		evadeRange = 0,
+		whiffSeq = -1,
 		aimPhase = rng:NextNumber() * 2 * math.pi,
 		circleSign = traits.circleDir,
 		circleFlipAt = t + 2 + rng:NextNumber() * 3,
@@ -1255,6 +1284,77 @@ local function hasDefence(bot: Bot): boolean
 	return false
 end
 
+-- Their turn off facing this bot (degrees, +left, as ManipControl takes a
+-- turn) and their look pitch, and how fast each is going (eased over
+-- ReadRateTime): read every frame of their swing.
+local ReadRateTime = 0.06
+local function trackTurn(threat: Threat, oinfo: Info, opp: Model, oRoot: BasePart, root: BasePart, dt: number)
+	local bearing = BotBrain.yawToward(oRoot.Position, root.Position)
+	local yaw = math.deg((yawOf(oRoot.CFrame) - bearing + math.pi) % (2 * math.pi) - math.pi)
+	local look = if oinfo.bot then oinfo.bot.sentPitch else opp:GetAttribute("LookPitch")
+	local pitch = math.deg(if typeof(look) == "number" then look else 0)
+	local was, wasPitch = threat.yaw, threat.pitch
+	if was and wasPitch and dt > 0 then
+		local k = 1 - math.exp(-dt / ReadRateTime)
+		threat.yawRate += (((yaw - was + 180) % 360 - 180) / dt - threat.yawRate) * k
+		threat.pitchRate += ((pitch - wasPitch) / dt - threat.pitchRate) * k
+	end
+	threat.yaw, threat.pitch = yaw, pitch
+end
+
+-- When their swing would first meet this bot (a time), played forward
+-- (ManipControl.landsAt, an R6 fighter at rest) at the distance the two will
+-- be at (BotBrain.contactDistance): a bot that reads turns plays it on
+-- turning as they are turning and, should that pass it by, coming back to
+-- face it at once (the soonest a drag can come back); one that does not
+-- plays a plain swing. nil: from there it passes short.
+local function readSwing(threat: Threat, os_: Rules.State, OP: any, oinfo: Info, t: number, dist: number, closing: number, lunge: number, rise: number): number?
+	local action = os_.action :: string
+	local cfg = OP.Actions[action]
+	local releaseAt = os_.start + cfg.windup
+	local cap = Rules.turnCap(os_, t, OP)
+	local rate = { Yaw = if cap then cap.X else 360, Pitch = if cap then cap.Y else 360 }
+	local q: ManipControl.Query = {
+		kind = "Accel",
+		action = action,
+		weapon = oinfo.weapon,
+		cfg = cfg,
+		el = t - os_.start,
+		yaw = 0,
+		pitch = 0,
+		distance = BotBrain.contactDistance(dist, closing, BotBrain.hitEta(action, releaseAt, OP) - t, lunge),
+		rise = rise,
+		turn = { Yaw = BotBrain.ReadTurnMax, Pitch = BotBrain.ReadTurnMax },
+		rate = rate,
+	}
+	local home = { 0, 0 }
+	if threat.read and threat.yaw and threat.pitch then
+		q.yaw, q.pitch = threat.yaw, threat.pitch
+		local left = releaseAt + cfg.release * 0.5 - t
+		local goal = {
+			BotBrain.readGoal(q.yaw, math.clamp(threat.yawRate, -rate.Yaw, rate.Yaw), left),
+			BotBrain.readGoal(q.pitch, math.clamp(threat.pitchRate, -rate.Pitch, rate.Pitch), left),
+		}
+		local at = ManipControl.landsAt(q, goal, goal) or ManipControl.landsAt(q, home, home)
+		return if at then releaseAt + at else nil
+	end
+	local at = ManipControl.landsAt(q, home, home)
+	return if at then releaseAt + at else nil
+end
+
+-- Studs from pos along dir (flat, unit) to the arena's edge, less the band
+-- where steer already pushes in from it.
+local function roomAlong(pos: Vector3, dir: Vector3, center: Vector3, radius: number): number
+	local rel = (pos - center) * Vector3.new(1, 0, 1)
+	local b = dir:Dot(rel)
+	local c = rel:Dot(rel) - radius * radius
+	local disc = b * b - c
+	if disc < 0 then
+		return 0
+	end
+	return math.max(0, -b + math.sqrt(disc) - 2.5)
+end
+
 -- hands a manipulated swing's plan to the debug log (a no-op in play), once
 local function flushManipLog(model: Model, bot: Bot)
 	local log = bot.manipLog
@@ -1316,34 +1416,122 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		end
 	end
 
-	-- see the opponent's attack, after this bot's reaction time
+	-- own swing missed: step back out of their answer while its recovery
+	-- runs, as often as it would step out of a swing
+	if s.action and not s.stopped and not s.hitAny and not s.combo and s.seq ~= bot.whiffSeq and Rules.phaseOf(s, t, P) == "Recovery" then
+		bot.whiffSeq = s.seq
+		local cfg = P.Actions[s.action]
+		if cfg and cfg.kind ~= "Parry" and rng:NextNumber() < BotBrain.evadeChance(traits, P) then
+			bot.backoffUntil = math.max(bot.backoffUntil, s.start + cfg.windup + cfg.release + cfg.recovery + 0.2)
+		end
+	end
+
+	-- see the opponent's attack, after this bot's reaction time, and read it
+	-- until its blade has passed (BotBrain "Reading a swing on its way"): a
+	-- swing thrown from out of reach is answered once it would really land
 	local key = attackKey(os_, t, OP)
 	if key ~= bot.watchKey then
+		local was = bot.threat
+		if was and was.mode == "Evade" and not os_.hitAny then
+			bot.stats.whiffed += 1
+		end
 		bot.watchKey, bot.watchAt = key, t
 		bot.watchReact = traits.reaction + (rng:NextNumber() * 2 - 1) * traits.reactionJitter
+		bot.threat = nil
+		if key then
+			local cfg = OP.Actions[os_.action :: string]
+			bot.threat = {
+				key = key,
+				read = BotBrain.readsTurn(traits, rng :: any, P),
+				roll = rng:NextNumber(),
+				mode = nil,
+				yaw = nil,
+				pitch = nil,
+				yawRate = 0,
+				pitchRate = 0,
+				reads = {},
+				ends = os_.start + cfg.windup + cfg.release,
+			}
+		end
 	end
-	if key and key ~= bot.judgedKey and t - bot.watchAt >= bot.watchReact then
-		bot.judgedKey = key
-		if dist <= oinfo.geom.reach + 2 then
-			local action = os_.action :: string
-			local releaseAt = os_.start + OP.Actions[action].windup
-			local plan = BotBrain.defend({
-				t = t,
-				action = action,
-				hitAt = BotBrain.hitEta(action, releaseAt, OP),
-				free = s.action == nil and t >= s.lockUntil,
-				lead = BotBrain.parryLeadFor(mind, traits, rng :: any, P),
-				stamina = stamina,
-			}, traits, rng :: any, P)
-			if plan then
-				-- a bot that feints have drawn raises its guard later
-				local late = if plan.kind == "Parry" then BotBrain.parryDelay(mind) else 0
-				table.insert(bot.plans, { at = plan.at + late, input = plan.input, kind = plan.kind, key = key })
+	local threat = bot.threat
+	if threat then
+		trackTurn(threat, oinfo, opp, oRoot, root, dt)
+	end
+	local seenSwing = threat ~= nil and key ~= nil and t - bot.watchAt >= bot.watchReact
+	if threat and key and seenSwing then
+		local action = os_.action :: string
+		local cfg = OP.Actions[action]
+		local flat = (root.Position - oRoot.Position) * Vector3.new(1, 0, 1)
+		local away = if flat.Magnitude > 1e-3 then flat.Unit else root.CFrame.LookVector * -1
+		local theirs = bot.oppSeen:Dot(away) -- their step toward it
+		local mine = bot.vel:Dot(away) -- its own step away
+		local lungeEnds = os_.start + cfg.windup + (if OP.Movement then OP.Movement.Lunge.Time else 0)
+		local lunge = if t < lungeEnds then BotBrain.lungeReach(OP, theirs) else 0
+		local near = dist <= oinfo.geom.reach + BotBrain.ReadAhead + math.max(0, theirs) * math.max(0, threat.ends - t)
+		local read = if near
+			then readSwing(threat, os_, OP, oinfo, t, dist, theirs - mine, lunge, root.Position.Y - oRoot.Position.Y)
+			else nil
+		table.insert(threat.reads, { at = t, hit = read })
+		local seen = BotBrain.laggedRead(threat.reads, t, traits.reaction * BotBrain.ReadLag)
+		local hit = seen and seen.hit
+		if hit and hit > t and threat.mode ~= "Guard" then
+			-- it would land: step out if that makes it pass short, else guard
+			local walk = if P.Movement then P.Movement.WalkSpeed else Config.Movement.WalkSpeed
+			local backScale = Rules.moveScale(s, t, P, -1, model:GetAttribute("Armor"))
+			local ev: BotBrain.EvadeContext = {
+				dist = dist,
+				closing = math.max(0, theirs),
+				back = walk * traits.moveScale * backScale,
+				left = threat.ends - t,
+				lunge = lunge,
+				reach = oinfo.geom.reach,
+				room = roomAlong(root.Position, away, center, radius),
+			}
+			local own = s.action and P.Actions[s.action]
+			local footFree = (own == nil or Rules.phaseOf(s, t, P) == "Recovery") and not (tac and tac.hold)
+			if footFree and BotBrain.canEvade(ev) and (threat.mode == "Evade" or threat.roll < BotBrain.evadeChance(traits, P)) then
+				if threat.mode ~= "Evade" then
+					bot.stats.evades += 1
+				end
+				threat.mode = "Evade"
+				bot.evadeUntil = threat.ends + 0.05
+				bot.evadeRange = BotBrain.evadeRange(ev)
+			else
+				if threat.mode == "Evade" then
+					bot.stats.evadeFails += 1 -- they chased it down
+				end
+				threat.mode = "Guard"
+				bot.judgedKey = key
+				local plan = BotBrain.defend({
+					t = t,
+					action = action,
+					hitAt = hit,
+					free = s.action == nil and t >= s.lockUntil,
+					lead = if threat.read then BotBrain.parryLead(P) else BotBrain.habitLead(mind, P),
+					stamina = stamina,
+				}, traits, rng :: any, P)
+				if plan then
+					-- a bot that feints have drawn raises its guard later
+					local late = if plan.kind == "Parry" then BotBrain.parryDelay(mind) else 0
+					table.insert(bot.plans, { at = plan.at + late, input = plan.input, kind = plan.kind, key = key, hit = hit })
+				end
+				-- footwork: also step out of reach until the blade has passed
+				if traits.dodge and rng:NextNumber() < traits.dodge then
+					bot.dodgeUntil = math.max(bot.dodgeUntil, hit + 0.05)
+					bot.stats.dodges += 1
+				end
 			end
-			-- footwork: also step out of reach until the blade has passed
-			if traits.dodge and rng:NextNumber() < traits.dodge then
-				bot.dodgeUntil = math.max(bot.dodgeUntil, BotBrain.hitEta(action, releaseAt, OP) + 0.05)
-				bot.stats.dodges += 1
+		elseif hit and threat.mode == "Guard" then
+			-- a guard not yet raised follows the blow as it is read now
+			for _, plan in bot.plans do
+				if plan.key == key and plan.hit and plan.at > t and (plan.kind == "Parry" or plan.kind == "Chamber") then
+					local shift = hit - plan.hit
+					if math.abs(shift) > BotBrain.Retime then
+						plan.at = math.max(t, plan.at + shift)
+						plan.hit = hit
+					end
+				end
 			end
 		end
 	end
@@ -1699,31 +1887,42 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		and (theirPhase == "Windup" or theirPhase == "Release")
 	-- a reserve or an outnumbered bot stands further off (not while its own blow is on its way)
 	local extra = if tac and not swinging then tac.rangeAdd else 0
+	-- (an accel or a drag steps in further, to where the arc gives its turn the most time)
+	local range = extra + if swinging
+		then BotBrain.manipRange(
+			if s.seq == bot.manipSeq and s.action == bot.manipAction then bot.manip else nil,
+			math.min(bot.rangeNow, traits.range - 0.3),
+			BotBrain.extraMeasure(info.geom)
+		)
+		elseif bot.regen
+		then math.max(BotBrain.SafeRange, oinfo.geom.reach + 2) -- out of their reach, whatever they carry
+		-- stepping out so their swing passes short (never in from where it stands)
+		elseif t < bot.evadeUntil then math.max(bot.evadeRange, dist)
+		elseif t < bot.pressUntil then measure - 0.5
+		elseif t < bot.backoffUntil then measure + 2.4
+		-- a dodge: just out of reach, never in from where its intent holds it
+		elseif t < bot.dodgeUntil then math.max(bot.rangeNow, measure + 1.2)
+		else bot.rangeNow
+	-- a swing of theirs it has seen coming: it does not walk into it (it
+	-- stands to guard, or lets it pass short), unless its own blow is on its
+	-- way or it is closing in on an opening
+	if seenSwing and not swinging and t >= bot.pressUntil then
+		range = math.max(range, dist)
+	end
+	local evading = t < bot.evadeUntil and not swinging and not bot.regen
 	local vel = BotBrain.steer({
 		pos = root.Position,
 		opp = oRoot.Position,
 		center = center,
 		radius = radius,
-		-- (an accel or a drag steps in further, to where the arc gives its turn the most time)
-		range = extra + if swinging
-			then BotBrain.manipRange(
-				if s.seq == bot.manipSeq and s.action == bot.manipAction then bot.manip else nil,
-				math.min(bot.rangeNow, traits.range - 0.3),
-				BotBrain.extraMeasure(info.geom)
-			)
-			elseif bot.regen
-			then math.max(BotBrain.SafeRange, oinfo.geom.reach + 2) -- out of their reach, whatever they carry
-			elseif t < bot.pressUntil then measure - 0.5
-			elseif t < bot.backoffUntil then measure + 2.4
-			-- a dodge: just out of reach, never in from where its intent holds it
-			elseif t < bot.dodgeUntil then math.max(bot.rangeNow, measure + 1.2)
-			else bot.rangeNow,
+		range = range,
 		speed = walk * traits.moveScale,
-		pace = speedScale,
-		circle = circle,
+		-- a step out goes at once and all the way: matching their step in too
+		pace = if evading then BotBrain.EvadePace else speedScale,
+		circle = if evading then 0 else circle,
 		oppVel = bot.oppSeen,
 		follow = if oinfo.bot then BotBrain.FollowBot else nil,
-		followIn = if theySwing then BotBrain.FollowInSwing else nil,
+		followIn = if evading then 1 elseif theySwing then BotBrain.FollowInSwing else nil,
 		phase = if moveStep then nil else (Rules.phaseOf(s, t, P)),
 	})
 	if tac then
@@ -2271,10 +2470,10 @@ local function switchTarget(bot: Bot, target: Model)
 		end
 	end
 	bot.plans = keep
-	bot.watchKey, bot.judgedKey, bot.openKey = nil, nil, nil
+	bot.watchKey, bot.judgedKey, bot.openKey, bot.threat = nil, nil, nil, nil
 	bot.guard = nil
 	bot.oppSeen, bot.oppLast = Vector3.zero, nil
-	bot.pressUntil, bot.dodgeUntil = 0, 0
+	bot.pressUntil, bot.dodgeUntil, bot.evadeUntil = 0, 0, 0
 end
 
 -- One Heartbeat of a battle bot: look round for the best foe now and then

@@ -82,6 +82,9 @@ export type Traits = {
 	manipRead: number?, -- chance to time a parry on the swing as it really comes; else Dummy.ManipRead
 	parryFloor: number?, -- least share of parryCap it parries at, whatever its personality or mood
 	manipTurn: any?, -- its own Dummy.ManipTurn ({ Yaw, Pitch }, the furthest it turns); else Dummy.ManipTurn
+	evade: number?, -- chance to step out of a swing it can make miss; else Dummy.Evade
+	footwork: number?, -- 0 to 1: how much it attacks with its feet (Footwork); else Dummy.Footwork
+	agility: number?, -- its own light-footedness: scales evade and footwork (0.75 to 1.25)
 }
 
 -- What a bot has learned in this duel: per attack, how often it threw it and
@@ -131,6 +134,7 @@ function BotBrain.personality(seed: number): Traits
 		circleSpeed = range(0.8, 2.2),
 		circleDir = if r:NextNumber() < 0.5 then -1 else 1,
 		parryHabit = range(0, 0.4), -- most fighters guard too soon rather than too late
+		agility = range(0.75, 1.25), -- (drawn last: the earlier traits of a seed stay as they were)
 	}
 end
 
@@ -206,6 +210,8 @@ function BotBrain.skilled(traits: Traits, level: any): Traits
 	t.manip = level.Manip
 	t.manipRead = level.ManipRead
 	t.manipTurn = level.ManipTurn
+	t.evade = level.Evade
+	t.footwork = level.Footwork
 	t.chamberSkill = math.max(0, math.min(t.chamberSkill, (t.parryCap or 0.85) + 0.1 - t.parrySkill))
 	local follow = t.feint + t.morph + t.combo
 	if follow > 0.95 then
@@ -806,6 +812,118 @@ function BotBrain.keepPlan(planKey: string?, currentKey: string?, changedAt: num
 	return t - changedAt < reaction
 end
 
+-- Reading a swing on its way -----------------------------------------------------------
+-- A bot no longer judges an attack once, the moment it notices it: it keeps
+-- reading it until the blade has passed. A swing thrown from out of reach is
+-- harmless until its fighter walks it in (the trick of starting early and
+-- stepping in with an accel), so the bot plays the swing forward every frame
+-- (BladesServer, ManipControl.landsAt) from the distance it will be at, and
+-- answers once the blade would really meet it. Two answers:
+--   step out  back off far enough that the blade passes short (a whiff),
+--             then punish the miss; only when its back step outruns their
+--             step in by the time the release is over (canEvade). A step
+--             out that stops working (they chase) falls back on a guard.
+--   guard     a parry or a chamber (defend), timed on the blow as read. A
+--             bot that reads turns (manipRead) times it on their turn as it
+--             is going, and keeps re-timing it as long as the guard is not
+--             yet up; one that does not assumes a plain swing.
+-- Everything here is seen a little late: ReadLag of its reaction time.
+
+BotBrain.EvadeMargin = 0.5 -- studs: past their reach a step out aims for (the blade's far end, the root's spread)
+BotBrain.EvadeLag = 0.12 -- seconds of a step out lost to easing into it (MoveAccelTime, the walk's own Smooth)
+BotBrain.ContactSlack = 0.2 -- studs nearer than it will stand that a read swing is played at (a graze counts)
+BotBrain.ReadTurnMax = 90 -- degrees: the furthest a read carries the attacker's turn on
+BotBrain.ReadLag = 0.5 -- share of its reaction time a re-read lags behind (a swing it already watches)
+BotBrain.Retime = 0.025 -- seconds: a planned guard moves only for a change of the read larger than this
+BotBrain.ReadAhead = 1.5 -- studs: past their reach (and what their step brings) a swing is not read at all
+BotBrain.EvadePace = 3 -- steer's pace while stepping out: full backpedal from a stud off its range
+BotBrain.EvadeOvershoot = 1.2 -- studs a step out aims past where it needs to be (evadeRange)
+
+-- The studs a release lunge (Config.Movement.Lunge) adds to a fighter
+-- walking forward at `speed`: the half-sine pulse's extra over its Time.
+function BotBrain.lungeReach(P: any, speed: number): number
+	local L = P.Movement and P.Movement.Lunge
+	if not L or speed <= 0 then
+		return 0
+	end
+	return speed * (L.Scale - 1) * L.Time * 2 / math.pi
+end
+
+-- Where their turn is heading: from `off` degrees (off facing the bot, +left)
+-- at `rate` deg/s for `left` more seconds, no further than ReadTurnMax.
+function BotBrain.readGoal(off: number, rate: number, left: number): number
+	return math.clamp(off + rate * math.max(0, left), -BotBrain.ReadTurnMax, BotBrain.ReadTurnMax)
+end
+
+-- The distance their blade is played at: root to root now, less what the
+-- two close (closing, studs/s, negative while they part) before the contact
+-- `ahead` seconds from now, less a forward fighter's lunge, less ContactSlack.
+function BotBrain.contactDistance(dist: number, closing: number, ahead: number, lunge: number): number
+	local d = dist - closing * math.max(0, ahead) - lunge - BotBrain.ContactSlack
+	return math.max(BotBrain.MinSeparation, d)
+end
+
+export type EvadeContext = {
+	dist: number, -- root to root now
+	closing: number, -- studs/s they walk toward the bot (its own steps not counted)
+	back: number, -- studs/s it backs off at (the movement rules' backpedal)
+	left: number, -- seconds until the blade has passed (their release ends)
+	lunge: number, -- studs their release lunge adds
+	reach: number, -- their weapon's reach (Weapons.geometry)
+	room: number, -- studs it can back off before the arena's edge
+}
+
+-- The distance left between them when the blade has passed, if the bot
+-- backs straight off from now.
+function BotBrain.evadeGap(c: EvadeContext): number
+	local run = math.max(0, c.left - BotBrain.EvadeLag)
+	local travel = math.min(c.back * run, math.max(0, c.room))
+	return c.dist + travel - math.max(0, c.closing) * math.max(0, c.left) - c.lunge
+end
+
+-- Whether backing off makes the swing pass short.
+function BotBrain.canEvade(c: EvadeContext): boolean
+	return BotBrain.evadeGap(c) >= c.reach + BotBrain.EvadeMargin
+end
+
+-- The range a stepping-out bot holds: beyond their reach and what their
+-- step and lunge still bring in before the blade has passed, and
+-- EvadeOvershoot past that: steer slows down as it nears its range, and a
+-- step out has to go at full speed until it is clear (measured: aiming at
+-- the bare distance, a Messer stab from 5.2 studs still met a bot that had
+-- crept the last 0.25 studs).
+function BotBrain.evadeRange(c: EvadeContext): number
+	return c.reach + BotBrain.EvadeMargin + BotBrain.EvadeOvershoot + math.max(0, c.closing) * math.max(0, c.left) + c.lunge
+end
+
+-- The chance a bot steps out of a swing it can make miss: its level's (or
+-- Dummy.Evade) bent by its own agility.
+function BotBrain.evadeChance(traits: Traits, P: any): number
+	local base = traits.evade or (P.Dummy and P.Dummy.Evade) or 0
+	return math.clamp(base * (traits.agility or 1), 0, 1)
+end
+
+-- A read made `lag` seconds ago, from reads { { at, hit } } (oldest first):
+-- the newest no younger than that, else the oldest. Drops reads older than
+-- the one returned. nil when there are none.
+export type Read = { at: number, hit: number? }
+function BotBrain.laggedRead(reads: { Read }, t: number, lag: number): Read?
+	local pick = nil
+	local n = 0
+	for i, r in reads do
+		if r.at <= t - lag then
+			pick, n = r, i
+		end
+	end
+	if pick then
+		for _ = 1, n - 1 do
+			table.remove(reads, 1)
+		end
+		return pick
+	end
+	return reads[1]
+end
+
 -- then_: after a feint, the attack to throw the moment its lockout ends
 export type Follow = { input: string, frac: number?, combo: boolean?, then_: string? }
 
@@ -1245,10 +1363,20 @@ BotBrain.LateLead = 0.12
 -- traits.manipRead (else Dummy.ManipRead) it reads the swing and centres its
 -- window on it, which no accel or drag escapes; otherwise it goes by habit.
 function BotBrain.parryLeadFor(mind: Mind, traits: Traits, rng: Rng, P: any): number
-	local read = traits.manipRead or (P.Dummy and P.Dummy.ManipRead) or 0
-	if rng:NextNumber() < read then
+	if BotBrain.readsTurn(traits, rng, P) then
 		return BotBrain.parryLead(P)
 	end
+	return BotBrain.habitLead(mind, P)
+end
+
+-- Whether it reads this swing's turn (rolled once a swing): traits.manipRead, else Dummy.ManipRead.
+function BotBrain.readsTurn(traits: Traits, rng: Rng, P: any): boolean
+	local read = traits.manipRead or (P.Dummy and P.Dummy.ManipRead) or 0
+	return rng:NextNumber() < read
+end
+
+-- How long before the blow an unread guard goes up, by its habit.
+function BotBrain.habitLead(mind: Mind, P: any): number
 	local cfg = P.Actions.Parry
 	local window = cfg.windup + cfg.release + P.Parry.LateTolerance
 	return window * lerp(BotBrain.EarlyLead, BotBrain.LateLead, math.clamp(mind.habit, 0, 1))

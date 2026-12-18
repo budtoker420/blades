@@ -284,11 +284,15 @@ Config.Dummy = {
 	-- without it a personality keeps its own share, 0.76 to 1). ManipTurn
 	-- (optional): the level's own Dummy.ManipTurn, the furthest its accels
 	-- and drags turn (ManipControl turns them only as far as still lands).
+	-- Evade: chance it steps back out of reach of a swing it reads it can make
+	-- miss (a whiff it then punishes), instead of guarding; a personality's
+	-- agility bends it. Footwork (0 to 1): how much it attacks with its feet
+	-- (Footwork: entries, circling to the opponent's side).
 	Levels = {
-		Easy = { Reaction = 1.4, Timing = 1.5, Tempo = 1.4, Tricks = 0.6, Parry = 0.6, Riposte = 0.4, GuardRead = 0.6, Punish = 0, Adapt = 0, Dodge = 0, Mind = 0.15, Manip = 0, ManipRead = 0.1 },
-		Normal = { Reaction = 1, Timing = 1, Tempo = 1, Tricks = 1, Parry = 0.85, GuardRead = 0.85, Punish = 0.35, Adapt = 0.3, Dodge = 0.1, Mind = 0.5, Manip = 0.2, ManipRead = 0.35 },
-		Hard = { Reaction = 0.75, Timing = 0.6, Tempo = 0.75, Tricks = 1.3, Parry = 0.93, Riposte = 0.85, GuardRead = 0.95, Punish = 0.75, Adapt = 0.7, Dodge = 0.3, Mind = 0.8, Manip = 0.45, ManipRead = 0.65, ManipTurn = { Yaw = 60, Pitch = 30 } },
-		Brutal = { Reaction = 0.55, Timing = 0.35, Tempo = 0.55, Tricks = 1.5, Parry = 0.98, Riposte = 0.97, GuardRead = 0.99, Punish = 0.95, Adapt = 1, Dodge = 0.5, Mind = 1, Manip = 0.7, ManipRead = 0.9, ManipTurn = { Yaw = 75, Pitch = 45 } },
+		Easy = { Reaction = 1.4, Timing = 1.5, Tempo = 1.4, Tricks = 0.6, Parry = 0.6, Riposte = 0.4, GuardRead = 0.6, Punish = 0, Adapt = 0, Dodge = 0, Mind = 0.15, Manip = 0, ManipRead = 0.1, Evade = 0.05, Footwork = 0.1 },
+		Normal = { Reaction = 1, Timing = 1, Tempo = 1, Tricks = 1, Parry = 0.85, GuardRead = 0.85, Punish = 0.35, Adapt = 0.3, Dodge = 0.1, Mind = 0.5, Manip = 0.2, ManipRead = 0.35, Evade = 0.25, Footwork = 0.4 },
+		Hard = { Reaction = 0.75, Timing = 0.6, Tempo = 0.75, Tricks = 1.3, Parry = 0.93, Riposte = 0.85, GuardRead = 0.95, Punish = 0.75, Adapt = 0.7, Dodge = 0.3, Mind = 0.8, Manip = 0.45, ManipRead = 0.65, ManipTurn = { Yaw = 60, Pitch = 30 }, Evade = 0.45, Footwork = 0.7 },
+		Brutal = { Reaction = 0.55, Timing = 0.35, Tempo = 0.55, Tricks = 1.5, Parry = 0.98, Riposte = 0.97, GuardRead = 0.99, Punish = 0.95, Adapt = 1, Dodge = 0.5, Mind = 1, Manip = 0.7, ManipRead = 0.9, ManipTurn = { Yaw = 75, Pitch = 45 }, Evade = 0.6, Footwork = 0.85 },
 		-- as near perfect as the rules let a bot be: every chance just short of
 		-- certain (values above 1 do nothing more), every personality parrying
 		-- at the cap, and accels and drags turned as far as a player turns them
@@ -308,11 +312,15 @@ Config.Dummy = {
 			Manip = 0.95,
 			ManipRead = 0.99,
 			ManipTurn = { Yaw = 90, Pitch = 60 },
+			Evade = 0.8,
+			Footwork = 1,
 		},
 	},
 	LevelOrder = { "Easy", "Normal", "Hard", "Brutal", "Master" },
 	ChallengeLevel = "Hard", -- a bot that duels a player, unless told otherwise
 	Mind = 0.5,
+	Evade = 0.2, -- a bot without a level (Levels' Evade)
+	Footwork = 0.4, -- a bot without a level (Levels' Footwork)
 	-- Swing manipulation: turning into a swing makes its blade arrive early
 	-- (an accel), turning away makes it late (a drag). Manip: chance a bot
 	-- does one or the other with an attack (a level's Manip, else this).
