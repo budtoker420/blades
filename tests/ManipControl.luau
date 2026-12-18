@@ -10,7 +10,9 @@
 -- asked each frame from where the bot really is. Where the blade first
 -- touches is then found every 2 ms with ManipControl's own target (an R6
 -- fighter at rest), standing where the opponent really is (no margin).
--- Some seconds: many swings, each played forward every frame.
+-- A drag's goal and an accel's turn both use the two axes (yaw and pitch);
+-- an accel keeps clear of the release's first Dummy.ManipEarliest seconds.
+-- A few minutes: many swings, each played forward every frame.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
@@ -67,6 +69,14 @@ function Tests.run()
 	end
 
 	local STRIKES = { "Right", "Left", "Overhead", "Under" }
+	-- Hard drags from NearRange (3.6), seconds later than a plain strike at
+	-- the least, a frame or so under what was measured (sideways +0.156 to
+	-- 0.186, Overhead +0.130 to 0.140, Under +0.120 to 0.144; one-axis drags
+	-- +0.098 to 0.122, +0.060 to 0.074 and +0.034 to 0.040), and the least the
+	-- second axis adds to an Overhead / Under drag on average (measured: each
+	-- 0.060 to 0.104, a mean of 0.079)
+	local WANT_HARD = { Sideways = 0.14, Overhead = 0.115, Under = 0.105 }
+	local WANT_GAIN = 0.06
 	local frame = 1 / 60
 	local function measureOf(weapon)
 		return B.extraMeasure(W.geometry(weapon))
@@ -95,9 +105,14 @@ function Tests.run()
 	end
 
 	-- A bot's accel or drag. opts: turnRate (deg/s, default 340), margin
-	-- (default Dummy.ManipMargin), recede (studs the opponent steps back
-	-- over the swing's windup and release, evenly). Returns the first
-	-- touch, and the furthest it turned (degrees along the blade's travel).
+	-- (default Dummy.ManipMargin), earliest (default Dummy.ManipEarliest, else
+	-- 0), recede (studs the opponent steps back over the swing's windup and
+	-- release, evenly), target (boxes, where they stand), time (clock each
+	-- step). Returns the first touch, the furthest it turned (degrees along the
+	-- blade's travel), and what the controller did: { goal (the drag's first
+	-- committed st.goal, copied), goalFrame (the frame it appeared on),
+	-- regoal (a different goal appeared later), times (seconds per step, each
+	-- frame of the swing, with opts.time) }.
 	local function botSwing(weapon, action, kind, base, turn, opts)
 		opts = opts or {}
 		local PW = P.forWeapon(weapon)
@@ -109,16 +124,18 @@ function Tests.run()
 		local function distAt(t)
 			return d0 + (opts.recede or 0) * math.clamp(t / span, 0, 1)
 		end
+		local earliest = if opts.earliest ~= nil then opts.earliest else (P.Dummy.ManipEarliest or 0)
 		local st = M.new()
 		local travel = M.TRAVEL[action]
 		local yaw, pitch, sent = 0, 0, 0
 		local yaws, pitches = {}, {}
 		local peak = 0
+		local info = { goal = nil, goalFrame = nil, regoal = false, times = {} }
 		local last = math.ceil(span / frame)
 		local swingCap = PW.TurnCap.Strike.Release
 		for k = 0, last do
 			local t = k * frame
-			local ty, tp = M.step(st, {
+			local q = {
 				kind = kind,
 				action = action,
 				weapon = weapon,
@@ -131,8 +148,22 @@ function Tests.run()
 				turn = turn,
 				rate = { Yaw = B.turnRate(opts.turnRate or 340, swingCap), Pitch = swingCap.Y },
 				margin = if opts.margin then opts.margin else P.Dummy.ManipMargin,
+				earliest = earliest,
 				target = opts.target,
-			})
+			}
+			local c0 = os.clock()
+			local ty, tp = M.step(st, q)
+			if opts.time and t < span then
+				table.insert(info.times, os.clock() - c0)
+			end
+			local g = st.goal
+			if g and t < span then
+				if not info.goal then
+					info.goal, info.goalFrame = { g[1], g[2] }, k
+				elseif math.abs(g[1] - info.goal[1]) > 1e-6 or math.abs(g[2] - info.goal[2]) > 1e-6 then
+					info.regoal = true
+				end
+			end
 			local cap = R.turnCap(s, t, PW)
 			yaw = B.turnStep(yaw, math.rad(ty), B.turnRate(opts.turnRate or 340, cap), frame)
 			local most = math.rad(if cap then cap.Y else 240) * frame
@@ -156,12 +187,12 @@ function Tests.run()
 			for i = 0, math.floor(cfg.release * 1000) - 1, 2 do
 				local t = cfg.windup + i / 1000
 				if M.touchesBoxes(action, weapon, cfg, t, opts.target, at(yaws)(t), at(pitches)(t)) then
-					return i / 1000, peak
+					return i / 1000, peak, info
 				end
 			end
-			return nil, peak
+			return nil, peak, info
 		end
-		return contact(weapon, action, distAt, at(yaws), at(pitches)), peak
+		return contact(weapon, action, distAt, at(yaws), at(pitches)), peak, info
 	end
 
 	-- an R6 fighter at rest `d` studs ahead as target boxes (targetFrom's
@@ -179,11 +210,13 @@ function Tests.run()
 
 	-- Every weapon and strike, from nearer than a manipulating bot steps in
 	-- to the far end of the fighting range, with the plain turn and Master's:
-	-- an accel always lands and never later than a plain strike, a drag
-	-- always lands and never sooner. (From the far end the margin leaves an
-	-- Overhead or an Under little or nothing: the blade would pass a target
-	-- a step further off.)
+	-- an accel always lands and never later than a plain strike (or than
+	-- Dummy.ManipEarliest, when the plain strike lands sooner than that: the
+	-- guard may turn it to land later), a drag always lands and never sooner.
+	-- (From the far end the margin leaves an Overhead or an Under little or
+	-- nothing: the blade would pass a target a step further off.)
 	test("an accel lands sooner and a drag later, never a miss, every weapon and strike", function()
+		local earliest = P.Dummy.ManipEarliest or 0
 		for _, weapon in P.WeaponOrder do
 			for _, action in STRIKES do
 				for _, base in { 3.6, 4.0, 4.9 } do
@@ -192,8 +225,8 @@ function Tests.run()
 						local what = string.format("%s %s %s at %.2f", level, weapon, action, base)
 						local accel = botSwing(weapon, action, "Accel", base, levelTurn(level))
 						local drag = botSwing(weapon, action, "Drag", base, levelTurn(level))
-						expect.truthy(accel and accel <= plain + 0.002, what .. ": the accel lands, no later")
-						expect.truthy(drag and drag >= plain - 0.002, what .. ": the drag lands, no sooner")
+						expect.truthy(accel and accel <= math.max(plain, earliest) + 0.002, string.format("%s: the accel lands, no later (%.3f, plain %.3f)", what, accel or -1, plain))
+						expect.truthy(drag and drag >= plain - 0.002, string.format("%s: the drag lands, no sooner (%.3f, plain %.3f)", what, drag or -1, plain))
 					end
 				end
 				task.wait()
@@ -203,9 +236,11 @@ function Tests.run()
 
 	-- Master from NearRange, where a manipulating bot stands when its blade
 	-- lands (BotBrain.manipRange): about what a player gets (a combat log of
-	-- one: drags of 0.131 to 0.176 s, an accel of 0.113). Measured: sideways
-	-- drags 0.17 to 0.186 s, accels 0.104 to 0.136; Overhead drags 0.128 to
-	-- 0.132, accels 0.064 to 0.087; Under drags 0.088 to 0.134.
+	-- one: drags of 0.131 to 0.176 s, an accel of 0.113). Measured (two axes,
+	-- earliest 0.06): sideways drags 0.174 to 0.194 s, accels 0.124 to 0.172;
+	-- Overhead drags 0.126 to 0.138, accels 0.076 to 0.090; Under drags 0.140
+	-- to 0.160 (accels 0.140 to 0.190 sooner, not tested here). Thresholds a
+	-- frame or so under those.
 	test("Master from NearRange: drags and accels as long as a player's", function()
 		local base = B.NearRange
 		for _, weapon in P.WeaponOrder do
@@ -217,12 +252,12 @@ function Tests.run()
 				local drag = botSwing(weapon, action, "Drag", base, turn)
 				local accel = botSwing(weapon, action, "Accel", base, turn)
 				local sideways = action == "Right" or action == "Left"
-				local wantDrag = if sideways then 0.15 elseif action == "Overhead" then 0.115 else 0.075
-				expect.truthy(drag - plain >= wantDrag, string.format("%s: drag %+.3f s, at least %.2f", what, drag - plain, wantDrag))
+				local wantDrag = if sideways then 0.16 elseif action == "Overhead" then 0.11 else 0.125
+				expect.truthy(drag - plain >= wantDrag, string.format("%s: drag %+.3f s, at least %.3f", what, drag - plain, wantDrag))
 				if sideways then
-					expect.truthy(accel - plain <= -0.095, string.format("%s: accel %+.3f s, at least 0.095 sooner", what, accel - plain))
+					expect.truthy(accel - plain <= -0.11, string.format("%s: accel %+.3f s, at least 0.11 sooner", what, accel - plain))
 				elseif action == "Overhead" then
-					expect.truthy(accel - plain <= -0.055, string.format("%s: accel %+.3f s, at least 0.055 sooner", what, accel - plain))
+					expect.truthy(accel - plain <= -0.06, string.format("%s: accel %+.3f s, at least 0.06 sooner", what, accel - plain))
 				end
 			end
 			task.wait()
@@ -317,8 +352,9 @@ function Tests.run()
 	end)
 
 	-- The drag is a hold and one sweep back, timed each frame: within a few
-	-- ms of the latest first touch any capped turn of up to 90 degrees can
-	-- give (every path, searched), with no margin.
+	-- ms of the latest first touch any capped yaw-only turn of up to 90
+	-- degrees can give (every path, searched), with no margin (its goal may
+	-- use pitch too, which only adds).
 	test("a drag with no margin comes near the best any turn can do", function()
 		local weapon, action = "Longsword", "Right"
 		local PW = P.forWeapon(weapon)
@@ -356,6 +392,137 @@ function Tests.run()
 			local drag = botSwing(weapon, action, "Drag", base, { Yaw = 90, Pitch = 60 }, { margin = 0 })
 			expect.truthy(drag >= latest - 0.015, string.format("at %.2f: %.3f against the best %.3f", base, drag, latest))
 		end
+	end)
+
+	-- Hard (Yaw 60, Pitch 30) from NearRange, every weapon: each drag against
+	-- a one-axis drag (the level's turn with the side axis zeroed: Pitch for
+	-- a sideways strike, Yaw for Overhead / Under). The two-axis goal is never
+	-- worse (to within a frame; measured, each is 0.048 to 0.104 s longer) and
+	-- over the Overheads and Unders a good deal longer. Measured: see
+	-- WANT_HARD.
+	test("Hard drags use the second axis", function()
+		local hard = levelTurn("Hard")
+		local base = B.NearRange
+		local gain, worst = { Sideways = 0, Overhead = 0, Under = 0 }, {}
+		for _, weapon in P.WeaponOrder do
+			local d = base + measureOf(weapon)
+			for _, action in STRIKES do
+				local sideways = action == "Right" or action == "Left"
+				local group = if sideways then "Sideways" else action
+				local what = "Hard " .. weapon .. " " .. action
+				local plain = plainAt(weapon, action, d)
+				local drag = botSwing(weapon, action, "Drag", base, hard)
+				local oneTurn = if sideways then { Yaw = hard.Yaw, Pitch = 0 } else { Yaw = 0, Pitch = hard.Pitch }
+				local one = botSwing(weapon, action, "Drag", base, oneTurn)
+				expect.truthy(drag and one, what .. ": both drags land")
+				local want = WANT_HARD[group]
+				expect.truthy(drag - plain >= want, string.format("%s: drag %+.3f s, at least %.3f (one-axis %+.3f)", what, drag - plain, want, one - plain))
+				expect.truthy(drag >= one - frame, string.format("%s: two-axis %+.3f s, not shorter than one-axis %+.3f", what, drag - plain, one - plain))
+				gain[group] += drag - one
+				worst[group] = math.min(worst[group] or math.huge, drag - plain)
+			end
+			task.wait()
+		end
+		local n = #P.WeaponOrder
+		expect.truthy(gain.Overhead + gain.Under >= WANT_GAIN * 2 * n, string.format("Overhead / Under gain %.3f / %.3f s over %d drags each, at least %.3f a drag", gain.Overhead, gain.Under, n, WANT_GAIN))
+	end)
+
+	-- An accel never lands in the release's first Dummy.ManipEarliest seconds
+	-- when a plain strike lands after them, every weapon, strike, from 3.6 and
+	-- 4.0, Hard and Master: to within 6 ms (the controller looks for a touch
+	-- every 4 ms from the frame it is on, this test every 2; measured, the
+	-- soonest lands at 0.056 with earliest 0.06). With no guard (earliest = 0)
+	-- Unders land in those first moments (measured: 9 of the 16, and the
+	-- guard holds them 0.428 s later in all): the guard is what holds them.
+	test("an accel keeps clear of the release's first moments", function()
+		local earliest = P.Dummy.ManipEarliest
+		expect.truthy(type(earliest) == "number" and earliest > 0, "Dummy.ManipEarliest is set")
+		local freed, held = 0, 0
+		for _, weapon in P.WeaponOrder do
+			for _, action in STRIKES do
+				for _, base in { 3.6, 4.0 } do
+					local plain = plainAt(weapon, action, base + measureOf(weapon))
+					for _, level in { "Hard", "Master" } do
+						local what = string.format("%s %s %s at %.2f", level, weapon, action, base)
+						local accel = botSwing(weapon, action, "Accel", base, levelTurn(level))
+						expect.truthy(accel, what .. ": the accel lands")
+						if plain >= earliest then
+							expect.truthy(accel >= earliest - 0.006, string.format("%s: lands at %.3f, not before %.3f (plain %.3f)", what, accel, earliest, plain))
+						end
+						if action == "Under" then
+							local free = botSwing(weapon, action, "Accel", base, levelTurn(level), { earliest = 0 })
+							expect.truthy(free, what .. ": the unguarded accel lands")
+							if free < earliest - 0.004 then
+								freed += 1
+							end
+							held += accel - free
+						end
+					end
+				end
+				task.wait()
+			end
+		end
+		expect.truthy(freed > 0 and held > 0.2, string.format("unguarded, %d Under accels land before %.3f; the guard holds them %.3f s in all", freed, earliest, held))
+	end)
+
+	-- A drag weighs its goals over its first frames (PickPerFrame a frame),
+	-- then keeps the one it picked: st.goal appears within those frames,
+	-- before the windup ends for every Right and Overhead, and never changes.
+	-- At Hard some Under's goal turns sideways too. Measured (PickPerFrame 1):
+	-- picked by frame 14 (0.233 s; the shortest windup is 0.44), and every
+	-- Hard Under's goal turns sideways.
+	test("a drag commits to one goal", function()
+		local pick = M.PickPerFrame
+		expect.truthy(type(pick) == "number" and pick > 0, "ManipControl.PickPerFrame")
+		local within = math.ceil(15 / pick) + 1
+		local sideUsed = 0
+		for _, weapon in P.WeaponOrder do
+			local A = P.forWeapon(weapon).Actions
+			for _, action in STRIKES do
+				for _, level in { "Hard", "Master" } do
+					local what = string.format("%s %s %s", level, weapon, action)
+					local _, _, info = botSwing(weapon, action, "Drag", B.NearRange, levelTurn(level))
+					expect.truthy(info.goal, what .. ": picks a goal")
+					expect.truthy(info.goalFrame <= within, string.format("%s: picked on frame %d, by %d", what, info.goalFrame, within))
+					if action == "Right" or action == "Overhead" then
+						expect.truthy(info.goalFrame * frame < A[action].windup, string.format("%s: picked at %.3f s, in the windup (%.3f)", what, info.goalFrame * frame, A[action].windup))
+					end
+					expect.truthy(not info.regoal, what .. ": keeps its goal")
+					if action == "Under" and level == "Hard" and math.abs(info.goal[1]) > 0.5 then
+						sideUsed += 1
+					end
+				end
+			end
+			task.wait()
+		end
+		expect.truthy(sideUsed > 0, "some Hard Under drag's goal turns sideways")
+	end)
+
+	-- What a frame costs the server: ManipControl.step timed (os.clock) over
+	-- Master drags and accels, Longsword Right and Under. Each swing is played
+	-- twice and a frame counts its quicker run (a GC pause or a Studio hitch
+	-- on one run is not the controller's). Worst frame under 6 ms, mean under
+	-- 2 ms. Measured in Studio: worst 2.1 ms, mean 0.66 ms over 218 frames.
+	test("a frame of manipulation is cheap", function()
+		local turn = levelTurn("Master")
+		local worst, sum, n = 0, 0, 0
+		for _, action in { "Right", "Under" } do
+			for _, kind in { "Drag", "Accel" } do
+				local _, _, a = botSwing("Longsword", action, kind, B.NearRange, turn, { time = true })
+				task.wait()
+				local _, _, b = botSwing("Longsword", action, kind, B.NearRange, turn, { time = true })
+				task.wait()
+				for i, ta in a.times do
+					local tb = b.times[i] or ta
+					local t = math.min(ta, tb)
+					worst = math.max(worst, t)
+					sum += t
+					n += 1
+				end
+			end
+		end
+		local mean = sum / math.max(n, 1)
+		expect.truthy(worst < 0.006 and mean < 0.002, string.format("worst frame %.2f ms, mean %.2f ms over %d frames", worst * 1000, mean * 1000, n))
 	end)
 
 	return { passed = passed, failed = failed, report = table.concat(lines, "\n") }

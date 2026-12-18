@@ -1604,7 +1604,7 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 			cfg = cfg,
 			el = t - s.start,
 			yaw = math.deg(off),
-			pitch = math.deg(bot.pitch),
+			pitch = math.deg(bot.sentPitch), -- as the server's hit check sees it (LookPitch)
 			distance = dist,
 			rise = oRoot.Position.Y - root.Position.Y,
 			turn = turn,
@@ -1614,6 +1614,7 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 			},
 			margin = D.ManipMargin,
 			target = ManipControl.targetFrom(facing, (known :: any).list),
+			earliest = D.ManipEarliest,
 		})
 		-- the plan, for the debug log: how far it turned off the target along
 		-- the blade's travel, when a drag swept back, where it expected to land
@@ -1634,6 +1635,10 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 				log.backAt = share
 			end
 			log.expected = if bot.manipState.expected then bot.manipState.expected / cfg.release else nil
+			local goal = bot.manipState.goal
+			if goal then
+				log.goalYaw, log.goalPitch = goal[1], goal[2]
+			end
 			log.distEnd = base
 			if share >= 1 then
 				flushManipLog(model, bot)

@@ -274,21 +274,31 @@ local function studs(v: any): string
 	return if type(v) == "number" and v == v then string.format("%.1f", v) else "?"
 end
 
+-- a real, finite number (the record comes over the network: NaN, inf or a
+-- string must not reach string.format's %d)
+local function finite(v: any): boolean
+	return type(v) == "number" and v == v and math.abs(v) < math.huge
+end
+
 local function signed(v: any): string
-	return if type(v) == "number" and v == v then deg(v) else "?"
+	return if finite(v) then deg(v) else "?"
 end
 
 local function limit(v: any): string
-	return if type(v) == "number" and v == v then tostring(math.floor(math.abs(v) + 0.5)) else "?"
+	return if finite(v) then tostring(math.floor(math.abs(v) + 0.5)) else "?"
 end
 
 -- What a bot planned for a swing it dragged or accelerated, from the record
 -- BladesServer hands DebugBus.botManip (degrees along the blade's travel,
 -- + = with it; shares of the release):
--- "BOTPLAN   Dummy2 Right  DRAG  turn<=60  peak -58  release -41  back at 62%  expected 81%  dist 3.9 -> 4.3"
---   turn<=     the most its level may turn along the blade's travel (yaw for
---              a side strike, pitch for an overhead / under; both for
---              anything else)
+-- "BOTPLAN   Dummy2 Right  DRAG  turn<=60/30  goal yaw -60 pitch +15  peak -58  release -41  back at 62%  expected 81%  dist 3.9 -> 4.3"
+--   turn<=     the most its level may turn, main axis first: yaw then pitch
+--              for a side strike, pitch then yaw for an overhead / under
+--              (just the main one when the record has no other); both,
+--              named, for anything else
+--   goal       a drag's 2D goal, committed early in the swing: degrees off
+--              facing the target (+yaw = to the bot's left, +pitch = up);
+--              left out when there is none (an accel, or none picked)
 --   peak       the furthest it got; release: where it was as the release
 --              began ("no release": stopped in windup)
 --   back at    a drag only: when it began sweeping back ("back in windup
@@ -302,19 +312,27 @@ function Manip.planText(name: string, r: any): string
 	local label = if drag then "DRAG" elseif r.kind == "Accel" then "ACCEL" else string.upper(tostring(r.kind or "?"))
 	local travel = Manip.TRAVEL[action]
 	local turn
-	if travel and travel[1] ~= 0 then
-		turn = "turn<=" .. limit(r.turnYaw)
-	elseif travel then
-		turn = "turn<=" .. limit(r.turnPitch)
+	if travel then
+		local main, other = r.turnYaw, r.turnPitch
+		if travel[1] == 0 then
+			main, other = r.turnPitch, r.turnYaw
+		end
+		turn = "turn<=" .. limit(main)
+		if main ~= nil and other ~= nil then
+			turn ..= "/" .. limit(other)
+		end
 	else
 		turn = "turn yaw<=" .. limit(r.turnYaw) .. " pitch<=" .. limit(r.turnPitch)
 	end
 	local parts = {
 		string.format("BOTPLAN   %s %s  %s", tostring(name), action, label),
 		turn,
-		"peak " .. signed(r.peak),
-		if r.atRelease == nil then "no release" else "release " .. signed(r.atRelease),
 	}
+	if type(r.goalYaw) == "number" and type(r.goalPitch) == "number" then
+		table.insert(parts, string.format("goal yaw %s pitch %s", signed(r.goalYaw), signed(r.goalPitch)))
+	end
+	table.insert(parts, "peak " .. signed(r.peak))
+	table.insert(parts, if r.atRelease == nil then "no release" else "release " .. signed(r.atRelease))
 	if drag then
 		local back = r.backAt
 		if back == nil then

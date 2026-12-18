@@ -267,11 +267,13 @@ function Tests.run()
 			expected = 0.81,
 			distStart = 3.94,
 			distEnd = 4.26,
+			goalYaw = -59.6,
+			goalPitch = 14.8,
 		})
-		expect.eq(text, "BOTPLAN   Dummy2 Right  DRAG  turn<=60  peak -58  release -41  back at 62%  expected 81%  dist 3.9 -> 4.3", "line")
+		expect.eq(text, "BOTPLAN   Dummy2 Right  DRAG  turn<=60/25  goal yaw -60 pitch +15  peak -58  release -41  back at 62%  expected 81%  dist 3.9 -> 4.3", "line")
 	end)
 
-	test("planText: an accel's plan, no back field, pitch limit for an overhead", function()
+	test("planText: an accel's plan, no back field, pitch limit first for an overhead", function()
 		local text = M.planText("Dummy1", {
 			kind = "Accel",
 			action = "Overhead",
@@ -283,8 +285,49 @@ function Tests.run()
 			distStart = 4.5,
 			distEnd = 4.1,
 		})
-		expect.eq(text, "BOTPLAN   Dummy1 Overhead  ACCEL  turn<=25  peak +22  release +18  expected 40%  dist 4.5 -> 4.1", "line")
+		expect.eq(text, "BOTPLAN   Dummy1 Overhead  ACCEL  turn<=25/60  peak +22  release +18  expected 40%  dist 4.5 -> 4.1", "line")
 		expect.eq(string.find(text, "back", 1, true), nil, "no back field on an accel")
+		expect.eq(string.find(text, "goal", 1, true), nil, "no goal field on an accel")
+	end)
+
+	test("planText: the goal field only with both goal angles", function()
+		local base = { kind = "Drag", action = "Under", turnYaw = 30, turnPitch = 50, peak = -20, atRelease = -12, backAt = 0.5, expected = 0.7 }
+		local function with(fields)
+			local r = table.clone(base)
+			for k, v in fields do
+				r[k] = v
+			end
+			return M.planText("Dummy2", r)
+		end
+		expect.eq(
+			with({ goalYaw = 10.2, goalPitch = -44.7 }),
+			"BOTPLAN   Dummy2 Under  DRAG  turn<=50/30  goal yaw +10 pitch -45  peak -20  release -12  back at 50%  expected 70%",
+			"pitch limit first for an under, then the goal"
+		)
+		has(with({ goalYaw = 0, goalPitch = -0.2 }), "goal yaw +0 pitch +0", "a goal straight at the target")
+		expect.eq(string.find(with({}), "goal", 1, true), nil, "no goal picked")
+		expect.eq(string.find(with({ goalYaw = -60 }), "goal", 1, true), nil, "only a yaw")
+		expect.eq(string.find(with({ goalPitch = 15 }), "goal", 1, true), nil, "only a pitch")
+		local accel = M.planText("Dummy1", { kind = "Accel", action = "Left", turnYaw = 60, turnPitch = 25, peak = 30 })
+		expect.eq(string.find(accel, "goal", 1, true), nil, "an accel has none")
+		has(accel, "turn<=60/25  peak +30", "yaw limit first for a side strike")
+	end)
+
+	test("planText: garbage goal and turn fields never throw", function()
+		local junk = { "a", 0 / 0, math.huge, -math.huge, 1e300, true, {} }
+		for _, a in junk do
+			for _, b in { "x", 0 / 0, 15, math.huge } do
+				local r = { kind = "Drag", action = "Right", turnYaw = a, turnPitch = b, goalYaw = a, goalPitch = b, peak = a, atRelease = b }
+				local ok, text = pcall(M.planText, "X", r)
+				expect.truthy(ok, "threw on " .. tostring(a) .. " / " .. tostring(b) .. ": " .. tostring(text))
+				expect.truthy(string.find(text, "^BOTPLAN   X Right  DRAG  turn<="), "a line comes out: " .. tostring(text))
+			end
+		end
+		-- numbers that are no angle read "?"
+		has(M.planText("X", { kind = "Drag", action = "Right", goalYaw = 0 / 0, goalPitch = math.huge }), "goal yaw ? pitch ?", "NaN / inf goal")
+		has(M.planText("X", { kind = "Drag", action = "Right", turnYaw = 60, turnPitch = 0 / 0 }), "turn<=60/?", "NaN second limit")
+		has(M.planText("X", { kind = "Drag", action = "Overhead", turnYaw = "a", turnPitch = 30 }), "turn<=30/?", "string second limit")
+		expect.eq(string.find(M.planText("X", { kind = "Drag", action = "Right", goalYaw = "1", goalPitch = 2 }), "goal", 1, true), nil, "a string goal angle")
 	end)
 
 	test("planText: missing pieces read plainly", function()

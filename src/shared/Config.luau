@@ -316,13 +316,15 @@ Config.Dummy = {
 	-- Swing manipulation: turning into a swing makes its blade arrive early
 	-- (an accel), turning away makes it late (a drag). Manip: chance a bot
 	-- does one or the other with an attack (a level's Manip, else this).
-	-- ManipTurn: the furthest it turns, degrees; it turns at the turn cap
-	-- like anyone, and only as far as the blade still lands, ManipMargin
-	-- studs further off than the opponent stands (ManipControl plays the
-	-- rest of the swing forward each frame). Measured (tests/ManipControl),
-	-- a longsword from 4 studs: 40 / 16 drags a sideways strike about 0.07 s,
-	-- 90 / 60 about 0.17 s and an Overhead 0.13 s, and accels a sideways
-	-- strike 0.1 s, about what a player gets. ManipRead: chance a
+	-- ManipTurn: the furthest it turns, degrees, yaw and pitch, both used
+	-- whatever the strike; it turns at the turn cap like anyone, and only as
+	-- far as the blade still lands, ManipMargin studs further off than the
+	-- opponent stands (ManipControl plays the rest of the swing forward each
+	-- frame). Measured (tests/ManipControl), a longsword from 4 studs:
+	-- Hard's 60 / 30 drags a sideways strike about 0.18 s, an Overhead 0.14
+	-- and an Under 0.11, and accels a sideways strike 0.09 s; Master's
+	-- 90 / 60 drags a sideways strike 0.18 s and accels it 0.12 s, an Under
+	-- 0.17 s, about what a player gets. ManipRead: chance a
 	-- bot times its parry on the swing as it really comes; otherwise it
 	-- parries by habit, early or late, and an accel or a drag that goes the
 	-- other way gets through.
@@ -332,6 +334,10 @@ Config.Dummy = {
 	-- Under dragged 20 degrees could not come back in time from range)
 	ManipTurn = { Yaw = 40, Pitch = 16 },
 	ManipMargin = 0.25,
+	-- an accel lands no sooner than this into the release (seconds) while it
+	-- can land later: one that meets the target as the release opens does
+	-- it from inside the target's body (an Under turned up most of all)
+	ManipEarliest = 0.06,
 	TurnRate = 120, -- degrees per second when FaceTarget is on
 	SightRange = 14,
 }
