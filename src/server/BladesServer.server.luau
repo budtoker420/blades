@@ -27,6 +27,7 @@ local Rules = require(Blades.CombatRules)
 local BotBrain = require(Blades.BotBrain)
 local ManipControl = require(Blades:WaitForChild("ManipControl"))
 local BattleTactics = require(Blades.BattleTactics)
+local Footwork = require(Blades:WaitForChild("Footwork"))
 local DebugBus = require(Blades:WaitForChild("DebugBus")) -- no-op hooks unless BladesDebugServer is on
 local Dismember = require(script.Parent:WaitForChild("BladesDismember"))
 local Armor = require(script.Parent:WaitForChild("BladesArmor"))
@@ -123,6 +124,10 @@ type Bot = {
 	evadeUntil: number, -- stepping out so a swing passes short...
 	evadeRange: number, -- ...to this far off
 	whiffSeq: number, -- last own swing seen miss (judged once each)
+	footwork: Footwork.State, -- how it closes for each attack and circles while blades are out...
+	fw: Footwork.Out?, -- ...and what that asked for last frame (a duel's only; nil in a battle)
+	oppYaw: number?, -- their heading last frame...
+	oppTurn: number, -- ...and how fast it is turning (deg/s, + to their left), eased
 	aimPhase: number,
 	circleSign: number,
 	circleFlipAt: number,
@@ -957,6 +962,7 @@ local function resetBot(model: Model, info: Info, t: number)
 	bot.backoffUntil = 0
 	bot.dodgeUntil = 0
 	bot.evadeUntil = 0
+	bot.fw, bot.oppYaw, bot.oppTurn = nil, nil, 0
 	bot.walkSmooth = 1
 end
 
@@ -1041,6 +1047,11 @@ local function newBot(model: Model, info: Info, opp: Model, spot: CFrame, level:
 		evadeUntil = 0,
 		evadeRange = 0,
 		whiffSeq = -1,
+		-- a quick circler leans to cutting in at an angle, a slow one to the long entry
+		footwork = Footwork.new(math.clamp((1.5 - traits.circleSpeed) / 0.7, -1, 1)),
+		fw = nil,
+		oppYaw = nil,
+		oppTurn = 0,
 		aimPhase = rng:NextNumber() * 2 * math.pi,
 		circleSign = traits.circleDir,
 		circleFlipAt = t + 2 + rng:NextNumber() * 3,
@@ -1690,6 +1701,15 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 			table.insert(bot.plans, { at = at, input = "Feint", kind = "Follow", seq = s.seq })
 		end
 	end
+	-- its footwork's say, from last frame (Footwork): a Long entry may start
+	-- from further out than its intent's distance (not from a Bait or a
+	-- Reset), an Angle cut holds the attack until it is round
+	local fw = bot.fw
+	local longFrom = fw ~= nil
+		and fw.startFrom ~= nil
+		and BotBrain.Intents[mind.intent].reach > -50
+		and dist <= fw.startFrom
+		and not (tac and tac.hold)
 	-- a winded opponent gets no rest from a bot that punishes
 	local pressing = (traits.punish or 0) >= 0.5
 		and Rules.staminaAt(os_, t, OP) < OP.Stamina.Max * 0.25
@@ -1700,7 +1720,8 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		and (t >= bot.nextAttack or pressing)
 		and t >= s.lockUntil
 		and not bot.regen
-		and (mayAttack or (bot.forced ~= nil and dist <= traits.range + 1.6))
+		and (mayAttack or longFrom or (bot.forced ~= nil and dist <= traits.range + 1.6))
+		and not (fw and fw.hold and bot.forced == nil) -- (a feint's real attack does not wait)
 		and not hasDefence(bot)
 	then
 		-- the attack a feint was setting up, or the mind's next choice
@@ -1733,6 +1754,50 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 	-- a Heartbeat hitch moves and turns the bot at most MaxStepDt (no jump)
 	local stepDt = BotBrain.stepDt(dt)
 
+	-- its feet as a skill (Footwork): how it closes for its next attack and
+	-- where it goes round them while blades are out. Their turning, read
+	-- every frame. A duel's only: in a battle its team's orders place it
+	local oppYaw = yawOf(oRoot.CFrame)
+	if bot.oppYaw and dt > 0 then
+		local turned = math.deg((oppYaw - bot.oppYaw + math.pi) % (2 * math.pi) - math.pi)
+		bot.oppTurn += (turned / dt - bot.oppTurn) * (1 - math.exp(-dt / ReadRateTime))
+	end
+	bot.oppYaw = oppYaw
+	if tac then
+		bot.fw = nil
+	else
+		local ownCap = Rules.turnCap(s, t, P)
+		local theirCap = Rules.turnCap(os_, t, OP)
+		bot.fw = Footwork.step(bot.footwork, {
+			t = t,
+			pos = root.Position,
+			opp = oRoot.Position,
+			oppLook = oRoot.CFrame.LookVector * Vector3.new(1, 0, 1),
+			oppTurn = bot.oppTurn,
+			dist = dist,
+			range = bot.rangeNow,
+			window = traits.range + BotBrain.Intents[mind.intent].reach,
+			extra = BotBrain.extraMeasure(info.geom),
+			walk = (if P.Movement then P.Movement.WalkSpeed else Config.Movement.WalkSpeed) * traits.moveScale,
+			turnRate = traits.turnRate,
+			P = P,
+			seq = s.seq,
+			action = s.action,
+			phase = if s.action then Rules.phaseOf(s, t, P) else nil,
+			stopped = s.stopped,
+			cap = if ownCap then ownCap.X else nil,
+			manip = bot.manip ~= nil and s.seq == bot.manipSeq and s.action == bot.manipAction,
+			due = bot.nextAttack - t,
+			oppAction = os_.action,
+			oppPhase = if os_.action then Rules.phaseOf(os_, t, OP) else nil,
+			oppSeq = os_.seq,
+			oppCap = if theirCap then theirCap.X else nil,
+			center = center,
+			radius = radius,
+			skill = math.clamp((traits.footwork or D.Footwork or 0) * (traits.agility or 1), 0, 1),
+		}, rng :: any)
+	end
+
 	-- face the opponent (with a wobble), no faster than an attack allows
 	local rate = BotBrain.turnRate(traits.turnRate, Rules.turnCap(s, t, P))
 	local want = BotBrain.yawToward(root.Position, oRoot.Position)
@@ -1752,7 +1817,8 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 				break
 			end
 		end
-		if not feinting then
+		-- (nor one its footwork rules out: a Long swing walks in at full pace)
+		if not feinting and not (bot.fw and not bot.fw.manip) then
 			bot.manip = BotBrain.chooseManip(mind, traits, rng :: any, s.action :: string, P)
 			if bot.manip then
 				bot.stats[if bot.manip == "Accel" then "accels" else "drags"] += 1
@@ -1861,6 +1927,8 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 	local circle = if bot.regen then traits.circleSpeed * bot.circleSign else bot.circleNow
 	if tac and tac.circle and not bot.regen then
 		circle = tac.circle -- round to its slot beside a teammate on the same foe
+	elseif bot.fw and bot.fw.circle and not bot.regen then
+		circle = bot.fw.circle -- round them, as its footwork asks (already the full speed)
 	end
 	-- walk speed follows a player's movement rules where CombatRules has them
 	-- (moveStep: attack phases, parried / hit slows, backpedal, lunge);
@@ -1903,6 +1971,18 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		-- a dodge: just out of reach, never in from where its intent holds it
 		elseif t < bot.dodgeUntil then math.max(bot.rangeNow, measure + 1.2)
 		else bot.rangeNow
+	-- its footwork's range (a Long entry standing off, or walking its swing
+	-- in), unless it is tired, stepping out, closing on an opening or backing
+	-- off (those win)
+	local fwPace = nil
+	local fwRange = bot.fw and bot.fw.range
+	if fwRange then
+		local busy = bot.regen or t < bot.evadeUntil or t < bot.pressUntil or t < bot.backoffUntil or t < bot.dodgeUntil
+		if swinging or not busy then
+			range = extra + fwRange
+			fwPace = bot.fw and bot.fw.pace
+		end
+	end
 	-- a swing of theirs it has seen coming: it does not walk into it (it
 	-- stands to guard, or lets it pass short), unless its own blow is on its
 	-- way or it is closing in on an opening
@@ -1918,7 +1998,7 @@ local function fightStep(model: Model, info: Info, root: BasePart, t: number, dt
 		range = range,
 		speed = walk * traits.moveScale,
 		-- a step out goes at once and all the way: matching their step in too
-		pace = if evading then BotBrain.EvadePace else speedScale,
+		pace = if evading then BotBrain.EvadePace else fwPace or speedScale,
 		circle = if evading then 0 else circle,
 		oppVel = bot.oppSeen,
 		follow = if oinfo.bot then BotBrain.FollowBot else nil,
