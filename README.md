@@ -2,7 +2,7 @@
 
 A first-person melee combat prototype for Roblox, written in Luau. You fight training dummies, bots or other players with directional swings, parries, feints and stamina.
 
-This repo holds the scripts only. The weapon and armour models are built by the Blender scripts in `tools/blender/` and are not checked in.
+This repo holds the scripts only.
 
 ## What's in it
 
@@ -36,33 +36,5 @@ This repo holds the scripts only. The weapon and armour models are built by the 
 | `src/client` | `StarterPlayerScripts` | Input, first-person viewmodel, HUD, menu, effects |
 | `src/server` | `ServerScriptService` | Hit validation, loadout, armour, ragdoll, battles |
 | `tests` | `ServerStorage.BladesTests` | One self-contained test module per system |
-| `tools/studio` | run in Studio | Place setup and model install scripts |
-| `tools/blender` | run with Blender | Procedural weapon and armour builders |
 
 Every tunable number lives in `src/shared/Config.luau`.
-
-## Setup
-
-There is no sync tool; scripts are copied into the place by hand.
-
-1. Copy each `src` folder into the location in the table above.
-2. Run `tools/studio/setup.luau` in Studio (Edit mode). It creates the input actions and remotes, and is safe to rerun.
-3. Build the models, from the repo root:
-   ```
-   blender --background --factory-startup --python tools/blender/build_weapons.py -- assets/weapons
-   blender --background --factory-startup --python tools/blender/build_armor.py -- assets/armor
-   ```
-4. Import the resulting `.glb` files with File > Import 3D, then run `tools/studio/install_weapons.luau` and `tools/studio/install_armor.luau`.
-
-The game expects R6 avatars and a `workspace.TrainingGround.Dummies` folder for the training dummies.
-
-## Tests
-
-Tests run inside Studio in Edit mode, from the command bar:
-
-```lua
-local T = require(game.ServerStorage.BladesTests.CombatRules:Clone())
-print(T.run().report)
-```
-
-Each test module returns `{ passed, failed, report }` and cleans up after itself.
